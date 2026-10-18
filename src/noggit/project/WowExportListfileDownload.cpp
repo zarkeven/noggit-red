@@ -231,6 +231,66 @@ namespace Noggit::Project
     return true;
   }
 
+  std::uint32_t reserve_listfile_file_data_id (std::filesystem::path const& listfile_csv
+                                              , std::string const& wow_path
+                                              , QString* error_message)
+  {
+    namespace fs = std::filesystem;
+
+    std::string const wanted = BlizzardArchive::ClientData::normalizeFilenameInternal(wow_path);
+    if (wanted.empty())
+      return 0;
+
+    std::uint32_t next_id = kCustomListfileFileDataIdBase;
+
+    if (fs::exists(listfile_csv))
+    {
+      std::ifstream in (listfile_csv, std::ios::binary);
+      if (!in)
+      {
+        if (error_message)
+          *error_message = QStringLiteral("Cannot read %1")
+                             .arg(QString::fromStdString(listfile_csv.generic_string()));
+        return 0;
+      }
+
+      std::string line;
+      while (std::getline(in, line))
+      {
+        if (!line.empty() && line.back() == '\r')
+          line.pop_back();
+        auto const semi = line.find(';');
+        if (semi == std::string::npos)
+          continue;
+
+        std::uint32_t const uid = static_cast<std::uint32_t>(std::strtoul(line.c_str(), nullptr, 10));
+        if (BlizzardArchive::ClientData::normalizeFilenameInternal(line.substr(semi + 1)) == wanted)
+          return uid;
+        if (uid >= kCustomListfileFileDataIdBase && uid + 1u > next_id)
+          next_id = uid + 1u;
+      }
+    }
+
+    std::error_code size_ec;
+    auto const existing_size = fs::exists(listfile_csv) ? fs::file_size(listfile_csv, size_ec) : 0;
+
+    std::ofstream out (listfile_csv, std::ios::binary | std::ios::app);
+    if (!out)
+    {
+      if (error_message)
+        *error_message = QStringLiteral("Cannot append %1")
+                           .arg(QString::fromStdString(listfile_csv.generic_string()));
+      return 0;
+    }
+
+    if (!size_ec && existing_size > 0)
+      out.put('\n');
+    out << next_id << ';' << wanted << '\n';
+
+    Log << "Assigned FileDataID " << next_id << " to " << wanted << " in listfile.csv" << std::endl;
+    return next_id;
+  }
+
   std::size_t append_unlisted_project_files_to_listfile (std::filesystem::path const& project_path
                                                         , std::filesystem::path const& listfile_csv
                                                         , QString* error_message)

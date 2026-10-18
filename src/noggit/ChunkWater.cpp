@@ -122,9 +122,9 @@ void ChunkWater::fromFile(BlizzardArchive::ClientFile &f
   }
   else
   {
-      // when chunks don't have attributes it means everything is set.
-      attributes.fishable = 0xFFFFFFFFFFFFFFFF;
-      attributes.fatigue = 0xFFFFFFFFFFFFFFFF;
+      // wowlib: omitted attributes are 0 (save recomputes them from the layers anyway).
+      attributes.fishable = 0;
+      attributes.fatigue = 0;
   }
 
   for (std::size_t k = 0; k < header.nLayers; ++k)

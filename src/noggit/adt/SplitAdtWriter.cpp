@@ -245,6 +245,11 @@ namespace Noggit::Adt
       std::uint32_t const fdid = listfile_fdid (listfile, texture.first);
       if (fdid == 0)
       {
+        // MDID cannot mix with filenames, so one unlisted texture forces MTEX for the whole tile.
+        // Retail clients resolve textures by FileDataID; MTEX-only tiles may show missing textures in-game.
+        LogError << "Texture \"" << texture.first << "\" has no FileDataID in the listfile; "
+                 << tile->_file_key.stringRepr() << "_tex0 falls back to MTEX filenames. "
+                 << "Add the texture to listfile.csv to keep MDID." << std::endl;
         use_mdid = false;
         break;
       }

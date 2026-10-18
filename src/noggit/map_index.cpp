@@ -9,6 +9,7 @@
 #include <noggit/ActionManager.hpp>
 #include <noggit/Action.hpp>
 #include <noggit/project/CurrentProject.hpp>
+#include <noggit/project/WowExportListfileDownload.hpp>
 #ifdef USE_MYSQL_UID_STORAGE
   #include <mysql/mysql.h>
 #endif
@@ -978,11 +979,28 @@ void MapIndex::save()
           mphd.lgtFileDataID = lf_lgt;
         else if (mphd.lgtFileDataID == 0u && _world && !_world->pointLights().empty())
         {
-          LogError << "MPHD.lgtFileDataID is 0 but this map has point/spot lights. Add a listfile.csv line for "
-                   << lgt_lookup
-                   << " with the same FileDataID your patch/client uses for that file (e.g. Epsilon patch.json id), "
-                      "then save the WDT again."
-                   << std::endl;
+          // Without an FDID the client never loads _lgt.wdt; reserve a custom one in the project listfile.
+          std::uint32_t reserved = 0;
+          QString err;
+          if (auto* const project = Noggit::Project::CurrentProject::get())
+          {
+            auto const csv = Noggit::Project::project_listfile_csv_path (project->ProjectPath);
+            reserved = Noggit::Project::reserve_listfile_file_data_id (csv, lgt_lookup, &err);
+          }
+
+          if (reserved != 0u)
+          {
+            mphd.lgtFileDataID = reserved;
+          }
+          else
+          {
+            LogError << "MPHD.lgtFileDataID is 0 but this map has point/spot lights, and no FileDataID could be "
+                        "reserved in listfile.csv (" << err.toStdString() << "). Add a listfile.csv line for "
+                     << lgt_lookup
+                     << " with the same FileDataID your patch/client uses for that file (e.g. Epsilon patch.json id), "
+                        "then save the WDT again."
+                     << std::endl;
+          }
         }
       }
     }

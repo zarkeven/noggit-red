@@ -177,16 +177,16 @@ liquid_layer::liquid_layer(ChunkWater* chunk
   if (gLiquidTypeDB.getRecordCount() > 0 && !gLiquidTypeDB.CheckIfIdExists(_liquid_id))
     _liquid_id = LIQUID_WATER;
 
-  // Modern MH2O stores a LiquidObject id (>= 42) in the LVF field. Resolve via
-  // wowlib's bytes-per-vertex method (exact 1/5/8/9 only — never rest-of-file).
+  // Modern MH2O stores a LiquidObject id (>= 42) in the LVF field. Always resolve via
+  // wowlib's bytes-per-vertex method (exact 1/5/8/9 only — never rest-of-file), even when
+  // the stored value is 0-3, so a header/payload mismatch decodes what is actually there.
   {
     std::uint16_t const stored = info.liquid_vertex_format;
     std::size_t const n = static_cast<std::size_t>(info.width + 1) * static_cast<std::size_t>(info.height + 1);
+    std::size_t const total_bytes = info.ofsHeightMap ? vertex_block_bytes : 0;
+    _liquid_vertex_format = resolve_mh2o_vertex_format(stored, total_bytes, n);
     if (stored > 3)
-    {
-      std::size_t const total_bytes = info.ofsHeightMap ? vertex_block_bytes : 0;
-      _liquid_vertex_format = resolve_mh2o_vertex_format(stored, total_bytes, n);
-    }
+      _liquid_object = stored;
   }
 
   int offset = 0;
@@ -272,6 +272,7 @@ liquid_layer::liquid_layer(liquid_layer&& other) noexcept
   : _liquid_id(other._liquid_id)
   , _liquid_type(other._liquid_type)
   , _liquid_vertex_format(other._liquid_vertex_format)
+  , _liquid_object(other._liquid_object)
   , _mclq_liquid_type(other._mclq_liquid_type)
   , _minimum(other._minimum)
   , _maximum(other._maximum)
@@ -289,6 +290,7 @@ liquid_layer::liquid_layer(liquid_layer const& other)
   : _liquid_id(other._liquid_id)
   , _liquid_type(other._liquid_type)
   , _liquid_vertex_format(other._liquid_vertex_format)
+  , _liquid_object(other._liquid_object)
   , _mclq_liquid_type(other._mclq_liquid_type)
   , _minimum(other._minimum)
   , _maximum(other._maximum)
@@ -306,6 +308,7 @@ liquid_layer& liquid_layer::operator= (liquid_layer&& other) noexcept
   std::swap(_liquid_id, other._liquid_id);
   std::swap(_liquid_type, other._liquid_type);
   std::swap(_liquid_vertex_format, other._liquid_vertex_format);
+  std::swap(_liquid_object, other._liquid_object);
   std::swap(_mclq_liquid_type, other._mclq_liquid_type);
   std::swap(_minimum, other._minimum);
   std::swap(_maximum, other._maximum);
@@ -324,6 +327,7 @@ liquid_layer& liquid_layer::operator=(liquid_layer const& other)
   _liquid_id = other._liquid_id;
   _liquid_type = other._liquid_type;
   _liquid_vertex_format = other._liquid_vertex_format;
+  _liquid_object = other._liquid_object;
   _mclq_liquid_type = other._mclq_liquid_type;
   _minimum = other._minimum;
   _maximum = other._maximum;
@@ -380,7 +384,10 @@ void liquid_layer::save(util::sExtendableArray& adt, int base_pos, int& info_pos
   std::uint64_t mask = 0;
 
   info.liquid_id = _liquid_id;
-  info.liquid_vertex_format = _liquid_vertex_format;
+  // The client resolves the vertex layout from bytes-per-vertex when a vertex block is present,
+  // so the LiquidObject id can be kept as long as we write an exact 1/5/8/9 block below.
+  info.liquid_vertex_format = _liquid_object ? _liquid_object
+                                             : static_cast<std::uint16_t>(_liquid_vertex_format);
   info.minHeight = _minimum;
   info.maxHeight = _maximum;
   info.xOffset = min_x;
@@ -409,9 +416,11 @@ void liquid_layer::save(util::sExtendableArray& adt, int base_pos, int& info_pos
 
     if (mask > 0)
     {
+      // wowlib: exists mask is (width*height+7)/8 bytes, LSB first.
+      int const mask_bytes = (info.width * info.height + 7) / 8;
       info.ofsInfoMask = current_pos - base_pos;
-      adt.Insert(current_pos, 8, reinterpret_cast<char*>(&mask));
-      current_pos += 8;
+      adt.Insert(current_pos, mask_bytes, reinterpret_cast<char*>(&mask));
+      current_pos += mask_bytes;
     }
   }
 
@@ -483,6 +492,9 @@ void liquid_layer::save(util::sExtendableArray& adt, int base_pos, int& info_pos
 
 void liquid_layer::changeLiquidID(int id, bool update_vertex_format)
 {
+  // A LiquidObject belongs to the original liquid type; drop it when the user picks another one.
+  if (id != _liquid_id)
+    _liquid_object = 0;
   _liquid_id = id;
 
   int type = LiquidTypeDB::getLiquidType(_liquid_id);

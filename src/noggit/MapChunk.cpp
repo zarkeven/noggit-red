@@ -2310,9 +2310,18 @@ void MapChunk::save(util::sExtendableArray& lADTFile
 
   header_flags.flags.do_not_fix_alpha_map = use_mclq_liquids ? 0 : 1;
   // MoP+ / SL: persist the 64-bit 8×8 hole mask in ofsHeight/ofsNormal (wowlib SMChunk).
-  ensureHighResHoles();
+  // Monolithic (WotLK) ADTs need real MCVT/MCNR offsets there, so they keep 4×4 holes.
+  bool const monolithic = kind == Noggit::Adt::AdtFileKind::monolithic;
+  if (!monolithic)
+  {
+    ensureHighResHoles();
+  }
 
   lMCNK_header->flags = header_flags;
+  if (monolithic)
+  {
+    lMCNK_header->flags.flags.high_res_holes = 0;
+  }
   lMCNK_header->ix = px;
   lMCNK_header->iy = py;
   lMCNK_header->zpos = zbase * -1.0f + ZEROPOINT;
@@ -2374,7 +2383,11 @@ void MapChunk::save(util::sExtendableArray& lADTFile
 
   auto header_ptr = lADTFile.GetPointer<MapChunkHeader>(lMCNK_Position + 8);
 
-  // ofsHeight/ofsNormal hold the high-res hole mask; MCVT is found by scanning sub-chunks.
+  // Split root: ofsHeight/ofsNormal hold the high-res hole mask; MCVT is found by scanning sub-chunks.
+  if (monolithic)
+  {
+    header_ptr->ofsHeight = lCurrentPosition - lMCNK_Position;
+  }
 
   auto const lHeightmap = lADTFile.GetPointer<float>(lCurrentPosition + 8);
 
@@ -2420,8 +2433,15 @@ void MapChunk::save(util::sExtendableArray& lADTFile
   lADTFile.Extend(8 + lMCNR_Size);
   SetChunkHeader(lADTFile, lCurrentPosition, 'MCNR', lMCNR_Size);
 
-  Noggit::Adt::stamp_high_res_holes(
-    *lADTFile.GetPointer<MapChunkHeader>(lMCNK_Position + 8), _holes_high_res);
+  if (monolithic)
+  {
+    lADTFile.GetPointer<MapChunkHeader>(lMCNK_Position + 8)->ofsNormal = lCurrentPosition - lMCNK_Position;
+  }
+  else
+  {
+    Noggit::Adt::stamp_high_res_holes(
+      *lADTFile.GetPointer<MapChunkHeader>(lMCNK_Position + 8), _holes_high_res);
+  }
 
   auto const lNormals = lADTFile.GetPointer<char>(lCurrentPosition + 8);
 
@@ -2567,7 +2587,7 @@ void MapChunk::save(util::sExtendableArray& lADTFile
     SetChunkHeader(lADTFile, lCurrentPosition, 'MCSH', lMCSH_Size);
 
     header_ptr->ofsShadow = lCurrentPosition - lMCNK_Position;
-    header_ptr->sizeShadow = 0x200;
+    header_ptr->sizeShadow = 8 + 0x200; // wowlib size_*: fourcc + size + payload
 
     auto const lLayer = lADTFile.GetPointer<char>(lCurrentPosition + 8);
 

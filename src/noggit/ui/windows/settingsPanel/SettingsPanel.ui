@@ -809,6 +809,9 @@
                    <property name="enabled">
                     <bool>true</bool>
                    </property>
+                   <property name="toolTip">
+                    <string>WotLK (monolithic ADT) projects only. Shadowlands split ADTs always save liquids as MH2O.</string>
+                   </property>
                    <property name="text">
                     <string/>
                    </property>

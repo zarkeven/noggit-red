@@ -57,6 +57,13 @@ namespace Noggit::Project
                                                         , std::filesystem::path const& listfile_csv
                                                         , QString* error_message);
 
+  //! FileDataID for @p wow_path in @p listfile_csv: the existing row's id, or a new custom id
+  //! (same allocation as append_unlisted_project_files_to_listfile) appended to the CSV.
+  //! Returns 0 when the CSV cannot be read or written.
+  std::uint32_t reserve_listfile_file_data_id (std::filesystem::path const& listfile_csv
+                                              , std::string const& wow_path
+                                              , QString* error_message);
+
   //! Background download of `listfile.csv` into a project that does not have one yet.
   class ListfileDownloadManager : public QObject
   {

@@ -140,6 +140,8 @@ private:
   int _liquid_id;
   int _liquid_type = liquid_basic_types_water;
   int _liquid_vertex_format;
+  // wowlib liquid_object_or_lvf: retail LiquidObject id (>= 42) kept for round-trip; 0 = write the LVF.
+  std::uint16_t _liquid_object = 0;
   int _mclq_liquid_type = mclq_liquid_river;
   float _minimum;
   float _maximum;
