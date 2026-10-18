@@ -3285,6 +3285,7 @@ World::ImportMapPasteResult World::pasteImportImageOnTiles(TileIndex origin
     return result;
   }
 
+  // tiles_x/tiles_z are what the UI showed the user; the stamp grid is derived from the image the same way.
   (void)tiles_x;
   (void)tiles_z;
 
@@ -3312,7 +3313,8 @@ World::ImportMapPasteResult World::pasteImportImageOnTiles(TileIndex origin
     {
       return slice;
     }
-    return slice.scaled(dim, dim, Qt::IgnoreAspectRatio, Qt::FastTransformation);
+    // Smooth (bilinear) resampling: nearest-neighbour turned 128px slices into stair-stepped terrain.
+    return slice.scaled(dim, dim, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
   };
 
   for (int tz = 0; tz < stamp_z; ++tz)

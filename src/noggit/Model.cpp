@@ -385,9 +385,10 @@ void Model::error_on_loading()
 
 void Model::begin_overlay_reload()
 {
+  // Mark not-finished first so draw/pick/wait_until_loaded never see a half-cleared model.
+  begin_reload();
   _renderer.unload();
   clear_cpu_state();
-  begin_reload();
 }
 
 void Model::finishLoading()
@@ -1121,7 +1122,7 @@ void Model::initAnimated(const BlizzardArchive::ClientFile& f, ModelHeader& head
         _particles.emplace_back(this, f, *pdef, cata_particles, cata, std::move(ext)
                               , _global_sequences.data(), animation_files_afm2, _context);
       }
-      catch (std::logic_error error)
+      catch (std::exception const& error) // skip just this emitter; any throw used to fail the whole M2
       {
         LogError << "Loading particles for '" << _file_key.stringRepr() << "' " << error.what() << std::endl;
       }

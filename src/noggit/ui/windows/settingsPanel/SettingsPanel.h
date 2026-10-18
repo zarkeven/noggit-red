@@ -9,6 +9,7 @@ namespace Ui
   class SettingsPanel;
 }
 
+class QCheckBox;
 class QSettings;
 
 namespace Noggit
@@ -20,6 +21,7 @@ namespace Noggit
       Q_OBJECT
       QSettings* _settings;
       ::Ui::SettingsPanel* ui;
+      QCheckBox* _asset_hot_reload = nullptr;
     public:
       settings(QWidget* parent = nullptr);
       void discard_changes();

@@ -11,7 +11,10 @@
 
 #include <QDir>
 #include <QtCore/QSettings>
+#include <QtWidgets/QCheckBox>
 #include <QtWidgets/QComboBox>
+#include <QtWidgets/QGridLayout>
+#include <QtWidgets/QLabel>
 #include <QtWidgets/QFileDialog>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QSpinBox>
@@ -84,6 +87,18 @@ namespace Noggit
 
       // dev QOL, selecting another tab when editing the UI file makes it the default
       ui->tabWidget->setCurrentWidget(ui->tab_appearance);
+
+      // Asset hot-reload (off by default): sits under the MCLQ export row in the same grid.
+      if (auto* grid = qobject_cast<QGridLayout*>(ui->_use_mclq_liquids_export->parentWidget()->layout()))
+      {
+        int const row = grid->rowCount();
+        auto* label = new QLabel(tr("Hot-reload edited M2/WMO/BLP files"), ui->_use_mclq_liquids_export->parentWidget());
+        _asset_hot_reload = new QCheckBox(ui->_use_mclq_liquids_export->parentWidget());
+        _asset_hot_reload->setToolTip(tr("Watch project overlay files and reload models/textures when they change on disk. "
+                                         "Experimental; leave off unless you are iterating on assets."));
+        grid->addWidget(label, row, 0);
+        grid->addWidget(_asset_hot_reload, row, 1);
+      }
 
       auto titlebar = new QWidget(this);
       setupFramelessWindow(titlebar, this, minimumSize(), maximumSize(), false);
@@ -352,6 +367,8 @@ namespace Noggit
       }
       ui->_keyboard_locale->setCurrentText(_settings->value("keyboard_locale", "QWERTY").toString());
       ui->_use_mclq_liquids_export->setChecked(_settings->value("use_mclq_liquids_export", false).toBool());
+      if (_asset_hot_reload)
+        _asset_hot_reload->setChecked(_settings->value("asset_hot_reload", false).toBool());
       ui->_theme->setCurrentText(_settings->value("theme", "Dark").toString());
       ui->_modern_features->setChecked(_settings->value("modern_features", false).toBool());
       ui->_use_windows_ink->setChecked(_settings->value("tablet/use_windows_ink", true).toBool());
@@ -481,6 +498,8 @@ namespace Noggit
       _settings->setValue("tablet/use_windows_ink", ui->_use_windows_ink->isChecked());
       _settings->setValue("tablet/pressure_strength", ui->_tablet_pressure_strength->isChecked());
       _settings->setValue("use_mclq_liquids_export", ui->_use_mclq_liquids_export->isChecked());
+      if (_asset_hot_reload)
+        _settings->setValue("asset_hot_reload", _asset_hot_reload->isChecked());
       _settings->setValue("integrations/discord_rich_presence", ui->_discord_rich_presence_cb->isChecked());
       _settings->setValue("integrations/discord_app_id", ui->_discord_app_id_field->text());
       _settings->setValue("integrations/discord_large_image_key", ui->_discord_large_image_key_field->text());

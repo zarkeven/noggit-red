@@ -13,7 +13,10 @@
 #include <ClientData.hpp>
 #include <Listfile.hpp>
 
+#include <QSettings>
+
 #include <exception>
+#include <vector>
 
 namespace Noggit
 {
@@ -67,6 +70,13 @@ namespace Noggit
       return;
     }
     _last_poll = now;
+
+    // Opt-in (Settings > asset hot-reload): polling every overlay mtime is wasted work for most users,
+    // and antivirus/tools touching overlay files would otherwise trigger reloads.
+    if (!QSettings().value("asset_hot_reload", false).toBool())
+    {
+      return;
+    }
 
     auto* app = Application::NoggitApplication::instance();
     if (!app || !app->hasClientData() || !AsyncLoader::instance)
@@ -146,6 +156,7 @@ namespace Noggit
         ++reloads;
       });
 
+    std::vector<blp_texture*> textures_to_reload;
     TextureManager::visit(context
       , [&](BlizzardArchive::Listfile::FileKey const& key, blp_texture& tex)
       {
@@ -163,8 +174,14 @@ namespace Noggit
         }
 
         LogDebug << "Overlay hot-reload BLP: " << key.stringRepr() << std::endl;
-        tex.unload();
+        textures_to_reload.push_back(&tex);
         ++reloads;
       });
+
+    // Decode outside TextureManager::visit so the manager lock is not held during disk reads.
+    for (blp_texture* tex : textures_to_reload)
+    {
+      tex->unload();
+    }
   }
 }

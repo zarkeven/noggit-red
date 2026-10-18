@@ -94,6 +94,9 @@ ChunkGroupsWidget::ChunkGroupsWidget(ChunkClipboard* clipboard, QSettings* setti
     b->setSizePolicy(QSizePolicy::MinimumExpanding, QSizePolicy::Fixed);
     gl->addWidget(b);
   }
+  // hidden until rotate/flip are implemented
+  rot_btn->setVisible(false);
+  flip_btn->setVisible(false);
 
   root->addWidget(group);
 

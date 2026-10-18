@@ -141,6 +141,7 @@ PointLightEditor::PointLightEditor(Noggit::PointLightTool* tool, ::MapView* mapV
 
   port_btn->setEnabled(false);
   port_btn->setToolTip(tr("Not implemented yet."));
+  port_btn->setVisible(false); // hidden until porting is implemented
 
   panel_layout->addWidget(edit_btn);
   panel_layout->addWidget(create_btn);

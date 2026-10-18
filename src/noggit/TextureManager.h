@@ -105,6 +105,16 @@ private:
   std::optional<GLint> _compression_format;
   int _array_index = -1;
   GLuint _texture_array = 0;
+  int _uploaded_mips = 0;
+
+  // Hot-reload: the array slot of the previous upload, reused when size/format/mips match
+  // so reloading never consumes a new layer.
+  GLuint _reuse_array = 0;
+  int _reuse_index = -1;
+  GLint _reuse_format = -1;
+  int _reuse_width = 0;
+  int _reuse_height = 0;
+  int _reuse_mips = 0;
 
   std::unique_ptr<blp_texture> heightMap;
 };

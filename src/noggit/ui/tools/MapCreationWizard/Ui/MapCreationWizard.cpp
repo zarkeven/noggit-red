@@ -132,6 +132,69 @@ namespace
     return -1;
   }
 
+  //! SL: give a new map a global Light.db2 row by cloning Eastern Kingdoms' global light
+  //! (ContinentID 0, GameCoords 0,0,0), so the map is not black in Noggit or the client.
+  //! Returns false only when a write was attempted and failed.
+  bool seed_global_light_db2(std::shared_ptr<Noggit::Project::NoggitProject> const& project, int map_id)
+  {
+    auto& table = project->ClientDatabase->LoadTable("Light", readFileAsIMemStream);
+    auto rows = table.DumpRows();
+
+    auto const is_global = [](BlizzardDatabaseLib::Structures::BlizzardDatabaseRow const& row)
+    {
+      auto const coords = row.Columns.find("GameCoords");
+      if (coords == row.Columns.end())
+        return false;
+      for (auto const& v : coords->second.Values)
+      {
+        if (std::stof(v.empty() ? std::string("0") : v) != 0.f)
+          return false;
+      }
+      return true;
+    };
+    auto const continent = [](BlizzardDatabaseLib::Structures::BlizzardDatabaseRow const& row)
+    {
+      auto const it = row.Columns.find("ContinentID");
+      return it == row.Columns.end() ? -1 : std::stoi(it->second.Value.empty() ? std::string("-1") : it->second.Value);
+    };
+
+    BlizzardDatabaseLib::Structures::BlizzardDatabaseRow const* source = nullptr;
+    int max_id = 0;
+    for (auto const& row : rows)
+    {
+      max_id = std::max(max_id, row.RecordId);
+      if (continent(row) == map_id && is_global(row))
+      {
+        project->ClientDatabase->UnloadTable("Light");
+        return true; // already has a global light
+      }
+      if (!source && continent(row) == 0 && is_global(row))
+        source = &row;
+    }
+
+    if (!source)
+    {
+      LogError << "MapCreationWizard: no Eastern Kingdoms global Light.db2 row to clone; new map has no global light." << std::endl;
+      project->ClientDatabase->UnloadTable("Light");
+      return true;
+    }
+
+    BlizzardDatabaseLib::Structures::BlizzardDatabaseRow light = *source;
+    light.RecordId = max_id + 1;
+    if (row_has_column(light, "ID"))
+      set_row_value(light, "ID", std::to_string(light.RecordId));
+    set_row_value(light, "ContinentID", std::to_string(map_id));
+    rows.push_back(std::move(light));
+
+    auto overlay = std::filesystem::path(project->ProjectPath) / "DBFilesClient";
+    std::filesystem::create_directories(overlay);
+    bool const ok = project->ClientDatabase->SaveTable(overlay.string(), "Light", rows);
+    project->ClientDatabase->UnloadTable("Light");
+    if (ok)
+      Log << "MapCreationWizard: added global Light.db2 row " << (max_id + 1) << " for map " << map_id << std::endl;
+    return ok;
+  }
+
   bool save_map_db2(std::shared_ptr<Noggit::Project::NoggitProject> const& project
                    , std::vector<BlizzardDatabaseLib::Structures::BlizzardDatabaseRow>& rows)
   {
@@ -1033,8 +1096,22 @@ void MapCreationWizard::saveCurrentEntry()
     // TODO save mapdifficulty.dbc
     //
 
-    // WotLK: seed a default global Light.dbc row. SL Light.db2 authoring is deferred.
-    if (is_wotlk_project())
+    // Seed a default global light: WotLK Light.dbc below; SL clones EK's global Light.db2 row.
+    if (!is_wotlk_project())
+    {
+      try
+      {
+        if (!seed_global_light_db2(_project, _cur_map_id))
+        {
+          LogError << "MapCreationWizard: failed to write Light.db2 overlay." << std::endl;
+        }
+      }
+      catch (std::exception const& e)
+      {
+        LogError << "MapCreationWizard: could not seed Light.db2: " << e.what() << std::endl;
+      }
+    }
+    else
     {
       try
       {

@@ -79,6 +79,8 @@ void WMO::error_on_loading()
 
 void WMO::begin_overlay_reload()
 {
+  // Mark not-finished first so draw/pick/wait_until_loaded never see a half-cleared WMO.
+  begin_reload();
   _renderer.unload();
   groups.clear();
   materials.clear();
@@ -97,7 +99,6 @@ void WMO::begin_overlay_reload()
   doodad_ambient_volumes.clear();
   skybox.reset();
   uses_modi_doodads = false;
-  begin_reload();
 }
 
 void WMO::finishLoading ()

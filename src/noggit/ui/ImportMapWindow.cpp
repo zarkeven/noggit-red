@@ -317,6 +317,21 @@ namespace Noggit::Ui
       return;
     }
 
+    {
+      int const tile_count = _loaded.tiles_x * _loaded.tiles_z;
+      auto const answer = QMessageBox::question(
+        this
+      , tr("Import map")
+      , tr("This overwrites existing data on up to %1 ADT tile(s) starting at the selected tile.\n"
+           "You can undo it (Ctrl+Z) until you save. Continue?").arg(tile_count)
+      , QMessageBox::Yes | QMessageBox::Cancel
+      , QMessageBox::Cancel);
+      if (answer != QMessageBox::Yes)
+      {
+        return;
+      }
+    }
+
     auto const kind = static_cast<World::ImportMapKind>(_type_group->checkedId());
     Noggit::ActionFlags flags = Noggit::ActionFlags::eNO_FLAG;
     switch (kind)

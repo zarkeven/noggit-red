@@ -235,14 +235,31 @@ void blp_texture::upload()
   GLint n_layers = N_ARRAY_TEX;
   //gl.getIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &n_layers);
 
+  int const mips = static_cast<int>(!_compression_format ? _data.size() : _compressed_data.size());
+  bool const reuse_slot = _reuse_array != 0 && _reuse_index >= 0
+                       && _reuse_format == _compression_format.value_or(-1)
+                       && _reuse_width == _width && _reuse_height == _height && _reuse_mips == mips;
+  _uploaded_mips = mips;
+
   if (!_compression_format)
   {
-    auto& params = TextureManager::get_tex_array( _width, _height, static_cast<int>(_data.size()), _context);
+    int index_y = 0;
+    if (reuse_slot)
+    {
+      _texture_array = _reuse_array;
+      index_y = _reuse_index;
+      gl.bindTexture(GL_TEXTURE_2D_ARRAY, _texture_array);
+    }
+    else
+    {
+      auto& params = TextureManager::get_tex_array( _width, _height, static_cast<int>(_data.size()), _context);
 
-    int index_x = params.n_used / n_layers;
-    int index_y = params.n_used % n_layers;
+      int index_x = params.n_used / n_layers;
+      index_y = params.n_used % n_layers;
 
-    _texture_array = params.arrays[index_x];
+      _texture_array = params.arrays[index_x];
+      params.n_used++;
+    }
     _array_index = index_y;
 
     for (int i = 0; i < _data.size(); ++i)
@@ -253,20 +270,29 @@ void blp_texture::upload()
       height = std::max(height >> 1, 1);
     }
 
-    params.n_used++;
-
     //LogDebug << "Mip level: " << std::to_string(_data.size()) << std::endl;
 
     _data.clear();
   }
   else
   {
-    auto& params = TextureManager::get_tex_array(_compression_format.value(), _width, _height, static_cast<int>(_compressed_data.size()), _compressed_data, _context);
+    int index_y = 0;
+    if (reuse_slot)
+    {
+      _texture_array = _reuse_array;
+      index_y = _reuse_index;
+      gl.bindTexture(GL_TEXTURE_2D_ARRAY, _texture_array);
+    }
+    else
+    {
+      auto& params = TextureManager::get_tex_array(_compression_format.value(), _width, _height, static_cast<int>(_compressed_data.size()), _compressed_data, _context);
 
-    int index_x = params.n_used / n_layers;
-    int index_y = params.n_used % n_layers;
+      int index_x = params.n_used / n_layers;
+      index_y = params.n_used % n_layers;
 
-    _texture_array = params.arrays[index_x];
+      _texture_array = params.arrays[index_x];
+      params.n_used++;
+    }
     _array_index = index_y;
 
     for (int i = 0; i < _compressed_data.size(); ++i)
@@ -277,8 +303,6 @@ void blp_texture::upload()
       height = std::max(height >> 1, 1);
     }
 
-    params.n_used++;
-
     //LogDebug << "Mip level (compressed): " << std::to_string(_compressed_data.size()) << std::endl;
     _compressed_data.clear();
   }
@@ -288,6 +312,16 @@ void blp_texture::upload()
 
 void blp_texture::unload()
 {
+  if (_uploaded && _texture_array != 0 && _array_index >= 0)
+  {
+    _reuse_array = _texture_array;
+    _reuse_index = _array_index;
+    _reuse_format = _compression_format.value_or(-1);
+    _reuse_width = _width;
+    _reuse_height = _height;
+    _reuse_mips = _uploaded_mips;
+  }
+
   _uploaded = false;
   finished = false;
   if (hasHeightMap() && heightMap)

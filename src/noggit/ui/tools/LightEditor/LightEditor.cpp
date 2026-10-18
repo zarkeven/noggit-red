@@ -268,17 +268,19 @@ LightEditor::LightEditor(MapView* map_view, QWidget* parent)
 	GetSelectedSkyButton->setIcon(Noggit::Ui::FontAwesomeIcon(Noggit::Ui::FontAwesome::cog));
 	light_selection_layout->addWidget(GetSelectedSkyButton);
 
-	QPushButton* addNewSkyButton = new QPushButton("(IN DEV) Duplicate selected(create new)", this);
+	QPushButton* addNewSkyButton = new QPushButton("Duplicate selected (experimental)", this);
 	addNewSkyButton->setIcon(Noggit::Ui::FontAwesomeIcon(Noggit::Ui::FontAwesome::plus));
 	light_selection_layout->addWidget(addNewSkyButton);
 
 	QPushButton* deleteSkyButton = new QPushButton("(IN DEV) delete light", this);
 	deleteSkyButton->setIcon(Noggit::Ui::FontAwesomeIcon(Noggit::Ui::FontAwesome::times));
 	light_selection_layout->addWidget(deleteSkyButton);
+	deleteSkyButton->setVisible(false); // handler not implemented yet
 
 	QPushButton* portToSkyButton = new QPushButton("(IN DEV) port to light", this);
 	portToSkyButton->setIcon(Noggit::Ui::FontAwesomeIcon(Noggit::Ui::FontAwesome::running));
 	light_selection_layout->addWidget(portToSkyButton);
+	portToSkyButton->setVisible(false); // handler not implemented yet
 
 	light_selection_layout->addStretch();
 
