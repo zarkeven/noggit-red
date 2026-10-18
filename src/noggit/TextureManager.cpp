@@ -16,8 +16,12 @@
 #include <QtCore/QThread>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <glm/vec2.hpp>
 
 decltype (TextureManager::_) TextureManager::_;
@@ -53,6 +57,12 @@ void TextureManager::unload_all(Noggit::NoggitRenderContext context)
   {
     gl.deleteTextures(static_cast<GLuint>(pair.second.arrays.size()), pair.second.arrays.data());
   }
+}
+
+void TextureManager::visit(Noggit::NoggitRenderContext context
+                         , std::function<void (BlizzardArchive::Listfile::FileKey const&, blp_texture&)> fun)
+{
+  _.context_aware_apply(std::move(fun), context);
 }
 
 TexArrayParams& TextureManager::get_tex_array(int width, int height, int mip_level,
@@ -404,6 +414,19 @@ void blp_texture::loadFromUncompressedData(BLPHeader const* lHeader, char const*
             {
               alpha = (*a++);
             }
+            else if (alphabits == 4)
+            {
+              // Two pixels per byte, low nibble first, scaled so 0xF reaches 0xFF
+              // (wowlib PaletteCodec). Without this branch alpha stayed 0xFF and every
+              // 4-bit palettized texture — soft glows and FX masks especially — drew as
+              // an opaque plate.
+              alpha = ((*a >> (4 * cnt++)) & 0x0F) * 0x11;
+              if (cnt == 2)
+              {
+                cnt = 0;
+                a++;
+              }
+            }
             else if (alphabits == 1)
             {
               alpha = (*a & (1 << cnt++)) ? 0xff : 0;
@@ -434,13 +457,50 @@ void blp_texture::loadFromUncompressedData(BLPHeader const* lHeader, char const*
 
 void blp_texture::loadFromCompressedData(BLPHeader const* lHeader, char const* lData)
 {
-  //                         0 (0000) & 3 == 0                1 (0001) & 3 == 1                    7 (0111) & 3 == 3
-  const int alphatypes[] = { GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT };
-  const int blocksizes[] = { 8, 16, 0, 16 };
+  // wowlib resolve_dxt_format: preferred_format names the block format outright for the
+  // four values it defines, and only anything else falls back to the alpha_depth
+  // heuristic. The old `preferred_format & 3` happened to work for 0/1/7 but turned
+  // Unspecified (8) into DXT1, dropping the alpha of every 8-bit file that relies on the
+  // fallback, and decoded Bc5 (11) as DXT5.
+  int const preferred = lHeader->attr_2_alphatype;
+  int const alpha_depth = lHeader->attr_1_alphadepth;
 
-  int alpha_type = lHeader->attr_2_alphatype & 3;
-  GLint format = alphatypes[alpha_type];
-  _compression_format = format == GL_COMPRESSED_RGB_S3TC_DXT1_EXT ? (lHeader->attr_1_alphadepth == 1 ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT : GL_COMPRESSED_RGB_S3TC_DXT1_EXT) : format;
+  enum class dxt_format { dxt1, dxt3, dxt5, bc5 };
+
+  dxt_format const resolved = [&]
+  {
+    switch (preferred)
+    {
+      case 0:  return dxt_format::dxt1;
+      case 1:  return dxt_format::dxt3;
+      case 7:  return dxt_format::dxt5;
+      case 11: return dxt_format::bc5;
+      default: return alpha_depth <= 1 ? dxt_format::dxt1
+                    : alpha_depth == 4 ? dxt_format::dxt3
+                                       : dxt_format::dxt5;
+    }
+  }();
+
+  int block_size = 16;
+
+  switch (resolved)
+  {
+    case dxt_format::dxt1:
+      // alpha_depth 1 means the BC1 punch-through bit carries a cutout.
+      _compression_format = alpha_depth == 1 ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
+                                             : GL_COMPRESSED_RGB_S3TC_DXT1_EXT;
+      block_size = 8;
+      break;
+    case dxt_format::dxt3:
+      _compression_format = GL_COMPRESSED_RGBA_S3TC_DXT3_EXT;
+      break;
+    case dxt_format::dxt5:
+      _compression_format = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+      break;
+    case dxt_format::bc5:
+      _compression_format = GL_COMPRESSED_RG_RGTC2;
+      break;
+  }
 
   int width = _width, height = _height;
 
@@ -452,7 +512,7 @@ void blp_texture::loadFromCompressedData(BLPHeader const* lHeader, char const* l
     }
 
     // make sure the vector is of the right size, blizzard seems to fuck those up for some small mipmaps
-    int size = std::floor((width + 3) / 4) * std::floor((height + 3) / 4) * blocksizes[alpha_type];
+    int size = std::floor((width + 3) / 4) * std::floor((height + 3) / 4) * block_size;
 
     if (size < lHeader->sizes[i])
     {
@@ -470,6 +530,47 @@ void blp_texture::loadFromCompressedData(BLPHeader const* lHeader, char const* l
   }
 }
 
+void blp_texture::loadFromBgraData(BLPHeader const* lHeader, char const* lData)
+{
+  int width = _width, height = _height;
+
+  for (int i = 0; i < 16; ++i)
+  {
+    width = std::max(1, width);
+    height = std::max(1, height);
+
+    if (lHeader->offsets[i] <= 0 || lHeader->sizes[i] <= 0)
+    {
+      return;
+    }
+
+    std::size_t const texels = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+
+    if (static_cast<std::size_t>(lHeader->sizes[i]) < texels * 4)
+    {
+      LogDebug << "truncated BGRA level in '" << _file_key.stringRepr() << "'" << std::endl;
+      return;
+    }
+
+    auto const* src = reinterpret_cast<unsigned char const*>(&lData[lHeader->offsets[i]]);
+    std::vector<uint32_t> data(texels);
+
+    for (std::size_t t = 0; t < texels; ++t, src += 4)
+    {
+      // File order is B,G,R,A; the rest of the class stores R in the low byte.
+      data[t] = static_cast<uint32_t>(src[2])
+              | (static_cast<uint32_t>(src[1]) << 8)
+              | (static_cast<uint32_t>(src[0]) << 16)
+              | (static_cast<uint32_t>(src[3]) << 24);
+    }
+
+    _data[i] = std::move(data);
+
+    width >>= 1;
+    height >>= 1;
+  }
+}
+
 int blp_texture::width() const
 {
   return _width;
@@ -484,6 +585,112 @@ blp_texture::blp_texture(BlizzardArchive::Listfile::FileKey const& file_key, Nog
   : AsyncObject(file_key)
   , _context(context)
 {
+}
+
+namespace
+{
+  //! Diagnostic: NOGGIT_DUMP_BLP narrows the dump to texture paths containing that
+  //! substring; unset dumps every texture up to the cap below.
+  bool blp_dump_matches(BlizzardArchive::Listfile::FileKey const& key)
+  {
+    static char const* const filter = std::getenv("NOGGIT_DUMP_BLP");
+
+    if (!filter || !*filter)
+    {
+      return true;
+    }
+
+    std::string id = key.hasFilepath() ? key.filepath() : std::to_string(key.fileDataID());
+    std::string needle(filter);
+
+    auto const lower = [](std::string& s)
+    {
+      std::transform(s.begin(), s.end(), s.begin()
+                    , [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    };
+
+    lower(id);
+    lower(needle);
+
+    return id.find(needle) != std::string::npos;
+  }
+
+  //! Header fields plus the decoded alpha range, which is what actually decides whether
+  //! a glow fades out or draws as a plate.
+  void blp_dump_load(BlizzardArchive::Listfile::FileKey const& key
+                    , BLPHeader const* header
+                    , std::map<int, std::vector<uint32_t>> const& data
+                    , std::optional<GLint> const& compression_format
+                    , int width
+                    , int height
+                    )
+  {
+    if (!header || !blp_dump_matches(key))
+    {
+      return;
+    }
+
+    std::ostringstream out;
+
+    out << "BLP '" << (key.hasFilepath() ? key.filepath() : std::to_string(key.fileDataID()))
+        << "' " << width << "x" << height
+        << " compression=" << static_cast<int>(header->attr_0_compression)
+        << " alpha_depth=" << static_cast<int>(header->attr_1_alphadepth)
+        << " preferred_format=" << static_cast<int>(header->attr_2_alphatype)
+        << " mip_flags=" << static_cast<int>(header->attr_3_mipmaplevels)
+        << " levels=" << data.size();
+
+    if (compression_format)
+    {
+      out << " gl_format=0x" << std::hex << *compression_format << std::dec;
+    }
+
+    auto const level = data.find(0);
+    if (level != data.end() && !level->second.empty())
+    {
+      unsigned min_alpha = 255;
+      unsigned max_alpha = 0;
+      std::size_t opaque = 0;
+
+      for (uint32_t const texel : level->second)
+      {
+        unsigned const a = (texel >> 24) & 0xFFu;
+        min_alpha = std::min(min_alpha, a);
+        max_alpha = std::max(max_alpha, a);
+        opaque += (a == 255) ? 1 : 0;
+      }
+
+      out << " alpha_min=" << min_alpha << " alpha_max=" << max_alpha
+          << " opaque_frac=" << (static_cast<double>(opaque) / static_cast<double>(level->second.size()));
+    }
+    else
+    {
+      out << " (no decoded RGBA level: DXT stays compressed)";
+    }
+
+    out << "\n";
+
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> const lock(mutex);
+
+    static int remaining = 4000;
+    if (remaining-- <= 0)
+    {
+      return;
+    }
+
+    // Next to the executable rather than the process CWD, which depends on how Noggit
+    // was launched and made earlier dumps hard to locate.
+    static std::ofstream file(
+        (QCoreApplication::applicationDirPath() + "/noggit_blp_dump.txt").toStdString()
+        , std::ios::out | std::ios::trunc);
+
+    if (file.is_open())
+    {
+      file << out.str();
+      file.flush();
+    }
+  }
 }
 
 void blp_texture::finishLoading()
@@ -594,6 +801,10 @@ void blp_texture::finishLoading()
   {
     loadFromCompressedData(lHeader, lData);
   }
+  else if (lHeader->attr_0_compression == 3 || lHeader->attr_0_compression == 4)
+  {
+    loadFromBgraData(lHeader, lData);
+  }
   else
   {
       BlizzardArchive::ClientFile fallback("textures/shanecube.blp", Noggit::Application::NoggitApplication::instance()->clientData());
@@ -621,6 +832,9 @@ void blp_texture::finishLoading()
 
       LogError << "Unsupported BLP compression: " << _file_key.filepath() << std::endl;
   }
+
+  blp_dump_load(_file_key, lHeader, _data, _compression_format, _width, _height);
+
 
   f.close();
   finished = true;
@@ -881,6 +1095,25 @@ namespace
 
 namespace Noggit
 {
+    QImage decode_blp_to_qimage(BlizzardArchive::Listfile::FileKey const& key)
+    {
+      auto* app = Application::NoggitApplication::instance();
+      if (!app || !app->hasClientData() || !app->clientData()->exists(key))
+      {
+        return {};
+      }
+
+      try
+      {
+        blp_texture tex(key, NoggitRenderContext::BLP_RENDERER);
+        return blpr_blp_texture_to_qimage(tex);
+      }
+      catch (...)
+      {
+        return {};
+      }
+    }
+
     BLPRenderer& BLPRenderer::getInstance()
     {
         // Single instance: all OpenGL for this helper runs on the Qt GUI thread (see render_blp_to_pixmap).

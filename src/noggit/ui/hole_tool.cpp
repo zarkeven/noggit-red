@@ -3,6 +3,7 @@
 
 #include <QtWidgets/QDoubleSpinBox>
 #include <QtWidgets/QFormLayout>
+#include <QtWidgets/QLabel>
 #include <QtWidgets/QSlider>
 
 #include <cmath>
@@ -17,6 +18,12 @@ namespace Noggit
 
       setMinimumWidth(250);
       // setMaximumWidth(250);
+
+      auto hint = new QLabel(
+        tr("Ctrl+LMB add, Shift+LMB clear. Hold Alt to fill/clear the whole chunk. "
+           "Holes are 8×8 terrain units (MoP+ high-res)."), this);
+      hint->setWordWrap(true);
+      layout->addRow(hint);
 
       _radius_spin = new QDoubleSpinBox (this);
       _radius_spin->setRange (0.0f, 1000.0f);

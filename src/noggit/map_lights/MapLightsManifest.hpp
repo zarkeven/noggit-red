@@ -15,6 +15,7 @@ namespace Noggit::MapLights
   struct ManifestPointLight
   {
     std::uint32_t id = 0;
+    //! Absolute client/Y-up world position (editor space). Load still accepts retail server/GPS.
     float position_disk[3] {};
     float color[3] { 1.f, 1.f, 1.f };
     float attenuation_start = 0.f;
@@ -39,6 +40,7 @@ namespace Noggit::MapLights
   struct ManifestSpotLight
   {
     std::uint32_t id = 0;
+    //! Absolute client/Y-up world position (editor space). Load still accepts retail server/GPS.
     float position_disk[3] {};
     float color[3] { 1.f, 1.f, 1.f };
     float attenuation_start = 0.f;

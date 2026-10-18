@@ -39,7 +39,10 @@ public:
 
   void wait_until_loaded();
 
-  void error_on_loading();
+  virtual void error_on_loading();
+
+  //! Drop finished/failed flags so AsyncLoader can run finishLoading() again in place.
+  void begin_reload();
 
   [[nodiscard]]
   virtual bool is_required_when_saving() const;

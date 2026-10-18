@@ -57,14 +57,6 @@ namespace
     return glm::vec3(-y + ZEROPOINT, z, -x + ZEROPOINT);
   }
 
-  // Server Z-up radii (sx,sy,sz) → client Y-up (cx,cy,cz) matching server_to_noggit axes.
-  void server_radii_to_noggit(float sx, float sy, float sz, float& ox, float& oy, float& oz)
-  {
-    ox = sy;
-    oy = sz;
-    oz = sx;
-  }
-
   VolumetricFogEntry make_entry(VfogRecordRaw const& raw)
   {
     VolumetricFogEntry e;
@@ -73,9 +65,11 @@ namespace
     e.intensity[0] = raw.intensity[0];
     e.intensity[1] = raw.intensity[1];
     e.intensity[2] = raw.intensity[2];
+    // Position is server/GPS (wowlib); radii + quaternion stay in that frame for the shader test.
     e.position = server_to_noggit(raw.position[0], raw.position[1], raw.position[2]);
-    server_radii_to_noggit(raw.radius[0], raw.radius[1], raw.radius[2]
-                         , e.radius[0], e.radius[1], e.radius[2]);
+    e.radius[0] = raw.radius[0];
+    e.radius[1] = raw.radius[1];
+    e.radius[2] = raw.radius[2];
     e.rotation[0] = raw.rotation[0];
     e.rotation[1] = raw.rotation[1];
     e.rotation[2] = raw.rotation[2];

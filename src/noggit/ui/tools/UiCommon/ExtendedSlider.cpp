@@ -5,6 +5,7 @@
 #include <noggit/ui/FontAwesome.hpp>
 
 #include <cfloat>
+#include <cmath>
 
 #include <QCheckBox>
 #include <QHBoxLayout>
@@ -129,14 +130,35 @@ ExtendedSlider::ExtendedSlider(QWidget* parent)
               emit valueChanged(value());
           });
 
+  // TabletManager is a process-wide singleton. The context object must be
+  // `this` so the slot dies with the slider — a 3-arg functor connect leaks
+  // and crashes in QProgressBar after the texturing (or other) tool is destroyed.
   connect(_tablet_manager, &Noggit::TabletManager::pressureChanged,
-          [=](double pressure)
+          this,
+          [this](double)
           {
-              int p_value = (_ui.slider->maximum() - _ui.slider->minimum())
-                             * (value() / (_ui.doubleSpinBox->maximum() - _ui.doubleSpinBox->minimum()));
+            if (!_ui.pressureBar || !_ui.slider || !_ui.doubleSpinBox)
+              return;
 
-              _ui.pressureBar->setValue(p_value);
+            double const spin_range = _ui.doubleSpinBox->maximum() - _ui.doubleSpinBox->minimum();
+            if (!(spin_range > 0.0) || !std::isfinite(spin_range))
+              return;
+
+            double const t = value() / spin_range;
+            if (!std::isfinite(t))
+              return;
+
+            int const slider_range = _ui.slider->maximum() - _ui.slider->minimum();
+            int p_value = static_cast<int>(std::lround(static_cast<double>(slider_range) * t));
+            p_value = qBound(_ui.pressureBar->minimum(), p_value, _ui.pressureBar->maximum());
+            _ui.pressureBar->setValue(p_value);
           });
+}
+
+ExtendedSlider::~ExtendedSlider()
+{
+  if (_tablet_manager)
+    disconnect(_tablet_manager, &Noggit::TabletManager::pressureChanged, this, nullptr);
 }
 
 void ExtendedSlider::setMinimum(double min)

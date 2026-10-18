@@ -761,8 +761,7 @@ namespace Noggit::Integrations
 
     if (!GitCommandRunner::isGitRepository(projectPath()))
     {
-      result.message = QStringLiteral("Project folder is not a git repository.");
-      _last_error = result.message;
+      result.success = true;
       return result;
     }
 

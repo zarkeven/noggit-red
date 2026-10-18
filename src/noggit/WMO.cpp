@@ -1,6 +1,8 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 
 #include <ClientFile.hpp>
+#include <Listfile.hpp>
+#include <math/bounding_box.hpp>
 #include <math/frustum.hpp>
 #include <math/ray.hpp>
 #include <noggit/application/NoggitApplication.hpp>
@@ -14,13 +16,20 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <glm/common.hpp>
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include <QtCore/QSettings>
 
 namespace
 {
@@ -56,12 +65,48 @@ WMO::~WMO()
 {
 }
 
+void WMO::setup_missing_placeholder()
+{
+  extents[0] = glm::vec3(-5.f, -5.f, -5.f);
+  extents[1] = glm::vec3( 5.f,  5.f,  5.f);
+}
+
+void WMO::error_on_loading()
+{
+  setup_missing_placeholder();
+  AsyncObject::error_on_loading();
+}
+
+void WMO::begin_overlay_reload()
+{
+  _renderer.unload();
+  groups.clear();
+  materials.clear();
+  material_uv_speed.clear();
+  textures.clear();
+  models.clear();
+  modelis.clear();
+  model_nearest_light_vector.clear();
+  lights.clear();
+  fogs.clear();
+  doodadsets.clear();
+  doodad_file_data_ids.clear();
+  doodad_color_mult.clear();
+  group_file_data_ids.clear();
+  global_ambient_volumes.clear();
+  doodad_ambient_volumes.clear();
+  skybox.reset();
+  uses_modi_doodads = false;
+  begin_reload();
+}
+
 void WMO::finishLoading ()
 {
   auto* client_data = Noggit::Application::NoggitApplication::instance()->clientData();
-  BlizzardArchive::ClientFile f(_file_key.filepath(), client_data);
+  BlizzardArchive::ClientFile f(_file_key, client_data);
   if (f.isEof()) {
     LogError << "Error loading WMO \"" << _file_key.stringRepr() << "\"." << std::endl;
+    error_on_loading();
     return;
   }
 
@@ -78,6 +123,7 @@ void WMO::finishLoading ()
   unsigned int nTextures = 0, nGroups = 0, nP = 0, nLights = 0, nModels = 0, nDoodads = 0, nDoodadSets = 0;
 
   std::vector<char> texbuf;
+  std::vector<char> modd_blob;
   std::map<std::uint32_t, std::uint32_t> texture_key_to_inmem_index;
   bool have_motx = false;
 
@@ -189,6 +235,19 @@ void WMO::finishLoading ()
         }
         break;
       }
+      case 'MOUV':
+      {
+        // wowlib UVAnimation: two C2Vector translation speeds, same count as MOMT.
+        if (size > kMaxWmoChunkBytes || (size % 16u) != 0)
+          throw std::runtime_error("MOUV chunk invalid in " + _file_key.stringRepr());
+        std::size_t const n = size / 16u;
+        material_uv_speed.resize(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+          f.read(material_uv_speed[i].data(), 16);
+        }
+        break;
+      }
       case 'MOGN':
       {
         groupnames = reinterpret_cast<char const*>(f.getPointer());
@@ -281,50 +340,12 @@ void WMO::finishLoading ()
       }
       case 'MODD':
       {
+        // wowlib: MODI/MODN may follow MODD (8dru_burltreewmo_c01 ships MODD then MODI).
+        // Resolve FileDataIDs after the chunk loop, same as MOMT/MOTX.
         if (size > kMaxWmoChunkBytes || (size % 0x28) != 0)
           throw std::runtime_error("MODD chunk invalid in " + _file_key.stringRepr());
-        modelis.reserve(size / 0x28);
-        for (size_t i = 0; i < size / 0x28; ++i)
-        {
-          struct
-          {
-            uint32_t name_offset : 24;
-            uint32_t flag_AcceptProjTex : 1;
-            uint32_t flag_0x2 : 1;
-            uint32_t flag_0x4 : 1;
-            uint32_t flag_0x8 : 1;
-            uint32_t flags_unused : 4;
-          } x;
-
-          size_t after_entry(f.getPos() + 0x28);
-          f.read(&x, sizeof(x));
-
-          BlizzardArchive::Listfile::FileKey doodad_key;
-          if (uses_modi_doodads)
-          {
-            if (x.name_offset >= doodad_file_data_ids.size() || doodad_file_data_ids[x.name_offset] == 0)
-            {
-              f.seek(after_entry);
-              continue;
-            }
-            std::uint32_t const fdid = doodad_file_data_ids[x.name_offset];
-            doodad_key = BlizzardArchive::Listfile::FileKey(fdid);
-            doodad_key.deduceOtherComponent(client_data->listfile());
-          }
-          else if (ddnames)
-          {
-            doodad_key = BlizzardArchive::Listfile::FileKey(ddnames + x.name_offset);
-          }
-          else
-          {
-            f.seek(after_entry);
-            continue;
-          }
-
-          modelis.emplace_back(doodad_key, &f, _context);
-          model_nearest_light_vector.emplace_back();
-          f.seek(after_entry);
-        }
+        modd_blob.resize(size);
+        f.read(modd_blob.data(), size);
         break;
       }
       case 'MFOG':
@@ -344,6 +365,41 @@ void WMO::finishLoading ()
     }
 
     f.seek(chunk_end);
+  }
+
+  if (!modd_blob.empty())
+  {
+    std::size_t const n_doodads = modd_blob.size() / 0x28;
+    modelis.reserve(n_doodads);
+    model_nearest_light_vector.reserve(n_doodads);
+    for (std::size_t i = 0; i < n_doodads; ++i)
+    {
+      char const* rec = modd_blob.data() + i * 0x28;
+      std::uint32_t name_and_flags = 0;
+      std::memcpy(&name_and_flags, rec, 4);
+      std::uint32_t const name_index = name_and_flags & 0x00FFFFFFu;
+
+      BlizzardArchive::Listfile::FileKey doodad_key;
+      if (uses_modi_doodads
+          && name_index < doodad_file_data_ids.size()
+          && doodad_file_data_ids[name_index] != 0)
+      {
+        std::uint32_t const fdid = doodad_file_data_ids[name_index];
+        doodad_key = BlizzardArchive::Listfile::FileKey(fdid);
+        doodad_key.deduceOtherComponent(client_data->listfile());
+      }
+      else if (!uses_modi_doodads && ddnames)
+      {
+        doodad_key = BlizzardArchive::Listfile::FileKey(ddnames + name_index);
+      }
+      else
+      {
+        doodad_key = BlizzardArchive::Listfile::FileKey(static_cast<std::uint32_t>(0));
+      }
+
+      modelis.emplace_back(doodad_key, rec, _context);
+      model_nearest_light_vector.emplace_back();
+    }
   }
 
   // Resolve MOMT textures after MOTX is known (wowlib: MOTX present → byte offsets;
@@ -435,29 +491,86 @@ std::vector<float> WMO::intersect (math::ray const& ray, bool do_exterior) const
 
 std::map<uint32_t, std::vector<wmo_doodad_instance>> WMO::doodads_per_group(uint16_t doodadset) const
 {
+  return doodads_per_groups({ doodadset });
+}
+
+std::map<uint32_t, std::vector<wmo_doodad_instance>> WMO::doodads_per_groups(std::vector<uint16_t> const& sets) const
+{
   std::map<uint32_t, std::vector<wmo_doodad_instance>> doodads;
+  std::set<std::pair<uint32_t, uint16_t>> seen;
 
-  if (doodadset >= doodadsets.size())
+  auto add_set = [&](uint16_t doodadset)
   {
-    LogError << "Invalid doodadset for instance of wmo " << _file_key.stringRepr() << std::endl;
-    return doodads;
-  }
-
-  auto const& dset = doodadsets[doodadset];
-  uint32_t start = dset.start, end = start + dset.size;
-
-  for (int i = 0; i < groups.size(); ++i)
-  {
-    for (uint16_t ref : groups[i].doodad_ref())
+    if (doodadset >= doodadsets.size())
     {
-      if (ref >= start && ref < end && ref < modelis.size())
+      if (doodadset != 0)
       {
-        doodads[i].push_back(modelis[ref]);
+        LogError << "Invalid doodadset " << doodadset << " for instance of wmo "
+                 << _file_key.stringRepr() << std::endl;
       }
+      return;
+    }
+
+    auto const& dset = doodadsets[doodadset];
+    if (dset.size <= 0)
+    {
+      return;
+    }
+
+    uint32_t const start = static_cast<uint32_t>(dset.start);
+    uint32_t const end = start + static_cast<uint32_t>(dset.size);
+
+    std::set<uint16_t> placed;
+
+    for (int i = 0; i < static_cast<int>(groups.size()); ++i)
+    {
+      for (uint16_t ref : groups[i].doodad_ref())
+      {
+        if (ref >= start && ref < end && ref < modelis.size()
+            && seen.insert({ static_cast<uint32_t>(i), ref }).second)
+        {
+          doodads[i].push_back(modelis[ref]);
+          placed.insert(ref);
+        }
+      }
+    }
+
+    // wowlib: MODR is optional (has_doodads). If the group file has no refs,
+    // still instance every doodad in the MODS range so exclusive sets render.
+    for (uint32_t ref = start; ref < end && ref < modelis.size(); ++ref)
+    {
+      auto const idx = static_cast<uint16_t>(ref);
+      if (placed.insert(idx).second
+          && seen.insert({ 0u, idx }).second)
+      {
+        doodads[0].push_back(modelis[ref]);
+      }
+    }
+  };
+
+  // wowlib SMODoodadSet: set 0 (Set_$DefaultGlobal) is additive and always shown.
+  add_set(0);
+  for (uint16_t const set : sets)
+  {
+    if (set != 0)
+    {
+      add_set(set);
     }
   }
 
   return doodads;
+}
+
+std::uint16_t WMO::suggested_doodad_set_index() const
+{
+  for (std::size_t i = 0; i < doodadsets.size(); ++i)
+  {
+    if (doodadsets[i].size > 0)
+    {
+      return static_cast<std::uint16_t>(i);
+    }
+  }
+  return 0;
 }
 
 [[nodiscard]]
@@ -587,11 +700,17 @@ WMOGroup::WMOGroup(WMOGroup const& other)
   , _texcoords_2(other._texcoords_2)
   , _vertex_colors(other._vertex_colors)
   , _indices(other._indices)
+  , _terrain_cut_planes(other._terrain_cut_planes)
   , _renderer(this)
 {
   if (other.lq)
   {
     lq = std::make_unique<wmo_liquid>(*other.lq.get());
+  }
+
+  if (!_batches.empty() && !_vertices.empty())
+  {
+    _renderer.initRenderBatches();
   }
 }
 
@@ -659,6 +778,7 @@ void WMOGroup::load()
   _vertex_colors.clear();
   _batches.clear();
   _doodad_ref.clear();
+  _terrain_cut_planes.clear();
   lq.reset();
 
   // Modern groups may contain 3–4 MOTV chunks (mesh UVs + atlas tile UVs). Collect all
@@ -703,8 +823,10 @@ void WMOGroup::load()
           else
             fog = header.fogs[0];
         }
-        BoundingBoxMin = ::glm::vec3(header.box1[0], header.box1[2], -header.box1[1]);
-        BoundingBoxMax = ::glm::vec3(header.box2[0], header.box2[2], -header.box2[1]);
+        glm::vec3 const box_a(header.box1[0], header.box1[2], -header.box1[1]);
+        glm::vec3 const box_b(header.box2[0], header.box2[2], -header.box2[1]);
+        BoundingBoxMin = glm::min(box_a, box_b);
+        BoundingBoxMax = glm::max(box_a, box_b);
         // Leave position at first subchunk (do not consume MOGP size).
         break;
       }
@@ -854,6 +976,56 @@ void WMOGroup::load()
         f.seek(payload_pos + size);
         break;
       }
+      case 'MOPL':
+      {
+        // wowlib: C4Plane terrain_cut_planes[<=32], requires can_cut_terrain.
+        _terrain_cut_planes.clear();
+        if (size > kMaxWmoChunkBytes || (size % 16u) != 0)
+        {
+          LogError << "MOPL chunk invalid in WMO \"" << fname << "\"." << std::endl;
+          f.seek(payload_pos + size);
+          break;
+        }
+
+        struct C4PlaneDisk
+        {
+          float nx, ny, nz, distance;
+        };
+        static_assert(sizeof(C4PlaneDisk) == 16, "C4Plane is 16 bytes");
+
+        std::size_t const disk_count = size / sizeof(C4PlaneDisk);
+        std::vector<C4PlaneDisk> raw(disk_count);
+        if (disk_count != 0)
+        {
+          f.read(raw.data(), size);
+        }
+
+        std::size_t const keep = std::min(disk_count, static_cast<std::size_t>(32));
+        _terrain_cut_planes.reserve(keep);
+        for (std::size_t i = 0; i < keep; ++i)
+        {
+          // Same axis conversion as MOVT: Blizzard (x, y, z) -> Noggit (x, z, -y).
+          glm::vec3 const n(raw[i].nx, raw[i].nz, -raw[i].ny);
+          _terrain_cut_planes.emplace_back(n.x, n.y, n.z, raw[i].distance);
+        }
+
+        static bool log_wmo_terrain_cut = false;
+        static bool log_wmo_terrain_cut_read = false;
+        if (!log_wmo_terrain_cut_read)
+        {
+          QSettings settings;
+          log_wmo_terrain_cut = settings.value("log_wmo_terrain_cut", false).toBool();
+          log_wmo_terrain_cut_read = true;
+        }
+        if (log_wmo_terrain_cut && !_terrain_cut_planes.empty())
+        {
+          LogDebug << "WMO \"" << fname << "\" group \"" << name
+                   << "\" MOPL planes=" << _terrain_cut_planes.size()
+                   << " can_cut_terrain=" << int(header.flags2.can_cut_terrain)
+                   << std::endl;
+        }
+        break;
+      }
       default:
       {
         f.seek(payload_pos + size);
@@ -900,6 +1072,12 @@ void WMOGroup::load()
         if (primary_mag < 0.0001f && atlas_mag > 8.f)
           _texcoords[v] = _texcoords_2[v];
       }
+    }
+    else if (_texcoords_2.empty() && !_texcoords.empty())
+    {
+      // Shader 21/23 samples texcoord_2. A single MOTV (typical of LOD groups)
+      // would otherwise fetch (0,0) on the atlas and shade black.
+      _texcoords_2 = _texcoords;
     }
   }
 
@@ -958,6 +1136,23 @@ void WMOGroup::load_mocv(BlizzardArchive::ClientFile& f, uint32_t size)
   for (size_t i(0); i < count; ++i)
   {
     _vertex_colors[i] = colorFromInt(colors[i]);
+  }
+
+  // SMOGroup::CVERTS2 (0x1000000): if has_vertex_color (0x4) is clear, this is the
+  // only MOCV and only its alpha is used for texture blending. RGB must not affect
+  // lighting, and FixColorVertexAlpha must not run on this chunk (wowdev / wowlib).
+  // Tower exteriors like 6du_highmaulraid_tower04 ship white MOCV here; treating it
+  // as lighting flattens exterior shading.
+  if (!header.flags.has_vertex_color && header.flags.use_mocv2_for_texture_blending)
+  {
+    for (auto& color : _vertex_colors)
+    {
+      color.x = 0.f;
+      color.y = 0.f;
+      color.z = 0.f;
+    }
+    f.seekRelative(size);
+    return;
   }
 
   if (wmo->flags.do_not_fix_vertex_color_alpha)
@@ -1047,43 +1242,65 @@ bool WMOGroup::is_visible( glm::mat4x4 const& transform
                          , display_mode display
                          ) const
 {
-   // glm::vec3 pos = transform * glm::vec4(center, 0);
-   // 
-    // glm::vec3 pos = transform[3] * glm::vec4(center, 1.0f);
-    // glm::vec3 test_pos = transform[3] + glm::vec4(center, 0);
-    // glm::vec3 test_pos2 = transform[3];
+  math::aabb const local(BoundingBoxMin, BoundingBoxMax);
+  glm::vec3 wmin(std::numeric_limits<float>::max());
+  glm::vec3 wmax(std::numeric_limits<float>::lowest());
+  for (auto const& c : local.all_corners())
+  {
+    glm::vec3 const w = glm::vec3(transform * glm::vec4(c, 1.0f));
+    wmin = glm::min(wmin, w);
+    wmax = glm::max(wmax, w);
+  }
 
-
-    // TODO center is just the center of the group vertex box, and rad is distance from box max to center.
-    // to do operation on group we need to get its true position
-    // 
-    // adjusted group transform mat = 
-    glm::vec3 pos = transform *  glm::vec4(center, 1.0f);
+  glm::vec3 const center_w = (wmin + wmax) * 0.5f;
+  float const rad_w = glm::distance(wmin, wmax) * 0.5f;
 
   float dist = display == display_mode::in_3D
-    ? glm::distance(pos, camera) - rad
-    : std::abs(pos.y - camera.y) - rad;
+    ? glm::distance(center_w, camera) - rad_w
+    : std::abs(center_w.y - camera.y) - rad_w;
 
-  // Camera is within the bounding sphere, always draw
   if (dist < 0)
-      return true;
-
-  float cull = cull_distance;
+  {
+    return true;
+  }
 
   if (dist > cull_distance)
-      return false;
-
-
-  if (!frustum.intersects(pos + BoundingBoxMin, pos + BoundingBoxMax))
   {
     return false;
   }
 
-  return true;
+  return frustum.intersects(wmax, wmin);
+}
+
+bool WMOGroup::is_mesh_in_frustum( glm::mat4x4 const& transform
+                                 , math::frustum const& frustum
+                                 ) const
+{
+  // Uses the vertex-derived bounds rather than the MOGP header box: these are
+  // accumulated from the very vertices about to be drawn, so they can never be
+  // too small and cull away visible geometry.
+  if (!(VertexBoxMin.x <= VertexBoxMax.x
+        && VertexBoxMin.y <= VertexBoxMax.y
+        && VertexBoxMin.z <= VertexBoxMax.z))
+  {
+    return true;
+  }
+
+  math::aabb const local(VertexBoxMin, VertexBoxMax);
+  glm::vec3 wmin(std::numeric_limits<float>::max());
+  glm::vec3 wmax(std::numeric_limits<float>::lowest());
+  for (auto const& c : local.all_corners())
+  {
+    glm::vec3 const w = glm::vec3(transform * glm::vec4(c, 1.0f));
+    wmin = glm::min(wmin, w);
+    wmax = glm::max(wmax, w);
+  }
+
+  return frustum.intersects(wmax, wmin);
 }
 
 [[nodiscard]]
-std::vector<uint16_t> WMOGroup::doodad_ref() const
+std::vector<uint16_t> const& WMOGroup::doodad_ref() const
 {
   return _doodad_ref;
 }
@@ -1098,6 +1315,12 @@ bool WMOGroup::has_skybox() const
 bool WMOGroup::is_indoor() const
 {
   return header.flags.indoor;
+}
+
+[[nodiscard]]
+bool WMOGroup::has_drawable_mesh() const
+{
+  return !_vertices.empty() && !_indices.empty() && !_batches.empty();
 }
 
 [[nodiscard]]
@@ -1213,6 +1436,12 @@ void WMOManager::unload_all(Noggit::NoggitRenderContext context)
         }
         , context
     );
+}
+
+void WMOManager::visit(Noggit::NoggitRenderContext context
+                     , std::function<void (BlizzardArchive::Listfile::FileKey const&, WMO&)> fun)
+{
+  _.context_aware_apply(std::move(fun), context);
 }
 
 bool wmo_triangle_material_info::isTransFace() const

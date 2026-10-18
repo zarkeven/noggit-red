@@ -8,6 +8,7 @@ class MapView;
 class QPushButton;
 class QLabel;
 class QSlider;
+class QHideEvent;
 
 namespace Noggit::Ui
 {
@@ -27,6 +28,9 @@ namespace Noggit::Ui
 
   signals:
     void createRampRequested();
+
+  protected:
+    void hideEvent(QHideEvent* event) override;
 
   private:
     void updatePickButtonHighlight();

@@ -2,7 +2,9 @@
 
 #include <noggit/Alphamap.hpp>
 #include <noggit/application/NoggitApplication.hpp>
+#include <noggit/adt/AdtCommon.hpp>
 #include <noggit/adt/AdtTileReader.hpp>
+#include <noggit/adt/SplitAdtWriter.hpp>
 #include <noggit/Log.h>
 #include <noggit/MapChunk.h>
 #include <noggit/MapTile.h>
@@ -169,9 +171,14 @@ void MapTile::waitForChildrenLoaded()
   {
     for (int j = 0; j < 16; ++j)
     {
-      for (int k = 0; k < mChunks[i][j].get()->texture_set->num(); ++k)
+      auto* tex = mChunks[i][j] ? mChunks[i][j]->texture_set.get() : nullptr;
+      if (!tex)
       {
-        (*mChunks[i][j].get()->texture_set->getTextures())[k].get()->wait_until_loaded();
+        continue;
+      }
+      for (int k = 0; k < tex->num(); ++k)
+      {
+        (*tex->getTextures())[k].get()->wait_until_loaded();
       }
     }
   }
@@ -203,6 +210,7 @@ void MapTile::finishLoading()
 
   auto* client_data = Noggit::Application::NoggitApplication::instance()->clientData();
   BlizzardArchive::ClientFile theFile(_file_key, client_data);
+  noggit::adt::AdtDoodadSetTables doodad_set_tables;
 
   // Shadowlands (and other split-ADT clients): combine root + _tex0 + _obj0 into one buffer
   // so legacy MHDR-offset parsing sees textures, alphamaps, MTXP, and object instances.
@@ -218,16 +226,28 @@ void MapTile::finishLoading()
       std::vector<char> root_buf(theFile.getBuffer(), theFile.getBuffer() + theFile.getSize());
       std::vector<char> tex0_buf;
       std::vector<char> obj0_buf;
+      std::vector<char> obj1_buf;
       noggit::adt::read_archive_file(client_data, BlizzardArchive::Listfile::FileKey(stem + "_tex0.adt"), tex0_buf);
       noggit::adt::read_archive_file(client_data, BlizzardArchive::Listfile::FileKey(stem + "_obj0.adt"), obj0_buf);
-      if (!tex0_buf.empty() || !obj0_buf.empty())
+      noggit::adt::read_archive_file(client_data, BlizzardArchive::Listfile::FileKey(stem + "_obj1.adt"), obj1_buf);
+      doodad_set_tables = noggit::adt::parse_doodad_set_tables(obj0_buf);
+      if (doodad_set_tables.mwdr.empty() && doodad_set_tables.mwds.empty() && !obj1_buf.empty())
       {
-        auto merged = noggit::adt::merge_split_adt_tile(std::move(root_buf), tex0_buf, obj0_buf);
-        theFile.setBuffer(merged);
-        theFile.seek(0);
-        LogDebug << "Merged split ADT for " << root_path << " (tex0=" << tex0_buf.size()
-                 << " obj0=" << obj0_buf.size() << " merged=" << merged.size() << ")." << std::endl;
+        doodad_set_tables = noggit::adt::parse_doodad_set_tables(obj1_buf);
       }
+      // Always merge: Cata+ roots omit MCIN (wowlib). Empty siblings still get a
+      // synthesized MCIN from the 256 root MCNKs. Skipping merge made Header.mcin
+      // stay 0 so finishLoading parsed MHDR as the chunk index.
+      auto merged = noggit::adt::merge_split_adt_tile(std::move(root_buf), tex0_buf, obj0_buf);
+      auto merged_tables = noggit::adt::parse_doodad_set_tables(merged);
+      if (!merged_tables.mwdr.empty() || !merged_tables.mwds.empty())
+      {
+        doodad_set_tables = std::move(merged_tables);
+      }
+      theFile.setBuffer(merged);
+      theFile.seek(0);
+      LogDebug << "Merged split ADT for " << root_path << " (tex0=" << tex0_buf.size()
+               << " obj0=" << obj0_buf.size() << " merged=" << merged.size() << ")." << std::endl;
     }
   }
 
@@ -276,17 +296,52 @@ void MapTile::finishLoading()
   mFlags = Header.flags;
 
   // - MCIN ----------------------------------------------
+  // Cata+ split roots omit MCIN (wowlib). Noggit merge synthesizes it; if merge
+  // was skipped, Header.mcin is 0 and 0x14 is inside MHDR — do not trust that.
 
-  theFile.seek(Header.mcin + 0x14);
-  theFile.read(&fourcc, 4);
-  theFile.seekRelative(4);
-
-  assert(fourcc == 'MCIN');
-
-  for (int i = 0; i < 256; ++i)
+  std::memset(lMCNKOffsets, 0, sizeof(lMCNKOffsets));
+  bool have_mcin = false;
+  if (Header.mcin != 0)
   {
-    theFile.read(&lMCNKOffsets[i], 4);
-    theFile.seekRelative(0xC);
+    theFile.seek(Header.mcin + 0x14);
+    theFile.read(&fourcc, 4);
+    theFile.seekRelative(4);
+    have_mcin = (fourcc == 'MCIN');
+  }
+
+  if (have_mcin)
+  {
+    for (int i = 0; i < 256; ++i)
+    {
+      theFile.read(&lMCNKOffsets[i], 4);
+      theFile.seekRelative(0xC);
+    }
+  }
+  else
+  {
+    LogError << "MCIN missing or invalid on tile " << index.x << "," << index.z
+             << " — scanning top-level MCNKs" << std::endl;
+    std::size_t pos = 0;
+    int n = 0;
+    while (pos + 8 <= theFile.getSize() && n < 256)
+    {
+      theFile.seek(pos);
+      uint32_t cc = 0;
+      uint32_t sz = 0;
+      if (theFile.read(&cc, 4) != 4 || theFile.read(&sz, 4) != 4)
+      {
+        break;
+      }
+      if (cc == 'MCNK')
+      {
+        lMCNKOffsets[n++] = static_cast<uint32_t>(pos);
+      }
+      if (sz > theFile.getSize() - (pos + 8))
+      {
+        break;
+      }
+      pos += 8u + static_cast<std::size_t>(sz);
+    }
   }
 
   // - MTEX / MDID ---------------------------------------
@@ -598,7 +653,6 @@ void MapTile::finishLoading()
   {
     // Legion+: MDDF flag 0x40 / MODF flag 0x8 mean nameID is a FileDataID (no MMDX/MWMO).
     constexpr std::uint16_t k_mddf_entry_is_fdid = 0x40;
-    constexpr std::uint16_t k_modf_entry_is_fdid = 0x8;
 
     auto* listfile = client_data ? client_data->listfile() : nullptr;
 
@@ -633,7 +687,13 @@ void MapTile::finishLoading()
 
       try
       {
-        add_model(_world->add_wmo_instance(WMOInstance(path, &object, _context),
+        WMOInstance instance(path, &object, _context);
+        if ((object.flags & k_modf_use_sets_from_mwds) != 0)
+        {
+          instance.set_mwds_doodad_sets(
+            doodad_set_tables.sets_for_range_index(object.doodadSet));
+        }
+        add_model(_world->add_wmo_instance(std::move(instance),
                                            _tile_is_being_reloaded, false));
       }
       catch (std::exception const& e)
@@ -697,7 +757,7 @@ void MapTile::finishLoading()
     try
     {
       theFile.seek(mcnk_ofs);
-      mChunks[x][z] = std::make_unique<MapChunk> (this, &theFile, mBigAlpha, _mode, _context, false, 0, _load_textures);
+      mChunks[x][z] = std::make_unique<MapChunk> (this, &theFile, mBigAlpha, _mode, _context, false, nextChunk, _load_textures);
       _renderer.initChunkData(mChunks[x][z].get());
     }
     catch (std::exception const& e)
@@ -901,10 +961,20 @@ bool MapTile::GetVertex(float x, float z, glm::vec3 *V)
 
 void MapTile::getVertexInternal(float x, float z, glm::vec3* v)
 {
+  if (!v)
+    return;
+
   int xcol = (int)((x - xbase) / CHUNKSIZE);
   int ycol = (int)((z - zbase) / CHUNKSIZE);
 
-  mChunks[ycol][xcol]->getVertexInternal(x, z, v);
+  if (xcol < 0 || xcol > 15 || ycol < 0 || ycol > 15)
+    return;
+
+  MapChunk* chunk = mChunks[ycol][xcol].get();
+  if (!chunk)
+    return;
+
+  chunk->getVertexInternal(x, z, v);
 }
 
 /// --- Only saving related below this line. --------------------------
@@ -929,23 +999,18 @@ void MapTile::setAdtPointLightCap(std::uint32_t cap_wow_style)
 
 void MapTile::saveTile(World* world)
 {
-  // if we want to save a duplicate with mclq in a separate folder
-  /*
-  save(world, false);
-
-  if (NoggitSettings.value("use_mclq_liquids_export", false).toBool())
-  {
-    save(world, true);
-  }
-  */
-
   QSettings settings;
   bool use_mclq = settings.value("use_mclq_liquids_export", false).toBool();
 
-  save(world, use_mclq);
+  save(world, use_mclq, false);
 }
 
-void MapTile::save(World* world, bool save_using_mclq_liquids)
+void MapTile::saveTile(World* world, bool save_using_mclq_liquids, bool quiet)
+{
+  save(world, save_using_mclq_liquids, quiet);
+}
+
+void MapTile::save(World* world, bool save_using_mclq_liquids, bool quiet)
 {
   auto& checkout_mgr = Noggit::Integrations::MapCheckoutManager::instance();
   if (!checkout_mgr.canSaveTile(index))
@@ -959,7 +1024,15 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
 
   checkout_mgr.recordSuccessfulSave(index);
 
-  Log << "Saving ADT \"" << _file_key.stringRepr() << "\"." << std::endl;
+  auto* client_data = Noggit::Application::NoggitApplication::instance()->clientData();
+  if (client_data && client_data->version() != BlizzardArchive::ClientVersion::WOTLK)
+  {
+    Noggit::Adt::save_split_tile(this, world, save_using_mclq_liquids, quiet);
+    return;
+  }
+
+  if (!quiet)
+    Log << "Saving ADT \"" << _file_key.stringRepr() << "\"." << std::endl;
 
   int lID;  // This is a global counting variable. Do not store something in here you need later.
   std::vector<WMOInstance*> lObjectInstances;
@@ -1067,6 +1140,7 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
 
   // Now write the file.
   util::sExtendableArray lADTFile;
+  lADTFile.Reserve (4u * 1024u * 1024u);
 
   int lCurrentPosition = 0;
 
@@ -1108,11 +1182,10 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
   // MTEX data
   for (auto const& texture : lTextures)
   {
-    lADTFile.Insert(lCurrentPosition, static_cast<unsigned long>(texture.first.size() + 1), texture.first.c_str());
+    lADTFile.Append(static_cast<unsigned long>(texture.first.size() + 1), texture.first.c_str());
 
     lCurrentPosition += static_cast<int>(texture.first.size() + 1);
     lADTFile.GetPointer<sChunkHeader>(lMTEX_Position)->mSize += static_cast<int>(texture.first.size() + 1);
-    LogDebug << "Added texture \"" << texture.first << "\"." << std::endl;
   }
 
   // MMDX
@@ -1127,10 +1200,10 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
   for (auto it = lModels.begin(); it != lModels.end(); ++it)
   {
     it->second.filenamePosition = lADTFile.GetPointer<sChunkHeader>(lMMDX_Position)->mSize;
-    lADTFile.Insert(lCurrentPosition, static_cast<unsigned long>(it->first.size() + 1), misc::normalize_adt_filename(it->first).c_str());
-    lCurrentPosition += static_cast<int>(it->first.size() + 1);
-    lADTFile.GetPointer<sChunkHeader>(lMMDX_Position)->mSize += static_cast<int>(it->first.size() + 1);
-    LogDebug << "Added model \"" << it->first << "\"." << std::endl;
+    auto const normalized = misc::normalize_adt_filename(it->first);
+    lADTFile.Append(static_cast<unsigned long>(normalized.size() + 1), normalized.c_str());
+    lCurrentPosition += static_cast<int>(normalized.size() + 1);
+    lADTFile.GetPointer<sChunkHeader>(lMMDX_Position)->mSize += static_cast<int>(normalized.size() + 1);
   }
 
   // MMID
@@ -1164,10 +1237,10 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
   for (auto& object : lObjects)
   {
     object.second.filenamePosition = lADTFile.GetPointer<sChunkHeader>(lMWMO_Position)->mSize;
-    lADTFile.Insert(lCurrentPosition, static_cast<unsigned long>(object.first.size() + 1), misc::normalize_adt_filename(object.first).c_str());
-    lCurrentPosition += static_cast<int>(object.first.size() + 1);
-    lADTFile.GetPointer<sChunkHeader>(lMWMO_Position)->mSize += static_cast<int>(object.first.size() + 1);
-    LogDebug << "Added object \"" << object.first << "\"." << std::endl;
+    auto const normalized = misc::normalize_adt_filename(object.first);
+    lADTFile.Append(static_cast<unsigned long>(normalized.size() + 1), normalized.c_str());
+    lCurrentPosition += static_cast<int>(normalized.size() + 1);
+    lADTFile.GetPointer<sChunkHeader>(lMWMO_Position)->mSize += static_cast<int>(normalized.size() + 1);
   }
 
   // MWID
@@ -1227,8 +1300,6 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
 
   lCurrentPosition += 8 + lMDDF_Size;
 
-  LogDebug << "Added " << lID << " doodads to MDDF" << std::endl;
-
   // MODF
   int lMODF_Size = static_cast<int>(0x40 * lObjectInstances.size());
   lADTFile.Extend(8 + lMODF_Size);
@@ -1272,8 +1343,6 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
     lMODF_Data[lID].scale = (uint16_t)(object->scale * 1024);
     lID++;
   }
-
-  LogDebug << "Added " << lID << " wmos to MODF" << std::endl;
 
   lCurrentPosition += 8 + lMODF_Size;
 
@@ -1346,23 +1415,9 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
 #endif
 
   {
-    BlizzardArchive::ClientFile f(_file_key.filepath(), Noggit::Application::NoggitApplication::instance()->clientData()
-      , BlizzardArchive::ClientFile::NEW_FILE);
-    // \todo This sounds wrong. There shouldn't *be* unused nulls to
-    // begin with.
-    f.setBuffer(lADTFile.data_up_to(lCurrentPosition)); // cleaning unused nulls at the end of file
-    f.save();
-
-    // adspartan's way, save MCLQ files separately
-    /*
-        if (save_using_mclq_liquids)
-    {
-      f.save_file_to_folder(NoggitSettings.value("project/mclq_liquids_path").toString().toStdString());
-    }
-    else
-    {
-      f.save();
-    }*/
+    auto* const cd = Noggit::Application::NoggitApplication::instance()->clientData();
+    auto buf = lADTFile.take_up_to(static_cast<std::size_t>(lCurrentPosition));
+    Noggit::Adt::write_overlay_file(_file_key.filepath(), buf.data(), buf.size(), cd, !quiet);
   }
 
   lObjectInstances.clear();
@@ -1521,10 +1576,22 @@ std::vector<uint32_t>* MapTile::get_uids()
 
 void MapTile::initEmptyChunks()
 {
+  // nextChunk is the MCIN index (iy * 16 + ix). MapChunk empty-init maps that
+  // onto px = ix, py = iy so mChunks[iy][ix] matches getChunk / TileRender.
   for (int nextChunk = 0; nextChunk < 256; ++nextChunk)
   {
-    mChunks[nextChunk / 16][nextChunk % 16] = std::make_unique<MapChunk> (this, nullptr, mBigAlpha, _mode, _context, true, nextChunk);
+    unsigned const x = nextChunk / 16;
+    unsigned const z = nextChunk % 16;
+    mChunks[x][z] = std::make_unique<MapChunk> (this, nullptr, mBigAlpha, _mode, _context, true, nextChunk, _load_textures);
+    _renderer.initChunkData(mChunks[x][z].get());
   }
+
+  // Wizard save builds tiles in-memory and then enters that World. Without
+  // finished=true TileRender skips the ADT and loadTile treats it as "already
+  // queued", so the untextured plane never appears.
+  markExtentsDirty();
+  finished = true;
+  _state_changed.notify_all();
 }
 
 QImage MapTile::getHeightmapImage(float min_height, float max_height)
@@ -1707,7 +1774,7 @@ QImage MapTile::getAlphamapImage(std::string const& filename)
   return std::move(image);
 }
 
-void MapTile::setHeightmapImage(QImage const& baseimage, float min_height, float max_height, int mode, bool tiledEdges) // image
+void MapTile::setHeightmapImage(QImage const& baseimage, float min_height, float max_height, int mode, bool tiledEdges, bool skip_transparent) // image
 {
   auto image = baseimage.convertToFormat(QImage::Format_RGBA64);
 
@@ -1741,13 +1808,19 @@ void MapTile::setHeightmapImage(QImage const& baseimage, float min_height, float
               continue;
           }
 
+          QColor const pixel = image.pixelColor((k * 16) + x, (l * 16) + y);
+          if (skip_transparent && pixel.alpha() < 8)
+          {
+            continue;
+          }
+
           switch (image.depth())
           {
             case 8:
             case 16:
             case 32:
             {
-              float const ratio = qGray(image.pixel((k * 16) + x, (l * 16) + y)) / 255.0f; // 0.0 - 1.0
+              float const ratio = qGray(pixel.rgb()) / 255.0f; // 0.0 - 1.0
               float const new_height = (height_range * ratio) + min_height;
 
               float test_newheight = (ratio + min_height) * (height_range);
@@ -1776,7 +1849,7 @@ void MapTile::setHeightmapImage(QImage const& baseimage, float min_height, float
 
             case 64:
             {
-              double const ratio = image.pixelColor((k * 16) + x, (l * 16) + y).redF(); // 0.0 - 1.0
+              double const ratio = pixel.redF(); // 0.0 - 1.0
               float new_height = height_range * ratio + min_height;
 
               switch (mode)
@@ -1885,7 +1958,7 @@ void MapTile::setHeightmapImage(QImage const& baseimage, float min_height, float
   }
 }
 
-void MapTile::setAlphaImage(QImage const& baseimage, unsigned layer, bool cleanup)
+void MapTile::setAlphaImage(QImage const& baseimage, unsigned layer, bool cleanup, bool skip_transparent)
 {
   auto image = baseimage.convertToFormat(QImage::Format_RGBA8888);
 
@@ -1907,7 +1980,12 @@ void MapTile::setAlphaImage(QImage const& baseimage, unsigned layer, bool cleanu
       {
         for (int j = 0; j < 64; ++j)
         {
-          temp_alphamaps[layer][64 * j + i] = static_cast<float>(qGray(image.pixel((k * 64) + i, (l * 64) + j)));
+          QColor const pixel = image.pixelColor((k * 64) + i, (l * 64) + j);
+          if (skip_transparent && pixel.alpha() < 8)
+          {
+            continue;
+          }
+          temp_alphamaps[layer][64 * j + i] = static_cast<float>(qGray(pixel.rgb()));
         }
       }
 
@@ -1960,9 +2038,9 @@ QImage MapTile::getVertexColorsImage()
   return std::move(image);
 }
 
-void MapTile::setVertexColorImage(QImage const& baseimage, int mode, bool tiledEdges)
+void MapTile::setVertexColorImage(QImage const& baseimage, int mode, bool tiledEdges, bool skip_transparent)
 {
-  QImage image = baseimage.convertToFormat(QImage::Format_RGBA8888);
+  QImage image = baseimage.convertToFormat(QImage::Format_ARGB32);
 
   unsigned const LONG{9}, SHORT{8}, SUM{LONG + SHORT}, DSUM{SUM * 2};
 
@@ -1972,14 +2050,25 @@ void MapTile::setVertexColorImage(QImage const& baseimage, int mode, bool tiledE
     {
       MapChunk* chunk = getChunk(k, l);
 
-      if (!chunk->hasColors())
+      glm::vec3* colors = nullptr;
+      auto ensure_colors = [&]() -> glm::vec3*
       {
+        if (!chunk->hasColors())
+        {
           chunk->initMCCV();
+        }
+        if (!colors)
+        {
+          colors = chunk->getVertexColors();
+          chunk->registerChunkUpdate(ChunkUpdateFlags::MCCV);
+        }
+        return colors;
+      };
+
+      if (!skip_transparent)
+      {
+        ensure_colors();
       }
-
-      chunk->registerChunkUpdate(ChunkUpdateFlags::MCCV);
-
-      glm::vec3* colors = chunk->getVertexColors();
 
       for (unsigned y = 0; y < SUM; ++y)
         for (unsigned x = 0; x < SUM; ++x)
@@ -1998,46 +2087,53 @@ void MapTile::setVertexColorImage(QImage const& baseimage, int mode, bool tiledE
               continue;
           }
 
+          auto const color = image.pixelColor((k * 16) + x, (l * 16) + y);
+          if (skip_transparent && color.alpha() < 8)
+          {
+            continue;
+          }
+
+          glm::vec3* dst = ensure_colors();
+
           switch (mode)
           {
             case 0: // Set
             {
-              auto color = image.pixelColor((k * 16) + x, (l * 16) + y);
-              colors[idx].x =  color.redF() * 2.f;
-              colors[idx].y =  color.greenF() * 2.f;
-              colors[idx].z =  color.blueF() * 2.f;
+              dst[idx].x =  color.redF() * 2.f;
+              dst[idx].y =  color.greenF() * 2.f;
+              dst[idx].z =  color.blueF() * 2.f;
               break;
             }
             case 1: // Add
             {
-              auto color = image.pixelColor((k * 16) + x, (l * 16) + y);
-              colors[idx].x =  std::min(2.0, std::max(0.0, colors[idx].x + color.redF() * 2.f));
-              colors[idx].y =  std::min(2.0, std::max(0.0, colors[idx].y + color.greenF() * 2.f));
-              colors[idx].z =  std::min(2.0, std::max(0.0, colors[idx].z + color.blueF() * 2.f));
+              dst[idx].x =  std::min(2.0, std::max(0.0, dst[idx].x + color.redF() * 2.f));
+              dst[idx].y =  std::min(2.0, std::max(0.0, dst[idx].y + color.greenF() * 2.f));
+              dst[idx].z =  std::min(2.0, std::max(0.0, dst[idx].z + color.blueF() * 2.f));
               break;
             }
 
             case 2: // Subtract
             {
-              auto color = image.pixelColor((k * 16) + x, (l * 16) + y);
-              colors[idx].x =  std::min(2.0, std::max(0.0, colors[idx].x - color.redF() * 2.f));
-              colors[idx].y =  std::min(2.0, std::max(0.0, colors[idx].y - color.greenF() * 2.f));
-              colors[idx].z =  std::min(2.0, std::max(0.0, colors[idx].z - color.blueF() * 2.f));
+              dst[idx].x =  std::min(2.0, std::max(0.0, dst[idx].x - color.redF() * 2.f));
+              dst[idx].y =  std::min(2.0, std::max(0.0, dst[idx].y - color.greenF() * 2.f));
+              dst[idx].z =  std::min(2.0, std::max(0.0, dst[idx].z - color.blueF() * 2.f));
               break;
             }
 
             case 3: // Multiply
             {
-              auto color = image.pixelColor((k * 16) + x, (l * 16) + y);
-              colors[idx].x =  std::min(2.0, std::max(0.0, colors[idx].x * color.redF() * 2.f));
-              colors[idx].y =  std::min(2.0, std::max(0.0, colors[idx].y * color.greenF() * 2.f));
-              colors[idx].z =  std::min(2.0, std::max(0.0, colors[idx].z * color.blueF() * 2.f));
+              dst[idx].x =  std::min(2.0, std::max(0.0, dst[idx].x * color.redF() * 2.f));
+              dst[idx].y =  std::min(2.0, std::max(0.0, dst[idx].y * color.greenF() * 2.f));
+              dst[idx].z =  std::min(2.0, std::max(0.0, dst[idx].z * color.blueF() * 2.f));
               break;
             }
           }
 
         }
-      chunk->registerChunkUpdate(ChunkUpdateFlags::MCCV);
+      if (colors)
+      {
+        chunk->registerChunkUpdate(ChunkUpdateFlags::MCCV);
+      }
     }
   }
 
@@ -2274,6 +2370,10 @@ void MapTile::forceAlphaUpdate()
         {
             auto chunk = mChunks[i][j].get();
             auto texSet = chunk->getTextureSet();
+            if (!texSet)
+            {
+              continue;
+            }
             texSet->markDirty();
         }
     }
@@ -2313,6 +2413,10 @@ bool MapTile::texturesFinishedLoading()
       }
 
       auto& chunk = *mChunks[j][i];
+      if (!chunk.texture_set)
+      {
+        continue;
+      }
       auto& chunk_textures = *(chunk.texture_set->getTextures());
       for (int k = 0; k < chunk.texture_set->num(); ++k)
       {

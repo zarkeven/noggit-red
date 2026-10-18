@@ -78,13 +78,15 @@ namespace
     int sync() override
     {
       std::lock_guard<std::mutex> const lock (g_log_tee_mutex);
-      int const a = _primary->pubsync();
+      // GUI subsystem builds often have no usable stdout; failing the console
+      // sync must not set failbit on cout or later Log << lines are dropped.
+      (void)_primary->pubsync();
       int const b = _secondary->pubsync();
       if (g_log_file.is_open())
       {
         g_log_file.flush();
       }
-      return (a == 0 && b == 0) ? 0 : -1;
+      return b == 0 ? 0 : -1;
     }
 
     std::streamsize xsputn (char const* s, std::streamsize n) override

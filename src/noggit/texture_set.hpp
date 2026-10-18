@@ -43,6 +43,9 @@ class TextureSet
 {
 public:
   TextureSet() = delete;
+  // Zero-layer set for empty / newly created chunks (no MCLY). Renderer and
+  // alphamap upload assume a TextureSet even when nLayers == 0.
+  TextureSet(MapChunk* chunk, Noggit::NoggitRenderContext context);
   TextureSet(MapChunk* chunk, BlizzardArchive::ClientFile* f, size_t base
              , bool use_big_alphamaps, bool do_not_fix_alpha_map, bool do_not_convert_alphamaps
              , Noggit::NoggitRenderContext context, MapChunkHeader const& header);
@@ -154,6 +157,7 @@ private:
   // bool[8][8]
 
   bool _need_lod_texture_map_update = false;
+  bool _doodad_mapping_dirty = false;
 
   layer_info _layers_info[4];
 

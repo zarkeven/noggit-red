@@ -30,3 +30,8 @@
 !README.md
 !TO_DO.md
 !uid_fix_concept.md
+!CLAUDE.md
+!/build_number.txt
+!/.claude/
+!/.claude/**
+/.claude/settings.local.json

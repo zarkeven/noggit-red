@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <list>
 #include <map>
 #include <optional>
 #include <QImage>
@@ -83,6 +84,13 @@ namespace
     109, 110, 101, 110, 93, 101, 93, 92, 118, 109, 126, 118, 126, 127, 118, 127,
     110, 118, 110, 109, 135, 126, 143, 135, 143, 144, 135, 144, 127, 135, 127, 126
   };
+
+  int heightmap_pixel_base(int px, int py)
+  {
+    int const ix = std::clamp(px, 0, 15);
+    int const iy = std::clamp(py, 0, 15);
+    return (ix * 16 + iy) * mapbufsize * 4;
+  }
 }
 
 MapChunk::MapChunk(MapTile* maintile, BlizzardArchive::ClientFile* f, bool bigAlpha,tile_mode mode
@@ -104,9 +112,10 @@ MapChunk::MapChunk(MapTile* maintile, BlizzardArchive::ClientFile* f, bool bigAl
   if (init_empty)
   {
 
-    //  header.flags = 0;
-    px = chunk_idx / 16;
-    py = chunk_idx % 16;
+    // chunk_idx is the MCIN slot (wowlib: y * 16 + x). px/py must match
+    // finishLoading storage mChunks[iy][ix] and TileRender row px*16+py.
+    px = chunk_idx % 16;
+    py = chunk_idx / 16;
 
     zbase = ZEROPOINT - (maintile->zbase + py * CHUNKSIZE);
     xbase = ZEROPOINT - (maintile->xbase + px * CHUNKSIZE);
@@ -118,18 +127,22 @@ MapChunk::MapChunk(MapTile* maintile, BlizzardArchive::ClientFile* f, bool bigAl
     // xbase = header.xpos;
     // ybase = header.ypos;
 
-    texture_set.reset();
+    texture_set = std::make_unique<TextureSet>(this, _context);
 
     auto& tile_buffer = mt->getChunkHeightmapBuffer();
-    int chunk_start = (px * 16 + py) * mapbufsize * 4;
+    int chunk_start = heightmap_pixel_base(px, py);
 
-    // Generate normals
+    glm::vec3 const mccv_default(1.f, 1.f, 1.f);
+    glm::vec3 const up(0.f, 1.f, 0.f);
     for (int i = 0; i < mapbufsize; ++i)
     {
       int pixel_start = chunk_start + i * 4;
       tile_buffer[pixel_start] = 0.0f;
       tile_buffer[pixel_start + 1] = 1.0f;
       tile_buffer[pixel_start + 2] = 0.0f;
+      tile_buffer[pixel_start + 3] = 0.0f;
+      mNormals[i] = up;
+      mccv[i] = mccv_default;
     }
 
     // Clear shadows
@@ -139,6 +152,8 @@ MapChunk::MapChunk(MapTile* maintile, BlizzardArchive::ClientFile* f, bool bigAl
     hasMCCV = false;
 
     holes = 0;
+    _holes_high_res = 0;
+    header_flags.flags.high_res_holes = 1;
 
     zbase = zbase*-1.0f + ZEROPOINT;
     xbase = xbase*-1.0f + ZEROPOINT;
@@ -164,6 +179,12 @@ MapChunk::MapChunk(MapTile* maintile, BlizzardArchive::ClientFile* f, bool bigAl
     vmin.z = zbase;
     vmax.x = xbase + 8 * UNITSIZE;
     vmax.z = zbase + 8 * UNITSIZE;
+    // Zero-thickness Y slab (flat empty chunk) can miss the AABB test.
+    if (vmax.y <= vmin.y)
+    {
+      vmin.y -= 0.05f;
+      vmax.y += 0.05f;
+    }
 
     update_intersect_points();
 
@@ -204,8 +225,21 @@ MapChunk::MapChunk(MapTile* maintile, BlizzardArchive::ClientFile* f, bool bigAl
     xbase = tmp_chunk_header.xpos;
     ybase = tmp_chunk_header.ypos;
 
-    px = tmp_chunk_header.ix;
-    py = tmp_chunk_header.iy;
+    px = static_cast<int>(tmp_chunk_header.ix);
+    py = static_cast<int>(tmp_chunk_header.iy);
+    if (px < 0 || px > 15 || py < 0 || py > 15)
+    {
+      if (chunk_idx >= 0 && chunk_idx < 256)
+      {
+        px = chunk_idx % 16;
+        py = chunk_idx / 16;
+      }
+      else
+      {
+        px = 0;
+        py = 0;
+      }
+    }
 
     holes = static_cast<int>(tmp_chunk_header.holes);
 
@@ -366,7 +400,7 @@ MapChunk::MapChunk(MapTile* maintile, BlizzardArchive::ClientFile* f, bool bigAl
     }
 
     auto& tile_buffer = mt->getChunkHeightmapBuffer();
-    int chunk_start = (px * 16 + py) * mapbufsize * 4;
+    int chunk_start = heightmap_pixel_base(px, py);
 
     if (fourcc == 'MCNR')
     {
@@ -515,7 +549,9 @@ MapChunk::MapChunk(MapTile* maintile, BlizzardArchive::ClientFile* f, bool bigAl
 
 auto MapChunk::getHoleMask(void) const -> unsigned
 {
-  return static_cast<unsigned>(holes);
+  if (header_flags.flags.high_res_holes)
+    return Noggit::Adt::collapse_holes_8x8_to_4x4(_holes_high_res);
+  return static_cast<unsigned>(holes) & 0xFFFFu;
 }
 
 int MapChunk::indexLoD(int x, int y)
@@ -572,7 +608,9 @@ bool MapChunk::GetVertex(float x, float z, glm::vec3 *V)
 
   const int row = static_cast<int>(zdiff / (UNITSIZE * 0.5f) + 0.5f);
   const int column = static_cast<int>((xdiff - UNITSIZE * 0.5f * (row % 2)) / UNITSIZE + 0.5f);
-  if ((row < 0) || (column < 0) || (row > 16) || (column >((row % 2) ? 8 : 9)))
+  // Even rows have 9 verts (0-8), odd rows 8 (0-7). The old `> 8/9` check
+  // allowed column 9 on the last even row (index 145, past mapbufsize).
+  if ((row < 0) || (column < 0) || (row > 16) || (column > ((row % 2) ? 7 : 8)))
     return false;
 
   *V = mVertices[17 * (row / 2) + ((row % 2) ? 9 : 0) + column];
@@ -581,51 +619,78 @@ bool MapChunk::GetVertex(float x, float z, glm::vec3 *V)
 
 void MapChunk::getVertexInternal(float x, float z, glm::vec3* v)
 {
-  float xdiff, zdiff;
-
-  xdiff = x - xbase;
-  zdiff = z - zbase;
-
-  const int row = static_cast<int>(zdiff / (UNITSIZE * 0.5f) + 0.5f);
-  const int column = static_cast<int>((xdiff - UNITSIZE * 0.5f * (row % 2)) / UNITSIZE + 0.5f);
-
-  *v = mVertices[17 * (row / 2) + ((row % 2) ? 9 : 0) + column];
+  if (!v)
+    return;
+  GetVertex(x, z, v);
 }
 
 bool MapChunk::sampleTerrainHeightAt(float world_x, float world_z, float& out_y) const
 {
-  if (world_x < vmin.x || world_x > vmax.x || world_z < vmin.z || world_z > vmax.z)
+  float lx = world_x - xbase;
+  float lz = world_z - zbase;
+  constexpr float kSlack = 0.05f;
+  if (lx < -kSlack || lz < -kSlack || lx > CHUNKSIZE + kSlack || lz > CHUNKSIZE + kSlack)
   {
     return false;
   }
 
-  math::ray const ray(glm::vec3(world_x, vmax.y + 100.f, world_z), glm::vec3(0.f, -1.f, 0.f));
+  lx = std::min(CHUNKSIZE - 1e-3f, std::max(0.f, lx));
+  lz = std::min(CHUNKSIZE - 1e-3f, std::max(0.f, lz));
 
-  float best_t = std::numeric_limits<float>::max();
-  bool hit = false;
+  int const cx = std::min(7, std::max(0, static_cast<int>(std::floor(lx / UNITSIZE))));
+  int const cz = std::min(7, std::max(0, static_cast<int>(std::floor(lz / UNITSIZE))));
+  float const u = (lx / UNITSIZE) - static_cast<float>(cx);
+  float const v = (lz / UNITSIZE) - static_cast<float>(cz);
 
-  for (std::size_t i = 0; i < mapchunk_triangle_indices.size(); i += 3)
+  // Same 4-triangle fan as mapchunk_triangle_indices (center + 9x9 corners).
+  glm::vec3 const& a = mVertices[indexNoLoD(cz, cx)];
+  glm::vec3 const& b = mVertices[indexNoLoD(cz, cx + 1)];
+  glm::vec3 const& c = mVertices[indexNoLoD(cz + 1, cx)];
+  glm::vec3 const& d = mVertices[indexNoLoD(cz + 1, cx + 1)];
+  glm::vec3 const& m = mVertices[indexLoD(cz, cx)];
+
+  glm::vec3 const* p0 = &m;
+  glm::vec3 const* p1 = &a;
+  glm::vec3 const* p2 = &c;
+  float const du = u - 0.5f;
+  float const dv = v - 0.5f;
+  if (std::abs(du) > std::abs(dv))
   {
-    std::uint16_t const i0 = mapchunk_triangle_indices[i];
-    std::uint16_t const i1 = mapchunk_triangle_indices[i + 1];
-    std::uint16_t const i2 = mapchunk_triangle_indices[i + 2];
-
-    if (auto const t = ray.intersect_triangle(mVertices[i0], mVertices[i1], mVertices[i2]))
+    if (du > 0.f)
     {
-      if (*t > 0.f && *t < best_t)
-      {
-        best_t = *t;
-        hit = true;
-      }
+      p1 = &d;
+      p2 = &b;
+    }
+    else
+    {
+      p1 = &a;
+      p2 = &c;
     }
   }
-
-  if (!hit)
+  else if (dv > 0.f)
   {
-    return false;
+    p1 = &c;
+    p2 = &d;
+  }
+  else
+  {
+    p1 = &b;
+    p2 = &a;
   }
 
-  out_y = ray.position(best_t).y;
+  float const den = (p1->z - p2->z) * (p0->x - p2->x) + (p2->x - p1->x) * (p0->z - p2->z);
+  if (std::abs(den) < 1e-12f)
+  {
+    out_y = m.y;
+    return true;
+  }
+
+  float const sx = xbase + lx;
+  float const sz = zbase + lz;
+  float const w0 = ((p1->z - p2->z) * (sx - p2->x) + (p2->x - p1->x) * (sz - p2->z)) / den;
+  float const w1 = ((p2->z - p0->z) * (sx - p2->x) + (p0->x - p2->x) * (sz - p2->z)) / den;
+  float const w2 = 1.f - w0 - w1;
+  out_y = w0 * p0->y + w1 * p1->y + w2 * p2->y;
   return true;
 }
 
@@ -805,7 +870,7 @@ void MapChunk::updateVerticesData()
 
   auto& tile_buffer = mt->getChunkHeightmapBuffer();
 
-  int chunk_start = (px * 16 + py) * mapbufsize * 4;
+  int chunk_start = heightmap_pixel_base(px, py);
 
   for (int i(0); i < mapbufsize; ++i)
   {
@@ -852,17 +917,19 @@ glm::vec3 MapChunk::getNeighborVertex(int i, unsigned dir)
   TileIndex tile({vertex_x, 0, vertex_z});
   glm::vec3 result{};
 
+  MapTile* source = nullptr;
   if (tile.x == mt->index.x && tile.z == mt->index.z)
   {
-    mt->getVertexInternal(vertex_x, vertex_z, &result);
+    source = mt;
   }
-  else if (mt->_world->mapIndex.tileLoaded(tile))
+  else if (mt->_world && mt->_world->mapIndex.tileLoaded(tile))
   {
-    mt->_world->mapIndex.getTile(tile)->getVertexInternal(vertex_x, vertex_z, &result);
+    source = mt->_world->mapIndex.getTile(tile);
   }
-  else
+
+  if (!source || !source->GetVertex(vertex_x, vertex_z, &result))
   {
-    result = {vertex_x, mVertices[i].y,  vertex_z};
+    result = {vertex_x, mVertices[i].y, vertex_z};
   }
 
   return result;
@@ -978,7 +1045,7 @@ void MapChunk::recalcNorms()
   // 3 - down_right
 
   auto& tile_buffer = mt->getChunkHeightmapBuffer();
-  int chunk_start = (px * 16 + py) * mapbufsize * 4;
+  int chunk_start = heightmap_pixel_base(px, py);
 
   for (int i = 0; i < mapbufsize; ++i)
   {
@@ -993,7 +1060,15 @@ void MapChunk::recalcNorms()
     glm::vec3 const N4 = glm::cross((P1 - mVertices[i]) , (P4 - mVertices[i]));
 
     glm::vec3 Norm (N1 + N2 + N3 + N4);
-    Norm = glm::normalize(Norm);
+    float const n2 = glm::dot(Norm, Norm);
+    if (n2 > 1e-12f)
+    {
+      Norm *= 1.f / std::sqrt(n2);
+    }
+    else
+    {
+      Norm = glm::vec3(0.f, 1.f, 0.f);
+    }
 
     Norm.x = std::floor(Norm.x * 127) / 127;
     Norm.y = std::floor(Norm.y * 127) / 127;
@@ -1943,7 +2018,7 @@ bool MapChunk::replaceTexture(glm::vec3 const& pos, float radius, scoped_blp_tex
 
 bool MapChunk::canPaintTexture(scoped_blp_texture_reference texture)
 {
-  return texture_set->canPaintTexture(texture);
+  return texture_set && texture_set->canPaintTexture(texture);
 }
 
 void MapChunk::update_shadows()
@@ -1985,29 +2060,44 @@ bool MapChunk::isHole(int i, int j)
   return (holes & ((1 << ((j * 4) + i)))) != 0;
 }
 
+void MapChunk::ensureHighResHoles()
+{
+  if (header_flags.flags.high_res_holes)
+    return;
+
+  _holes_high_res = Noggit::Adt::expand_holes_4x4_to_8x8(static_cast<std::uint32_t>(holes) & 0xFFFFu);
+  header_flags.flags.high_res_holes = 1;
+}
+
 void MapChunk::setHole(glm::vec3 const& pos, float radius, bool big, bool add)
 {
+  ensureHighResHoles();
+
   if (big)
   {
-    holes = add ? 0xFFFFFFFF : 0x0;
+    _holes_high_res = add ? ~std::uint64_t{0} : std::uint64_t{0};
   }
   else
   {
-    for (int x = 0; x < 4; ++x)
+    auto* holes_bytes = reinterpret_cast<std::uint8_t*>(&_holes_high_res);
+    for (int x = 0; x < 8; ++x)
     {
-      for (int y = 0; y < 4; ++y)
+      for (int y = 0; y < 8; ++y)
       {
-        if (misc::getShortestDist(pos.x, pos.z, xbase + (MINICHUNKSIZE * x),
-                          zbase + (MINICHUNKSIZE * y), MINICHUNKSIZE) <= radius)
+        if (misc::getShortestDist(pos.x, pos.z, xbase + (UNITSIZE * static_cast<float>(x)),
+                          zbase + (UNITSIZE * static_cast<float>(y)), UNITSIZE) <= radius)
         {
-          int v = 1 << (y * 4 + x);
-          holes = add ? (holes | v) : (holes & ~v);
+          std::uint8_t const bit = static_cast<std::uint8_t>(1u << x);
+          if (add)
+            holes_bytes[y] = static_cast<std::uint8_t>(holes_bytes[y] | bit);
+          else
+            holes_bytes[y] = static_cast<std::uint8_t>(holes_bytes[y] & static_cast<std::uint8_t>(~bit));
         }
-
       }
     }
   }
 
+  holes = static_cast<int>(Noggit::Adt::collapse_holes_8x8_to_4x4(_holes_high_res));
   registerChunkUpdate(ChunkUpdateFlags::HOLES);
 }
 
@@ -2038,28 +2128,189 @@ void MapChunk::setFlag(bool changeto, uint32_t flag)
   registerChunkUpdate(ChunkUpdateFlags::FLAGS);
 }
 
+void MapChunk::save_tex0_mcnk(util::sExtendableArray& lADTFile
+                            , int& lCurrentPosition
+                            , std::map<std::string, int>& lTextures)
+{
+  if (texture_set)
+  {
+    texture_set->apply_alpha_changes();
+    texture_set->updateDoodadMapping();
+  }
+
+  int const lMCNK_Position = lCurrentPosition;
+  int payload = 0;
+  lADTFile.Extend(8);
+  SetChunkHeader(lADTFile, lCurrentPosition, 'MCNK', 0);
+  lCurrentPosition += 8;
+
+  std::vector<std::vector<uint8_t>> alphamaps;
+  int lMCAL_Size = 0;
+  size_t const n_layers = texture_set ? texture_set->num() : 0;
+
+  if (n_layers > 0)
+  {
+    alphamaps = texture_set->save_alpha(use_big_alphamap);
+    size_t const lMCLY_Size = n_layers * 0x10;
+    lADTFile.Extend(static_cast<long>(8 + lMCLY_Size));
+    SetChunkHeader(lADTFile, lCurrentPosition, 'MCLY', static_cast<int>(lMCLY_Size));
+
+    for (size_t j = 0; j < n_layers; ++j)
+    {
+      auto const lLayer = lADTFile.GetPointer<ENTRY_MCLY>(lCurrentPosition + 8 + 0x10 * static_cast<unsigned long>(j));
+      auto const tex_it = lTextures.find(texture_set->filename(j));
+      lLayer->textureID = tex_it == lTextures.end() ? 0 : tex_it->second;
+      lLayer->flags = texture_set->flag(j);
+      lLayer->ofsAlpha = lMCAL_Size;
+      lLayer->effectID = texture_set->effect(j);
+
+      if (j == 0)
+      {
+        lLayer->flags &= ~(FLAG_USE_ALPHA | FLAG_ALPHA_COMPRESSED);
+      }
+      else
+      {
+        lLayer->flags |= FLAG_USE_ALPHA;
+        lLayer->flags &= ~FLAG_ALPHA_COMPRESSED;
+        lMCAL_Size += static_cast<int>(alphamaps[j - 1].size());
+      }
+    }
+
+    lCurrentPosition += 8 + static_cast<int>(lMCLY_Size);
+    payload += 8 + static_cast<int>(lMCLY_Size);
+  }
+
+  if (has_shadows())
+  {
+    int const lMCSH_Size = 0x200;
+    lADTFile.Extend(8 + lMCSH_Size);
+    SetChunkHeader(lADTFile, lCurrentPosition, 'MCSH', lMCSH_Size);
+    auto const lLayer = lADTFile.GetPointer<char>(lCurrentPosition + 8);
+    auto shadow_map = compressed_shadow_map();
+    memcpy(lLayer.get(), shadow_map.data(), 0x200);
+    lCurrentPosition += 8 + lMCSH_Size;
+    payload += 8 + lMCSH_Size;
+  }
+
+  if (lMCAL_Size > 0)
+  {
+    lADTFile.Extend(8 + lMCAL_Size);
+    SetChunkHeader(lADTFile, lCurrentPosition, 'MCAL', lMCAL_Size);
+    auto lAlphaMaps = lADTFile.GetPointer<char>(lCurrentPosition + 8);
+    for (auto& alpha : alphamaps)
+    {
+      memcpy(lAlphaMaps.get(), alpha.data(), alpha.size());
+      lAlphaMaps += alpha.size();
+    }
+    lCurrentPosition += 8 + lMCAL_Size;
+    payload += 8 + lMCAL_Size;
+  }
+
+  lADTFile.GetPointer<sChunkHeader>(lMCNK_Position)->mSize = payload;
+}
+
+void MapChunk::save_obj0_mcnk(util::sExtendableArray& lADTFile
+                            , int& lCurrentPosition
+                            , std::vector<WMOInstance*>& lObjectInstances
+                            , std::vector<ModelInstance*>& lModelInstances)
+{
+  std::list<int> lDoodadIDs;
+  std::list<int> lObjectIDs;
+
+  std::array<glm::vec3, 2> lChunkExtents;
+  lChunkExtents[0] = glm::vec3(xbase, 0.0f, zbase);
+  lChunkExtents[1] = glm::vec3(xbase + CHUNKSIZE, 0.0f, zbase + CHUNKSIZE);
+
+  int lID = 0;
+  for (auto const& wmo : lObjectInstances)
+  {
+    if (wmo->isInsideRect(&lChunkExtents))
+      lObjectIDs.push_back(lID);
+    ++lID;
+  }
+
+  lID = 0;
+  for (auto const& model : lModelInstances)
+  {
+    if (model->isInsideRect(&lChunkExtents))
+      lDoodadIDs.push_back(lID);
+    ++lID;
+  }
+
+  int const lMCNK_Position = lCurrentPosition;
+  int payload = 0;
+  lADTFile.Extend(8);
+  SetChunkHeader(lADTFile, lCurrentPosition, 'MCNK', 0);
+  lCurrentPosition += 8;
+
+  if (!lDoodadIDs.empty())
+  {
+    int const sz = static_cast<int>(4 * lDoodadIDs.size());
+    lADTFile.Extend(8 + sz);
+    SetChunkHeader(lADTFile, lCurrentPosition, 'MCRD', sz);
+    auto const refs = lADTFile.GetPointer<int>(lCurrentPosition + 8);
+    lID = 0;
+    for (int id : lDoodadIDs)
+      refs[lID++] = id;
+    lCurrentPosition += 8 + sz;
+    payload += 8 + sz;
+  }
+
+  if (!lObjectIDs.empty())
+  {
+    int const sz = static_cast<int>(4 * lObjectIDs.size());
+    lADTFile.Extend(8 + sz);
+    SetChunkHeader(lADTFile, lCurrentPosition, 'MCRW', sz);
+    auto const refs = lADTFile.GetPointer<int>(lCurrentPosition + 8);
+    lID = 0;
+    for (int id : lObjectIDs)
+      refs[lID++] = id;
+    lCurrentPosition += 8 + sz;
+    payload += 8 + sz;
+  }
+
+  lADTFile.GetPointer<sChunkHeader>(lMCNK_Position)->mSize = payload;
+}
+
 void MapChunk::save(util::sExtendableArray& lADTFile
                     , int& lCurrentPosition
                     , int& lMCIN_Position
                     , std::map<std::string, int> &lTextures
                     , std::vector<WMOInstance*> &lObjectInstances
                     , std::vector<ModelInstance*>& lModelInstances
-                    , bool use_mclq_liquids)
+                    , bool use_mclq_liquids
+                    , Noggit::Adt::AdtFileKind kind)
 {
-  int lID;
+  if (kind == Noggit::Adt::AdtFileKind::tex0)
+  {
+    save_tex0_mcnk(lADTFile, lCurrentPosition, lTextures);
+    return;
+  }
+  if (kind == Noggit::Adt::AdtFileKind::obj0)
+  {
+    save_obj0_mcnk(lADTFile, lCurrentPosition, lObjectInstances, lModelInstances);
+    return;
+  }
+
+  bool const split_root = kind == Noggit::Adt::AdtFileKind::root;
+
+  int lID;  // This is a global counting variable. Do not store something in here you need later.
   int lMCNK_Size = 0x80;
   int lMCNK_Position = lCurrentPosition;
   lADTFile.Extend(8 + 0x80);  // This is only the size of the header. More chunks will increase the size.
   SetChunkHeader(lADTFile, lCurrentPosition, 'MCNK', lMCNK_Size);
-  lADTFile.GetPointer<MCIN>(lMCIN_Position + 8)->mEntries[py * 16 + px].offset = lCurrentPosition; // check this
+  if (!split_root)
+  {
+    lADTFile.GetPointer<MCIN>(lMCIN_Position + 8)->mEntries[py * 16 + px].offset = lCurrentPosition;
+  }
 
                                                                                                    // MCNK data
   // lADTFile.Insert(lCurrentPosition + 8, 0x80, reinterpret_cast<char*>(&(header)));
   auto const lMCNK_header = lADTFile.GetPointer<MapChunkHeader>(lCurrentPosition + 8);
 
   header_flags.flags.do_not_fix_alpha_map = use_mclq_liquids ? 0 : 1;
-  // Editor always writes classic MCVT/MCNR offsets; clear MoP+ hole-mask flag.
-  header_flags.flags.high_res_holes = 0;
+  // MoP+ / SL: persist the 64-bit 8×8 hole mask in ofsHeight/ofsNormal (wowlib SMChunk).
+  ensureHighResHoles();
 
   lMCNK_header->flags = header_flags;
   lMCNK_header->ix = px;
@@ -2068,7 +2319,7 @@ void MapChunk::save(util::sExtendableArray& lADTFile
   lMCNK_header->xpos = xbase * -1.0f + ZEROPOINT;
   lMCNK_header->ypos = ybase;
 
-  lMCNK_header->holes = holes;
+  lMCNK_header->holes = static_cast<std::uint32_t>(holes) & 0xFFFFu;
   lMCNK_header->areaid = areaID;
 
   lMCNK_header->nLayers = 0;
@@ -2123,7 +2374,7 @@ void MapChunk::save(util::sExtendableArray& lADTFile
 
   auto header_ptr = lADTFile.GetPointer<MapChunkHeader>(lMCNK_Position + 8);
 
-  header_ptr->ofsHeight = lCurrentPosition - lMCNK_Position;
+  // ofsHeight/ofsNormal hold the high-res hole mask; MCVT is found by scanning sub-chunks.
 
   auto const lHeightmap = lADTFile.GetPointer<float>(lCurrentPosition + 8);
 
@@ -2160,17 +2411,22 @@ void MapChunk::save(util::sExtendableArray& lADTFile
   }
 
   // MCNR
-  int lMCNR_Size = mapbufsize * 3;
+  // Cata+ split root declares the 13 padding bytes inside the chunk size (448).
+  // Monolithic WotLK keeps the historical 435 + 13 undeclared trailer.
+  int lMCNR_Payload = mapbufsize * 3;
+  int lMCNR_Pad = 13;
+  int lMCNR_Size = split_root ? (lMCNR_Payload + lMCNR_Pad) : lMCNR_Payload;
 
   lADTFile.Extend(8 + lMCNR_Size);
   SetChunkHeader(lADTFile, lCurrentPosition, 'MCNR', lMCNR_Size);
 
-  header_ptr->ofsNormal = lCurrentPosition - lMCNK_Position;
+  Noggit::Adt::stamp_high_res_holes(
+    *lADTFile.GetPointer<MapChunkHeader>(lMCNK_Position + 8), _holes_high_res);
 
   auto const lNormals = lADTFile.GetPointer<char>(lCurrentPosition + 8);
 
   auto& tile_buffer = mt->getChunkHeightmapBuffer();
-  int chunk_start = (px * 16 + py) * mapbufsize * 4;
+  int chunk_start = heightmap_pixel_base(px, py);
 
   for (int i = 0; i < mapbufsize; ++i)
   {
@@ -2183,18 +2439,17 @@ void MapChunk::save(util::sExtendableArray& lADTFile
 
   lCurrentPosition += 8 + lMCNR_Size;
   lMCNK_Size += 8 + lMCNR_Size;
-  //        }
 
-  // Unknown MCNR bytes
-  // These are not in as we have data or something but just to make the files more blizzlike.
-  //        {
-  lADTFile.Extend(13);
-  lCurrentPosition += 13;
-  lMCNK_Size += 13;
-  //        }
+  if (!split_root)
+  {
+    // Unknown MCNR bytes (undeclared trailer on WotLK).
+    lADTFile.Extend(13);
+    lCurrentPosition += 13;
+    lMCNK_Size += 13;
+  }
 
-  // MCLY
-  //        {
+  if (!split_root)
+  {
   size_t lMCLY_Size = texture_set ? texture_set->num() * 0x10 : 0;
 
   lADTFile.Extend(static_cast<long>(8 + lMCLY_Size));
@@ -2383,6 +2638,36 @@ void MapChunk::save(util::sExtendableArray& lADTFile
       lMCNK_Size += 8;
     }
   }
+  }
+  else
+  {
+    header_ptr->nLayers = texture_set ? static_cast<std::uint32_t>(texture_set->num()) : 0;
+    header_ptr->ofsLayer = 0;
+    header_ptr->ofsAlpha = 0;
+    header_ptr->sizeAlpha = 0;
+    header_ptr->ofsShadow = 0;
+    header_ptr->sizeShadow = 0;
+    header_ptr->ofsRefs = 0;
+
+    std::array<glm::vec3, 2> lChunkExtents;
+    lChunkExtents[0] = glm::vec3(xbase, 0.0f, zbase);
+    lChunkExtents[1] = glm::vec3(xbase + CHUNKSIZE, 0.0f, zbase + CHUNKSIZE);
+    std::uint32_t n_doodads = 0;
+    std::uint32_t n_wmos = 0;
+    for (auto const& wmo : lObjectInstances)
+    {
+      if (wmo->isInsideRect(&lChunkExtents))
+        ++n_wmos;
+    }
+    for (auto const& model : lModelInstances)
+    {
+      if (model->isInsideRect(&lChunkExtents))
+        ++n_doodads;
+    }
+    header_ptr->nDoodadRefs = n_doodads;
+    header_ptr->nMapObjRefs = n_wmos;
+    lMCNK_header->flags.flags.has_mcsh = has_shadows() ? 1 : 0;
+  }
 
   // MCSE
   int lMCSE_Size = sizeof(ENTRY_MCSE) * sound_emitters.size();
@@ -2415,7 +2700,10 @@ void MapChunk::save(util::sExtendableArray& lADTFile
   lMCNK_Size += 8 + lMCSE_Size;
 
   lADTFile.GetPointer<sChunkHeader>(lMCNK_Position)->mSize = lMCNK_Size;
-  lADTFile.GetPointer<MCIN>(lMCIN_Position + 8)->mEntries[py * 16 + px].size = lMCNK_Size + sizeof (sChunkHeader);
+  if (!split_root)
+  {
+    lADTFile.GetPointer<MCIN>(lMCIN_Position + 8)->mEntries[py * 16 + px].size = lMCNK_Size + sizeof (sChunkHeader);
+  }
 }
 
 
@@ -2747,6 +3035,10 @@ void MapChunk::initMCCV()
 void MapChunk::registerChunkUpdate(unsigned flags)
 {
   _chunk_update_flags |= flags;
+  if (flags & ChunkUpdateFlags::VERTEX)
+  {
+    ++_height_serial;
+  }
   mt->registerChunkUpdate(flags);
 }
 

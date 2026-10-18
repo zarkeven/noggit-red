@@ -9,7 +9,11 @@
 #include <noggit/tool_enums.hpp>
 #include <noggit/wmo_liquid.hpp>
 
+#include <array>
 #include <cstdint>
+#include <functional>
+#include <glm/vec3.hpp>
+#include <glm/vec4.hpp>
 #include <map>
 #include <optional>
 #include <string>
@@ -147,6 +151,28 @@ static_assert ( sizeof (wmo_group_flags) == sizeof (std::uint32_t)
               , "bitfields shall be implemented packed"
               );
 
+// wowlib GroupFlags2 (MOGP.flags2 / MGI2).
+union wmo_group_flags2
+{
+  uint32_t value;
+  struct
+  {
+    uint32_t can_cut_terrain : 1; // 0x1, WoD+ MOPL
+    uint32_t unk_0x2 : 1;
+    uint32_t unk_0x4 : 1;
+    uint32_t unk_0x8 : 1;
+    uint32_t unk_0x10 : 1;
+    uint32_t unk_0x20 : 1;
+    uint32_t is_split_group_parent : 1; // 0x40, 9.2+
+    uint32_t is_split_group_child : 1; // 0x80, 9.2+
+    uint32_t attachment_mesh : 1; // 0x100, 9.2–11.0
+    uint32_t unused : 23;
+  };
+};
+static_assert ( sizeof (wmo_group_flags2) == sizeof (std::uint32_t)
+              , "bitfields shall be implemented packed"
+              );
+
 struct wmo_group_header
 {
   uint32_t group_name; // offset into MOGN
@@ -163,8 +189,13 @@ struct wmo_group_header
   uint8_t fogs[4];
   uint32_t group_liquid; // used for MLIQ
   uint32_t id;
-  int32_t unk2, unk3;
+  wmo_group_flags2 flags2;
+  int16_t parent_or_first_child_split_group_index;
+  int16_t next_split_child_group_index;
 };
+static_assert ( sizeof (wmo_group_header) == 0x44
+              , "MOGP header is 0x44 bytes (wowlib SMOGroupHeader)"
+              );
 
 class WMOGroup 
 {
@@ -201,8 +232,20 @@ public:
                  , display_mode display
                  ) const;
 
+  // Frustum-only test for this group's own mesh. Deliberately has no distance
+  // term: the owning WMOInstance is already distance-culled as a whole, and
+  // re-testing per group makes the far side of a large building vanish while
+  // the near side keeps drawing.
   [[nodiscard]]
-  std::vector<uint16_t> doodad_ref() const;
+  bool is_mesh_in_frustum( glm::mat4x4 const& transform_matrix
+                         , math::frustum const& frustum
+                         ) const;
+
+  [[nodiscard]]
+  std::vector<uint16_t> const& doodad_ref() const;
+
+  [[nodiscard]]
+  wmo_liquid* liquid() const { return lq.get(); }
 
   glm::vec3 BoundingBoxMin;
   glm::vec3 BoundingBoxMax;
@@ -217,6 +260,22 @@ public:
 
   [[nodiscard]]
   bool is_indoor() const;
+
+  [[nodiscard]]
+  bool has_drawable_mesh() const;
+
+  [[nodiscard]]
+  bool is_antiportal() const { return header.flags.antiportal; }
+
+  // wowlib MOPL: local-space C4Planes converted to Noggit axes (xyz=normal, w=distance).
+  [[nodiscard]]
+  std::vector<glm::vec4> const& terrain_cut_planes() const { return _terrain_cut_planes; }
+
+  [[nodiscard]]
+  bool can_cut_terrain() const
+  {
+    return header.flags2.can_cut_terrain && !_terrain_cut_planes.empty();
+  }
 
   [[nodiscard]]
   Noggit::Rendering::WMOGroupRender* renderer();;
@@ -246,6 +305,8 @@ private:
   std::vector<glm::vec4> _vertex_colors;
   //! MOVI (u16) or MOVX (u32, SL 9.0+); always stored as u32 for drawing.
   std::vector<uint32_t> _indices;
+  //! MOPL terrain-cut planes, Noggit Y-up, `dot(n, p) + d = 0`. Cap 32.
+  std::vector<glm::vec4> _terrain_cut_planes;
 
   std::optional<std::vector<wmo_bsp_node>> _bsp_tree_nodes;
   std::optional<std::vector<uint16_t>> _bsp_indices;
@@ -339,14 +400,27 @@ public:
   std::vector<float> intersect (math::ray const&, bool do_exterior = true) const;
 
   void finishLoading() override;
-
   void waitForChildrenLoaded() override;
+  void error_on_loading() override;
+
+  //! GL context must be current. Unloads group GPU, drops CPU chunks, then begin_reload().
+  void begin_overlay_reload();
 
   [[nodiscard]]
   std::map<uint32_t, std::vector<wmo_doodad_instance>> doodads_per_group(uint16_t doodadset) const;
 
+  //! wowlib SMODoodadSet: set 0 is always shown; `sets` are additional exclusive ranges.
+  [[nodiscard]]
+  std::map<uint32_t, std::vector<wmo_doodad_instance>> doodads_per_groups(std::vector<uint16_t> const& sets) const;
+
+  //! First MODS index with doodads, else 0. Used when placing a WMO that has an empty DefaultGlobal.
+  [[nodiscard]]
+  std::uint16_t suggested_doodad_set_index() const;
+
   std::vector<WMOGroup> groups;
   std::vector<WMOMaterial> materials;
+  //! wowlib MOUV (7.3+): per-material UV translation speeds, two layers (xy / zw).
+  std::vector<std::array<float, 4>> material_uv_speed;
   glm::vec3 extents[2]; // local extents, not axis aligned
   std::vector<scoped_blp_texture_reference> textures;
   std::vector<std::string> models;
@@ -393,6 +467,8 @@ private:
   bool _hidden = false;
 
   Noggit::Rendering::WMORender _renderer;
+
+  void setup_missing_placeholder();
 };
 
 class WMOManager
@@ -401,6 +477,8 @@ public:
   static void report();
   static void clear_hidden_wmos();
   static void unload_all(Noggit::NoggitRenderContext context);
+  static void visit(Noggit::NoggitRenderContext context
+                  , std::function<void (BlizzardArchive::Listfile::FileKey const&, WMO&)> fun);
 private:
   friend struct scoped_wmo_reference;
   static Noggit::AsyncObjectMultimap<WMO> _;

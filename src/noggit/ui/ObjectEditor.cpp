@@ -10,6 +10,7 @@
 #include <noggit/Model.h>
 #include <noggit/ModelInstance.h>
 #include <noggit/object_paste_params.hpp>
+#include <noggit/project/CurrentProject.hpp>
 #include <noggit/ui/Checkbox.hpp>
 #include <noggit/ui/FontAwesome.hpp>
 #include <noggit/ui/HelperModels.h>
@@ -29,6 +30,9 @@
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QLabel>
+#include <QAbstractItemView>
+#include <QListWidget>
+#include <QListWidgetItem>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSettings>
@@ -38,10 +42,14 @@
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QSlider>
 
+#include <algorithm>
 #include <fstream>
 #include <regex>
 #include <sstream>
 #include <string>
+#include <vector>
+
+#include <QtCore/QSignalBlocker>
 
 namespace Noggit
 {
@@ -120,11 +128,13 @@ namespace Noggit
       _wmo_group = new QGroupBox("Selected WMO Options");
       auto wmo_layout = new QFormLayout(_wmo_group);
 
-      _doodadSetSelector = new QComboBox(this);
+      _doodadSetList = new QListWidget(this);
+      _doodadSetList->setSelectionMode(QAbstractItemView::NoSelection);
+      _doodadSetList->setMaximumHeight(140);
       _nameSetSelector = new QComboBox(this);
       layout->addWidget(_wmo_group);
 
-      wmo_layout->addRow("Doodad Set:", _doodadSetSelector);
+      wmo_layout->addRow("Doodad Sets:", _doodadSetList);
       wmo_layout->addRow("Name Set:", _nameSetSelector);
 
       _light_group = new QGroupBox("Selected Light Options");
@@ -573,12 +583,39 @@ namespace Noggit
           }
       );
 
-      connect(_doodadSetSelector
-          , qOverload<int>(&QComboBox::currentIndexChanged)
-          , [this](int index) {
-              NOGGIT_ACTION_MGR->beginAction(_map_view, Noggit::ActionFlags::eOBJECTS_TRANSFORMED);
-              _map_view->change_selected_wmo_doodadset(index);
-              NOGGIT_ACTION_MGR->endAction();
+      connect(_doodadSetList
+          , &QListWidget::itemChanged
+          , [this](QListWidgetItem* item) {
+              if (!item)
+              {
+                return;
+              }
+              int const row = _doodadSetList->row(item);
+              if (row == 0)
+              {
+                QSignalBlocker const blocker(_doodadSetList);
+                item->setCheckState(Qt::Checked);
+                return;
+              }
+
+              bool allow_multi = false;
+              if (auto* project = Noggit::Project::CurrentProject::get())
+              {
+                allow_multi = project->projectVersion != Noggit::Project::ProjectVersion::WOTLK;
+              }
+              if (!allow_multi && item->checkState() == Qt::Checked)
+              {
+                QSignalBlocker const blocker(_doodadSetList);
+                for (int i = 1; i < _doodadSetList->count(); ++i)
+                {
+                  if (i != row)
+                  {
+                    _doodadSetList->item(i)->setCheckState(Qt::Unchecked);
+                  }
+                }
+              }
+
+              apply_doodad_set_list_to_selection();
           });
 
       connect(_nameSetSelector
@@ -754,6 +791,8 @@ namespace Noggit
           }
 
           auto new_obj = world->addWMOAndGetInstance(obj->instance_model()->file_key(), pos, rotation, scale, true);
+          auto* src = static_cast<WMOInstance*>(obj);
+          new_obj->restore_doodad_state(src->mFlags, src->doodadset(), src->mwds_doodad_sets());
           new_obj->wmo->wait_until_loaded();
           new_obj->wmo->waitForChildrenLoaded();
           new_obj->recalcExtents();
@@ -834,6 +873,8 @@ namespace Noggit
       else if (filename.ends_with(".wmo"))
       {
         WMOInstance* wi = new WMOInstance(filename, _map_view->getRenderContext());
+        wi->wmo->wait_until_loaded();
+        wi->apply_suggested_doodad_set();
 
         _model_instance_created.push_back(wi);
 
@@ -884,6 +925,7 @@ namespace Noggit
           clone->scale = original->scale;
           clone->dir = original->dir;
           clone->pos = pivot ? original->pos - pivot.value() : glm::vec3();
+          clone->restore_doodad_state(original->mFlags, original->doodadset(), original->mwds_doodad_sets());
 
           // selected_model.push_back(clone);
           _model_instance_created.push_back(clone);
@@ -974,6 +1016,23 @@ namespace Noggit
       return QSize(215, height());
     }
 
+    void object_editor::apply_doodad_set_list_to_selection()
+    {
+      std::vector<std::uint16_t> sets;
+      for (int i = 1; i < _doodadSetList->count(); ++i)
+      {
+        auto* item = _doodadSetList->item(i);
+        if (item && item->checkState() == Qt::Checked)
+        {
+          sets.push_back(static_cast<std::uint16_t>(i));
+        }
+      }
+
+      NOGGIT_ACTION_MGR->beginAction(_map_view, Noggit::ActionFlags::eOBJECTS_TRANSFORMED);
+      _map_view->change_selected_wmo_doodad_sets(sets);
+      NOGGIT_ACTION_MGR->endAction();
+    }
+
     void object_editor::update_selection_ui(World* world)
     {
         _wmo_group->setDisabled(true);
@@ -1008,16 +1067,28 @@ namespace Noggit
                 _wmo_group->setHidden(false);
                 WMOInstance* wi = static_cast<WMOInstance*>(obj);
 
-                QSignalBlocker const doodadsetblocker(_doodadSetSelector);
-                _doodadSetSelector->clear();
+                QSignalBlocker const doodadsetblocker(_doodadSetList);
+                _doodadSetList->clear();
 
-                QStringList doodadsetnames;
-                for (auto& doodad_set : wi->wmo->doodadsets)
+                auto const exclusive = wi->exclusive_doodad_sets();
+                for (int i = 0; i < static_cast<int>(wi->wmo->doodadsets.size()); ++i)
                 {
-                    doodadsetnames.append(doodad_set.name);
+                    auto* item = new QListWidgetItem(wi->wmo->doodadsets[i].name, _doodadSetList);
+                    item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+                    if (i == 0)
+                    {
+                        item->setCheckState(Qt::Checked);
+                        item->setFlags(item->flags() & ~Qt::ItemIsUserCheckable);
+                        item->setFlags(item->flags() & ~Qt::ItemIsEnabled);
+                        item->setToolTip("Set 0 is always shown (wowlib SMODoodadSet).");
+                    }
+                    else
+                    {
+                        bool const on = std::find(exclusive.begin(), exclusive.end()
+                                                 , static_cast<uint16_t>(i)) != exclusive.end();
+                        item->setCheckState(on ? Qt::Checked : Qt::Unchecked);
+                    }
                 }
-                _doodadSetSelector->insertItems(0, doodadsetnames);
-                _doodadSetSelector->setCurrentIndex(wi->doodadset());
 
                 // get names from WMOAreatable, if no name, get from areatable
                 // if no areatable, we have to get the terrain's area

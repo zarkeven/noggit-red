@@ -45,6 +45,9 @@ struct liquid_vertex
     glm::vec3 position;
     glm::vec2 uv;
     float depth;
+    // wowlib SLVert: MCLQ ocean foam is flow0, not a BLP. MH2O has no foam
+    // byte — 1 - depth (the depthmap byte) is the shader stand-in.
+    float foam = 0.f;
 
     liquid_vertex() = default;
     liquid_vertex(glm::vec3 const& pos, glm::vec2 const& uv, float depth);
@@ -72,7 +75,9 @@ public:
   mclq to_mclq(MH2O_Attributes& attributes) const;
 
   void update_attributes(MH2O_Attributes& attributes);
-  void changeLiquidID(int id);
+  // update_vertex_format: true when creating/painting or loading MCLQ. False after
+  // MH2O bytes already resolved the LVF — SoundBank magma must not clobber LVF 3.
+  void changeLiquidID(int id, bool update_vertex_format = true);
 
   void crop(MapChunk* chunk);
   void update_opacity(MapChunk* chunk, float factor);
@@ -85,6 +90,7 @@ public:
   float min() const;
   float max() const;
   int liquidID() const;
+  int liquidVertexFormat() const { return _liquid_vertex_format; }
   int mclq_liquid_type() const;
   // order of the flag corresponding to the liquid type in the mcnk header
   int mclq_flag_ordering() const;
@@ -132,9 +138,9 @@ private:
   bool _fatigue_enabled = false;
 
   int _liquid_id;
-  int _liquid_type;
+  int _liquid_type = liquid_basic_types_water;
   int _liquid_vertex_format;
-  int _mclq_liquid_type;
+  int _mclq_liquid_type = mclq_liquid_river;
   float _minimum;
   float _maximum;
 

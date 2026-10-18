@@ -100,7 +100,7 @@
           </font>
          </property>
          <property name="text">
-          <string>Noggit Studio Yellow</string>
+          <string>Noggit Slop</string>
          </property>
          <property name="alignment">
           <set>Qt::AlignCenter</set>

@@ -26,7 +26,8 @@ namespace Noggit::Integrations
 
     static std::optional<EpsilonExportConfig> load_config_from_settings();
 
-    void export_map (EpsilonExportConfig const& cfg
+    //! False when the patch was not written (missing files, bad patch.json, or a write error).
+    bool export_map (EpsilonExportConfig const& cfg
                     , std::filesystem::path const& project_path
                     , std::string const& basename);
 

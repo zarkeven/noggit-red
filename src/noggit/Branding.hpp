@@ -4,5 +4,5 @@
 
 namespace Noggit::Branding
 {
-  inline constexpr char const* product_name = "Noggit Yellow";
+  inline constexpr char const* product_name = "Noggit Slop";
 }

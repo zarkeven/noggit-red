@@ -15,9 +15,9 @@ struct VolumetricFogEntry
   //! On-disk intensity[3]: [0] ≈ 0–1 opacity, [1] mid factor ≈ 0.35–6, [2] large scale ≈ 50–3300 (not a mix multiplier).
   float intensity[3]{1.f, 1.f, 1.f};
   glm::vec3 position{0.f};
-  //! Client Y-up ellipsoid radii (from on-disk radius[3] after axis remap).
+  //! On-disk VFOG radius[3] in server axes (wowlib "fog start radii"); not remapped.
   float radius[3]{100.f, 100.f, 100.f};
-  //! Server-space rotation quaternion (xyzw); applied when non-identity.
+  //! On-disk rotation quaternion (xyzw, server space).
   float rotation[4]{0.f, 0.f, 0.f, 1.f};
   std::uint32_t flags = 0;
   std::uint32_t model_file_data_id = 0;

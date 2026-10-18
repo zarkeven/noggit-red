@@ -118,7 +118,7 @@ namespace Noggit::Integrations
     return cfg;
   }
 
-  void EpsilonPatchExporter::export_map (EpsilonExportConfig const& cfg
+  bool EpsilonPatchExporter::export_map (EpsilonExportConfig const& cfg
                                         , std::filesystem::path const& project_path
                                         , std::string const& basename)
   {
@@ -136,14 +136,14 @@ namespace Noggit::Integrations
     if (ec)
     {
       LogError << "Epsilon patch export: failed to create directories: " << ec.message() << std::endl;
-      return;
+      return false;
     }
 
     fs::path const src_wdt = project_path / "World" / "Maps" / basename / (basename + ".wdt");
     if (!fs::is_regular_file (src_wdt, ec) || ec)
     {
       LogError << "Epsilon patch export: WDT not found at " << src_wdt.string() << std::endl;
-      return;
+      return false;
     }
 
     fs::path const src_lgt = project_path / "World" / "Maps" / basename / (basename + "_lgt.wdt");
@@ -155,7 +155,7 @@ namespace Noggit::Integrations
       if (!fs::is_regular_file (src_lgt, ec) || ec)
       {
         LogError << "Epsilon patch export: _lgt.wdt not found at " << src_lgt.string() << std::endl;
-        return;
+        return false;
       }
     }
 
@@ -168,7 +168,7 @@ namespace Noggit::Integrations
       if (!jf.open (QIODevice::ReadOnly))
       {
         LogError << "Epsilon patch export: cannot read patch.json" << std::endl;
-        return;
+        return false;
       }
       QJsonParseError perr{};
       QJsonDocument const doc = QJsonDocument::fromJson (jf.readAll(), &perr);
@@ -176,7 +176,7 @@ namespace Noggit::Integrations
       if (perr.error != QJsonParseError::NoError || !doc.isObject())
       {
         LogError << "Epsilon patch export: invalid patch.json: " << perr.errorString().toStdString() << std::endl;
-        return;
+        return false;
       }
       root = doc.object();
     }
@@ -259,7 +259,7 @@ namespace Noggit::Integrations
       if (!in)
       {
         LogError << "Epsilon patch export: failed to open WDT for read" << std::endl;
-        return;
+        return false;
       }
       in.seekg (0, std::ios::end);
       auto const sz = in.tellg();
@@ -267,21 +267,21 @@ namespace Noggit::Integrations
       if (sz <= 0 || sz > 100 * 1024 * 1024)
       {
         LogError << "Epsilon patch export: unreasonable WDT size" << std::endl;
-        return;
+        return false;
       }
       wdt_buf.resize (static_cast<std::size_t>(sz));
       in.read (reinterpret_cast<char*>(wdt_buf.data()), sz);
       if (!in)
       {
         LogError << "Epsilon patch export: WDT read failed" << std::endl;
-        return;
+        return false;
       }
     }
 
     if (!patch_wdt_lgt_file_data_id (wdt_buf, lgt_id))
     {
       LogError << "Epsilon patch export: WDT MVER/MPHD layout not recognized; not patching lgtFileDataID" << std::endl;
-      return;
+      return false;
     }
 
     fs::path const out_wdt = map_out_dir / (map_lower + ".wdt");
@@ -291,7 +291,7 @@ namespace Noggit::Integrations
       if (!out)
       {
         LogError << "Epsilon patch export: cannot write " << out_wdt.string() << std::endl;
-        return;
+        return false;
       }
       out.write (reinterpret_cast<char const*>(wdt_buf.data()), static_cast<std::streamsize>(wdt_buf.size()));
     }
@@ -300,7 +300,7 @@ namespace Noggit::Integrations
       if (!MapLights::write_lgt_wdt (*lights_manifest, out_lgt))
       {
         LogError << "Epsilon patch export: failed to write _lgt.wdt from JSON manifest." << std::endl;
-        return;
+        return false;
       }
     }
     else
@@ -310,7 +310,7 @@ namespace Noggit::Integrations
       if (ec2)
       {
         LogError << "Epsilon patch export: copy _lgt.wdt failed: " << ec2.message() << std::endl;
-        return;
+        return false;
       }
     }
 
@@ -378,12 +378,13 @@ namespace Noggit::Integrations
       if (!jf.open (QIODevice::WriteOnly | QIODevice::Truncate))
       {
         LogError << "Epsilon patch export: cannot write patch.json" << std::endl;
-        return;
+        return false;
       }
       jf.write (QJsonDocument (root).toJson (QJsonDocument::Indented));
       jf.close();
     }
 
     Log << "Epsilon patch export: updated " << patch_json_path.string() << " (WDT fdid " << wdt_id << ", _lgt fdid " << lgt_id << ")" << std::endl;
+    return true;
   }
 }

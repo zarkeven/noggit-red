@@ -21,8 +21,10 @@
 #include <noggit/Log.h>
 #include <noggit/uid_storage.hpp>
 #include <noggit/application/NoggitApplication.hpp>
+#include <noggit/adt/AdtCommon.hpp>
 #include <ClientFile.hpp>
 #include <ClientData.hpp>
+#include <Exception.hpp>
 #include <Listfile.hpp>
 
 #include <QtCore/QSettings>
@@ -170,6 +172,23 @@ namespace
     if (!app || !app->hasClientData())
       return false;
     return app->clientData()->version() != BlizzardArchive::ClientVersion::WOTLK;
+  }
+
+  void remove_split_adt_files(std::filesystem::path const& root_adt)
+  {
+    QFile(QString::fromStdString(root_adt.string())).remove();
+    if (!client_uses_modern_wdt_mphd())
+      return;
+
+    auto remove_sibling = [&](char const* suffix)
+    {
+      auto const sibling = Noggit::Adt::split_adt_path(root_adt.string(), suffix);
+      QFile(QString::fromStdString(sibling)).remove();
+    };
+    remove_sibling("_tex0");
+    remove_sibling("_obj0");
+    remove_sibling("_obj1");
+    remove_sibling("_lod");
   }
 
   //! MPL2 lives in `_lgt.wdt`; external tools often watch `.adt` mtimes. Bump each ADT that has lights so watchers refresh.
@@ -522,7 +541,8 @@ namespace
         << " (" << n_point << " point, " << n_spot << " spot)." << std::endl;
   }
 
-  [[nodiscard]] bool savePointLightsToLgtWdt(std::string const& basename, World* world)
+  [[nodiscard]] bool savePointLightsToLgtWdt(std::string const& basename, World* world
+                                            , bool verify, bool overflow_dialog, bool bump_adt_mtimes)
   {
     std::stringstream filename;
     filename << "World\\Maps\\" << basename << "\\" << basename << "_lgt.wdt";
@@ -548,26 +568,30 @@ namespace
 
     std::vector<char> lgt_chars (lgt_buf.begin(), lgt_buf.end());
     BlizzardArchive::ClientFile lgt_out(rel_win, cd, BlizzardArchive::ClientFile::NEW_FILE);
-    lgt_out.setBuffer (lgt_chars);
-    lgt_out.save();
+    lgt_out.setBuffer (std::move (lgt_chars));
+    lgt_out.save(verify);
     lgt_out.close();
 
-    if (!Noggit::MapLights::verify_lgt_round_trip (manifest, lgt_buf))
-      LogError << "Map lights: JSON manifest failed _lgt.wdt round-trip check." << std::endl;
-
-    if (auto const reread = Noggit::MapLights::read_json (json_path))
+    if (verify)
     {
-      std::vector<std::uint8_t> reread_buf;
-      if (Noggit::MapLights::build_lgt_buffer (*reread, reread_buf) && reread_buf != lgt_buf)
-        LogError << "Map lights: JSON read-back produced different _lgt.wdt bytes." << std::endl;
+      if (!Noggit::MapLights::verify_lgt_round_trip (manifest, lgt_buf))
+        LogError << "Map lights: JSON manifest failed _lgt.wdt round-trip check." << std::endl;
+
+      if (auto const reread = Noggit::MapLights::read_json (json_path))
+      {
+        std::vector<std::uint8_t> reread_buf;
+        if (Noggit::MapLights::build_lgt_buffer (*reread, reread_buf) && reread_buf != lgt_buf)
+          LogError << "Map lights: JSON read-back produced different _lgt.wdt bytes." << std::endl;
+      }
     }
 
     Log << "Wrote map lights manifest \"" << json_path.string() << "\"." << std::endl;
 
     Noggit::Integrations::MapCheckoutManager::instance().recordMapLightFileSaved();
-    bump_adt_write_times_for_point_lights(basename, world);
+    if (bump_adt_mtimes)
+      bump_adt_write_times_for_point_lights(basename, world);
 
-    if (!suppress_point_light_mpl2_overflow_dialog)
+    if (overflow_dialog && !suppress_point_light_mpl2_overflow_dialog)
     {
       if (std::string const report = world->pointLightMpl2SaveOverflowReport(); !report.empty())
       {
@@ -585,6 +609,11 @@ namespace
     }
 
     return true;
+  }
+
+  [[nodiscard]] bool savePointLightsToLgtWdt(std::string const& basename, World* world)
+  {
+    return savePointLightsToLgtWdt(basename, world, true, true, true);
   }
 }
 
@@ -662,6 +691,7 @@ MapIndex::MapIndex (const std::string &pBasename, int map_id, World* world,
         mTiles[j][i].tile = nullptr;
         mTiles[j][i].onDisc = false;
         mTiles[j][i].flags = 0;
+        mTiles[j][i].minimap_texture_fdid = 0;
       }
     }
 
@@ -770,6 +800,7 @@ MapIndex::MapIndex (const std::string &pBasename, int map_id, World* world,
       theFile.seekRelative(4);
 
       mTiles[j][i].tile = nullptr;
+      mTiles[j][i].minimap_texture_fdid = 0;
 
       if (!(mTiles[j][i].flags & 1))
         continue;
@@ -786,6 +817,44 @@ MapIndex::MapIndex (const std::string &pBasename, int map_id, World* world,
 			}
 		}
 	}
+
+  // Retail ≥8.1: MAID follows MAIN (wowlib MapFileDataIDs, y outer / x inner).
+  // Peek so WotLK WDTs that go straight to MWMO/MODF still parse.
+  if (!theFile.isEof())
+  {
+    std::size_t const pos = theFile.getPos();
+    theFile.read(&fourcc, 4);
+    theFile.read(&size, 4);
+
+    if (fourcc == 'MAID')
+    {
+      std::vector<char> payload(size);
+      if (size)
+      {
+        theFile.read(payload.data(), size);
+      }
+
+      std::size_t offset = 0;
+      for (int j = 0; j < 64; ++j)
+      {
+        for (int i = 0; i < 64; ++i)
+        {
+          if (offset + 32 > payload.size())
+          {
+            break;
+          }
+          std::uint32_t fdid = 0;
+          std::memcpy(&fdid, payload.data() + offset + 28, sizeof(fdid));
+          mTiles[j][i].minimap_texture_fdid = fdid;
+          offset += 32;
+        }
+      }
+    }
+    else
+    {
+      theFile.seek(pos);
+    }
+  }
 
   if (!theFile.isEof() && mHasAGlobalWMO)
   {
@@ -831,14 +900,16 @@ void MapIndex::saveall (World* world)
 
   saveMaxUID();
 
+  bool const use_mclq = QSettings().value("use_mclq_liquids_export", false).toBool();
   for (MapTile* tile : loaded_tiles())
   {
     world->horizon.update_horizon_tile(tile);
-    tile->saveTile(world);
+    tile->saveTile(world, use_mclq, false);
     tile->changed = false;
   }
 
   savePointLightsToLgtWdt(basename, _world);
+  _lights_dirty = false;
 }
 
 void MapIndex::save()
@@ -878,6 +949,16 @@ void MapIndex::save()
       mphd.flags |= FLAG_DOODADS_SORT;
 
   mphd.flags |= FLAG_SHADING;
+
+  // Custom maps load by path. FLAG_HAS_MAID with zero FileDataIDs would make the
+  // client skip path lookup (wowlib has_maid). Do not set it unless every tile
+  // file has a real listfile FDID.
+
+  if (client_uses_modern_wdt_mphd())
+  {
+    mphd.flags |= FLAG_LOAD_LOD_ADT;
+    mphd.flags |= FLAG_LOD_ADT_RENDER;
+  }
 
   // Retail resolves `_lgt.wdt` only via MPHD.lgtFileDataID. Custom maps often had this at 0 because it was never
   // filled from listfile; the client then skips _lgt entirely (no point/spot lights in-game).
@@ -1040,23 +1121,24 @@ void MapIndex::setChanged(MapTile* tile)
 
 void MapIndex::markPointLightsDirty()
 {
-  changed = true;
+  _lights_dirty = true;
+}
 
-  if (!_world)
-  {
-    return;
-  }
+bool MapIndex::hasLivePreviewWork() const
+{
+  if (_lights_dirty)
+    return true;
 
-  std::set<std::pair<std::uint16_t, std::uint16_t>> adt_tiles;
-  for (auto const& light : _world->pointLights())
+  for (int z = 0; z < 64; ++z)
   {
-    adt_tiles.emplace(light.tile_x, light.tile_y);
+    for (int x = 0; x < 64; ++x)
+    {
+      MapTile* const tile = mTiles[z][x].tile.get();
+      if (tile && tile->changed.load())
+        return true;
+    }
   }
-
-  for (auto const& tz : adt_tiles)
-  {
-    setChanged(TileIndex(tz.first, tz.second));
-  }
+  return false;
 }
 
 bool MapIndex::savePointLights(World* world)
@@ -1064,7 +1146,10 @@ bool MapIndex::savePointLights(World* world)
   if (!world)
     return false;
 
-  return savePointLightsToLgtWdt(basename, world);
+  bool const ok = savePointLightsToLgtWdt(basename, world);
+  if (ok)
+    _lights_dirty = false;
+  return ok;
 }
 
 void MapIndex::unsetChanged(const TileIndex& tile)
@@ -1219,10 +1304,13 @@ void MapIndex::saveTile(const TileIndex& tile, World* world, bool save_unloaded)
 
     QFile file(filepath.string().c_str());
     file.open(QIODevice::WriteOnly);
+    file.close();
 
     mTiles[tile.z][tile.x].tile->initEmptyChunks();
     mTiles[tile.z][tile.x].tile->saveTile(world);
+    ++_n_loaded_tiles;
     savePointLightsToLgtWdt(basename, _world);
+    _lights_dirty = false;
     return;
   }
 
@@ -1234,6 +1322,7 @@ void MapIndex::saveTile(const TileIndex& tile, World* world, bool save_unloaded)
 	}
 
   savePointLightsToLgtWdt(basename, _world);
+  _lights_dirty = false;
 }
 
 void MapIndex::saveChanged (World* world, bool save_unloaded)
@@ -1251,6 +1340,7 @@ void MapIndex::saveChanged (World* world, bool save_unloaded)
   }
   else
   {
+    bool const use_mclq = QSettings().value("use_mclq_liquids_export", false).toBool();
     for (int i = 0; i < 64; ++i)
     {
       for (int j = 0; j < 64; ++j)
@@ -1267,33 +1357,64 @@ void MapIndex::saveChanged (World* world, bool save_unloaded)
         {
           QFile file(filepath.string().c_str());
           file.open(QIODevice::WriteOnly);
+          file.close();
 
           mTiles[i][j].tile->initEmptyChunks();
-          mTiles[i][j].tile->saveTile(world);
+          mTiles[i][j].tile->saveTile(world, use_mclq, false);
           mTiles[i][j].tile->changed = false;
+          ++_n_loaded_tiles;
         }
         else
         {
-          QFile file(filepath.string().c_str());
-          file.remove();
+          remove_split_adt_files(filepath);
         }
       }
     }
     savePointLightsToLgtWdt(basename, _world);
+    _lights_dirty = false;
     return;
   }
 
+  bool const use_mclq = QSettings().value("use_mclq_liquids_export", false).toBool();
   for (MapTile* tile : loaded_tiles())
   {
     if (tile->changed.load())
     {
       world->horizon.update_horizon_tile(tile);
-      tile->saveTile(world);
+      tile->saveTile(world, use_mclq, false);
       tile->changed = false;
     }
   }
 
   savePointLightsToLgtWdt(basename, _world);
+  _lights_dirty = false;
+}
+
+int MapIndex::saveChangedForLivePreview(World* world)
+{
+  if (!world)
+    return 0;
+
+  world->wait_for_all_tile_updates();
+
+  bool const use_mclq = QSettings().value("use_mclq_liquids_export", false).toBool();
+  int written = 0;
+  for (MapTile* tile : loaded_tiles())
+  {
+    if (!tile || !tile->changed.load())
+      continue;
+    tile->saveTile(world, use_mclq, true);
+    tile->changed = false;
+    ++written;
+  }
+
+  if (_lights_dirty)
+  {
+    if (savePointLightsToLgtWdt(basename, world, false, false, written == 0))
+      _lights_dirty = false;
+  }
+
+  return written;
 }
 
 bool MapIndex::hasAGlobalWMO() const
@@ -1398,6 +1519,8 @@ uint32_t MapIndex::getHighestGUIDFromFile(const std::string& pFilename) const
 {
 	uint32_t highGUID = 0;
 
+    try
+    {
     BlizzardArchive::ClientFile theFile(pFilename, Noggit::Application::NoggitApplication::instance()->clientData());
     if (theFile.isEof())
     {
@@ -1458,6 +1581,13 @@ uint32_t MapIndex::getHighestGUIDFromFile(const std::string& pFilename) const
     theFile.close();
 
     return highGUID;
+    }
+    catch (BlizzardArchive::Exceptions::FileReadFailedError const& e)
+    {
+      // WDT lists the tile, but this dump does not have the ADT in local CASC data.
+      LogError << "UID scan skipped missing ADT \"" << pFilename << "\": " << e.what() << std::endl;
+      return 0;
+    }
 }
 
 // reloadable settings
@@ -1535,6 +1665,8 @@ uid_fix_status MapIndex::fixUIDs (World* world, bool cancel_on_model_loading_err
 
       std::stringstream filename;
       filename << "World\\Maps\\" << basename << "\\" << basename << "_" << x << "_" << z << ".adt";
+      try
+      {
       BlizzardArchive::ClientFile file(filename.str(), Noggit::Application::NoggitApplication::instance()->clientData());
 
       if (file.isEof())
@@ -1696,6 +1828,11 @@ uid_fix_status MapIndex::fixUIDs (World* world, bool cancel_on_model_loading_err
       for (ENTRY_MODF& entry : wmoEntries)
       {
         wmos->emplace_front(wmoFilenames[entry.nameID], &entry, _context);
+      }
+      }
+      catch (BlizzardArchive::Exceptions::FileReadFailedError const& e)
+      {
+        LogError << "UID fix skipped missing ADT \"" << filename.str() << "\": " << e.what() << std::endl;
       }
     }
   }
@@ -1870,26 +2007,22 @@ void MapIndex::loadMaxUID()
 
 void MapIndex::loadMinimapMD5translate()
 {
-  auto& minimap_md5translate = Noggit::Application::NoggitApplication::instance()->clientData()->_minimap_md5translate;
+  auto* client = Noggit::Application::NoggitApplication::instance()->clientData();
+  auto& minimap_md5translate = client->_minimap_md5translate;
 
-  // already loaded.
-  if (minimap_md5translate.empty())
+  if (!minimap_md5translate.empty())
     return;
 
-  if (!Noggit::Application::NoggitApplication::instance()->clientData()->exists("textures/minimap/md5translate.trs"))
+  if (!client->exists("textures/minimap/md5translate.trs"))
   {
     LogError << "md5translate.trs was not found. "
                 "Noggit will generate a new one in the project directory on minimap save." << std::endl;
     return;
   }
 
-  BlizzardArchive::ClientFile md5trs_file("textures/minimap/md5translate.trs", Noggit::Application::NoggitApplication::instance()->clientData());
+  BlizzardArchive::ClientFile md5trs_file("textures/minimap/md5translate.trs", client);
 
-  size_t size = md5trs_file.getSize();
-  void* buffer_raw = std::malloc(size);
-  md5trs_file.read(buffer_raw, size);
-
-  QByteArray md5trs_bytes(static_cast<char*>(buffer_raw), static_cast<int>(size));
+  QByteArray md5trs_bytes(md5trs_file.getBuffer(), static_cast<int>(md5trs_file.getSize()));
 
   QTextStream md5trs_stream(md5trs_bytes, QIODevice::ReadOnly);
 
@@ -2033,7 +2166,7 @@ unsigned MapIndex::getNumExistingTiles()
   return _n_existing_tiles;
 }
 
-// todo: find out how wow choose to use the green lava in outland
+// Outland (map 530) MCLQ magma uses the green lava palette; other maps use red.
 bool MapIndex::use_mclq_green_lava() const
 {
   return _map_id == 530;
@@ -2085,29 +2218,37 @@ void MapIndex::create_empty_wdl() const
     curPos += 8 + 0x4;
     //  }
 
-    // MWMO
-    //  {
-    wdlFile.Extend(8);
-    SetChunkHeader(wdlFile, curPos, 'MWMO', 0);
+    bool const modern_wdl = [] {
+      auto* app = Noggit::Application::NoggitApplication::instance();
+      return app && app->hasClientData()
+          && app->clientData()->version() != BlizzardArchive::ClientVersion::WOTLK;
+    }();
+    if (!modern_wdl)
+    {
+      // MWMO
+      //  {
+      wdlFile.Extend(8);
+      SetChunkHeader(wdlFile, curPos, 'MWMO', 0);
 
-    curPos += 8;
-    //  }
+      curPos += 8;
+      //  }
 
-    // MWID
-    //  {
-    wdlFile.Extend(8);
-    SetChunkHeader(wdlFile, curPos, 'MWID', 0);
+      // MWID
+      //  {
+      wdlFile.Extend(8);
+      SetChunkHeader(wdlFile, curPos, 'MWID', 0);
 
-    curPos += 8;
-    //  }
+      curPos += 8;
+      //  }
 
-    // MODF
-    //  {
-    wdlFile.Extend(8);
-    SetChunkHeader(wdlFile, curPos, 'MODF', 0);
+      // MODF
+      //  {
+      wdlFile.Extend(8);
+      SetChunkHeader(wdlFile, curPos, 'MODF', 0);
 
-    curPos += 8;
-    //  }
+      curPos += 8;
+      //  }
+    }
 
     uint32_t* mare_offsets = new uint32_t[4096]();
     // uint32_t mare_offsets[4096] = { 0 }; // [64][64];
@@ -2181,9 +2322,156 @@ MapTileEntry::~MapTileEntry()
 {
 }
 
+std::optional<BlizzardArchive::Listfile::FileKey>
+MapIndex::minimapTileKey(TileIndex const& tile) const
+{
+  if (tile.x >= 64 || tile.z >= 64)
+  {
+    return std::nullopt;
+  }
+
+  auto* app = Noggit::Application::NoggitApplication::instance();
+  if (!app || !app->hasClientData())
+  {
+    return std::nullopt;
+  }
+
+  auto* client = app->clientData();
+  auto* listfile = const_cast<BlizzardArchive::Listfile::Listfile*>(client->listfile());
+
+  auto make_if_exists = [&](BlizzardArchive::Listfile::FileKey key)
+    -> std::optional<BlizzardArchive::Listfile::FileKey>
+  {
+    if (client->exists(key))
+    {
+      return key;
+    }
+    return std::nullopt;
+  };
+
+  std::uint32_t const fdid = mTiles[tile.z][tile.x].minimap_texture_fdid;
+  if (fdid)
+  {
+    if (auto key = make_if_exists(BlizzardArchive::Listfile::FileKey(fdid, listfile)))
+    {
+      return key;
+    }
+  }
+
+  auto const& trs = client->_minimap_md5translate;
+  auto const dir_it = trs.find(basename);
+  if (dir_it != trs.end())
+  {
+    auto pad2 = [](std::size_t v)
+    {
+      return (v < 10 ? std::string("0") : std::string()) + std::to_string(v);
+    };
+
+    std::string const x = std::to_string(tile.x);
+    std::string const z = std::to_string(tile.z);
+    std::string const x2 = pad2(tile.x);
+    std::string const z2 = pad2(tile.z);
+
+    std::string const candidates[] =
+    {
+      "map" + x + "_" + z + ".blp",
+      "map" + x + "_" + z2 + ".blp",
+      "map" + x2 + "_" + z2 + ".blp",
+      basename + "\\map" + x + "_" + z + ".blp",
+      basename + "\\map" + x + "_" + z2 + ".blp",
+      basename + "\\map" + x2 + "_" + z2 + ".blp",
+    };
+
+    auto try_hash = [&](std::string const& hash)
+      -> std::optional<BlizzardArchive::Listfile::FileKey>
+    {
+      std::string path = hash;
+      if (hash.find('/') == std::string::npos && hash.find('\\') == std::string::npos)
+      {
+        path = "textures/minimap/" + hash;
+      }
+      return make_if_exists(BlizzardArchive::Listfile::FileKey(path, listfile));
+    };
+
+    for (std::string const& inner : candidates)
+    {
+      auto const it = dir_it->second.find(inner);
+      if (it != dir_it->second.end() && !it->second.empty())
+      {
+        if (auto key = try_hash(it->second))
+        {
+          return key;
+        }
+      }
+    }
+  }
+
+  {
+    std::string const path = "textures/minimap/" + basename + "_"
+      + std::to_string(tile.x) + "_" + std::to_string(tile.z) + ".blp";
+    if (auto key = make_if_exists(BlizzardArchive::Listfile::FileKey(path, listfile)))
+    {
+      return key;
+    }
+  }
+
+  return std::nullopt;
+}
+
+bool MapIndex::hasAnyMinimap() const
+{
+  for (int z = 0; z < 64; ++z)
+  {
+    for (int x = 0; x < 64; ++x)
+    {
+      TileIndex const tile(static_cast<std::size_t>(x), static_cast<std::size_t>(z));
+      if (hasTile(tile) && minimapTileKey(tile))
+      {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::vector<TileIndex> MapIndex::existingTiles() const
+{
+  std::vector<TileIndex> tiles;
+  for (int z = 0; z < 64; ++z)
+  {
+    for (int x = 0; x < 64; ++x)
+    {
+      TileIndex const tile(static_cast<std::size_t>(x), static_cast<std::size_t>(z));
+      if (hasTile(tile))
+      {
+        tiles.push_back(tile);
+      }
+    }
+  }
+  return tiles;
+}
+
+std::vector<TileIndex> MapIndex::unsavedTiles() const
+{
+  std::vector<TileIndex> tiles;
+  for (int z = 0; z < 64; ++z)
+  {
+    for (int x = 0; x < 64; ++x)
+    {
+      TileIndex const tile(static_cast<std::size_t>(x), static_cast<std::size_t>(z));
+      if (has_unsaved_changes(tile))
+      {
+        tiles.push_back(tile);
+      }
+    }
+  }
+  return tiles;
+}
+
 MapTileEntry::MapTileEntry()
   : flags(0)
   , tile(nullptr)
   , onDisc(false)
+  , minimap_texture_fdid(0)
 {
 }

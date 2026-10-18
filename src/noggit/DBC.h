@@ -237,19 +237,49 @@ public:
     DBCFile("DBFilesClient\\LiquidType.dbc")
   { }
 
-  /// Fields
+  /// Fields (3.3.5a layout: 45 columns)
   static const size_t ID = 0;        // uint
   static const size_t Name = 1;      // string
-  static const size_t Type = 3;      // uint
-  static const size_t ShaderType = 14;  // uint
-  static const size_t TextureFilenames = 15;    // string[6]
-  static const size_t TextureTilesPerBlock = 23;  // uint
-  static const size_t Rotation = 24;  // uint
-  static const size_t AnimationX = 23;  // uint
-  static const size_t AnimationY = 24;  // uint
+  static const size_t Flags = 2;     // uint
+  static const size_t Type = 3;      // uint (SoundBank: 0 water, 1 ocean, 2 magma, 3 slime)
+  static const size_t SoundID = 4;   // uint
+  static const size_t SpellID = 5;   // uint
+  static const size_t MaxDarkenDepth = 6;      // float
+  static const size_t FogDarkenIntensity = 7;  // float
+  static const size_t AmbDarkenIntensity = 8;  // float
+  static const size_t DirDarkenIntensity = 9;  // float
+  static const size_t LightID = 10;            // uint
+  static const size_t ParticleScale = 11;      // float
+  static const size_t ParticleMovement = 12;   // uint
+  static const size_t ParticleTexSlots = 13;   // uint
+  static const size_t MaterialID = 14;         // uint (drives the vertex family, NOT a shader type)
+  static const size_t TextureFilenames = 15;   // string[6] (15-20)
+  static const size_t Color = 21;              // uint[2] (21-22)
+  static const size_t FloatParams = 23;        // float[18] (23-40)
+  static const size_t IntParams = 41;          // uint[4] (41-44)
+
+  // legacy aliases for the same columns; MaterialID/FloatParams are the truth
+  static const size_t ShaderType = 14;  // = MaterialID
+  static const size_t AnimationX = 23;  // = FloatParams[0]
+  static const size_t AnimationY = 24;  // = FloatParams[1]
 
   static int getLiquidType(int pID);
   static std::string getLiquidName(int pID);
+};
+
+// LiquidType.MaterialID indexes this table; its LVF drives the vertex format
+// used by the client accessors (Liquid__CMaterialBank__GetMaterial @ 0x8A1FA0)
+class LiquidMaterialDB : public DBCFile
+{
+public:
+  LiquidMaterialDB() :
+    DBCFile("DBFilesClient\\LiquidMaterial.dbc")
+  { }
+
+  /// Fields (3.3.5a layout: 3 columns)
+  static const size_t ID = 0;     // uint
+  static const size_t LVF = 1;    // uint (liquid vertex format: 0/2 water family, 1 magma family)
+  static const size_t Flags = 2;  // uint (bit 0 selects the second liquid draw list)
 };
 
 class SoundProviderPreferencesDB : public DBCFile
@@ -417,6 +447,7 @@ extern GroundEffectDoodadDB gGroundEffectDoodadDB;
 extern GroundEffectTextureDB gGroundEffectTextureDB;
 extern TerrainTypeDB gTerrainTypeDB;
 extern LiquidTypeDB gLiquidTypeDB;
+extern LiquidMaterialDB gLiquidMaterialDB;
 extern SoundProviderPreferencesDB gSoundProviderPreferencesDB;
 extern SoundAmbienceDB gSoundAmbienceDB;
 extern ZoneMusicDB gZoneMusicDB;

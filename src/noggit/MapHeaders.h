@@ -37,8 +37,9 @@ enum eMPHDFlags
   FLAG_UPSIDEDOWN_GROUND = 0x0020,
   FLAG_UNK_0x0040 = 0x0040,
   FLAG_HEIGHT_TEXTURING = 0x0080,
-  FLAG_UNK_0X0100 = 0x0100,
-  FLAG_HAS_MAID = 0x0200
+  FLAG_LOAD_LOD_ADT = 0x0100,      // wowlib load_lod_adt: load _lod.adt (Legion+)
+  FLAG_HAS_MAID = 0x0200,
+  FLAG_LOD_ADT_RENDER = 0x8000     // wowlib unk_0x8000: required for _lod.adt / distant textures
 };
 
 enum eMCLYFlags
@@ -64,6 +65,13 @@ inline constexpr float TEXDETAILSIZE = (CHUNKSIZE / 64.0f);
 inline constexpr float ZEROPOINT = (32.0f * (TILESIZE));
 
 static constexpr double TILE_RADIUS = 754.24723326565069269423398624517; //sqrt(2 * (533.33333)^2)
+//! Camera far clip / view distance. Terrain still draws this far; distance fog
+//! reaches full opacity earlier (see kModernDistanceFogEndYards).
+inline constexpr float kModernViewDistanceYards = 10000.f;
+//! Linear distance fog hits 1.0 here. Noggit's 10000-yard far plane is much
+//! farther than those Boralus/Tiragarde peaks, so using the far clip as FogEnd
+//! left them only ~25% fogged. Past this, fragments stay fully fog-colored.
+inline constexpr float kModernDistanceFogEndYards = 3000.f;
 inline constexpr double MAPCHUNK_RADIUS = 47.140452079103168293389624140323; //sqrt((533.33333/16)^2 + (533.33333/16)^2)
 
 struct MHDR
@@ -124,6 +132,11 @@ struct ENTRY_MODF
   uint16_t  nameSet;
   uint16_t  scale;
 };
+
+//! wowlib MapObjDefFlags::entry_is_fdid — nameID is a FileDataID (Legion+).
+inline constexpr std::uint16_t k_modf_entry_is_fdid = 0x8;
+//! wowlib MapObjDefFlags::use_sets_from_mwds — doodadSet is an MWDR index (Shadowlands+).
+inline constexpr std::uint16_t k_modf_use_sets_from_mwds = 0x80;
 
 struct MapChunkHeader {
   mcnk_flags flags;

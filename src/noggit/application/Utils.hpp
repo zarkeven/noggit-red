@@ -25,28 +25,16 @@ inline auto readFileAsIMemStream = [](std::string const& file_path) -> std::shar
     if (!client_data)
       return nullptr;
 
-    if (client_data->version() == BlizzardArchive::ClientVersion::WOTLK)
+    try
     {
-      try
-      {
-        BlizzardArchive::ClientFile file(path, client_data);
-        if (!file.isEof())
-          return std::make_shared<BlizzardDatabaseLib::Stream::IMemStream>(file.getBuffer(), file.getSize());
-      }
-      catch (...)
-      {
-      }
-      return nullptr;
+      BlizzardArchive::ClientFile file(path, client_data);
+      if (!file.isEof() && file.getSize() >= 4)
+        return std::make_shared<BlizzardDatabaseLib::Stream::IMemStream>(file.getBuffer(), file.getSize());
     }
-
-    BlizzardArchive::Listfile::FileKey file_key(path);
-    file_key.deduceOtherComponent(client_data->listfile());
-
-    std::vector<char> buffer;
-    if (!client_data->readFile(file_key, buffer) || buffer.size() < 4)
-      return nullptr;
-
-    return std::make_shared<BlizzardDatabaseLib::Stream::IMemStream>(buffer.data(), buffer.size());
+    catch (...)
+    {
+    }
+    return nullptr;
   };
 
   std::string base = file_path;

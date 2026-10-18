@@ -5,25 +5,33 @@
 #include <noggit/application/NoggitApplication.hpp>
 #include <noggit/Log.h>
 #include <noggit/m2/M2Loader.hpp>
+#include <noggit/format/ChunkReader.hpp>
 #include <noggit/Model.h>
 #include <noggit/Particle.h>
 #include <noggit/project/CurrentProject.hpp>
 #include <noggit/scoped_blp_texture_reference.hpp>
 #include <noggit/TextureManager.h> // TextureManager, Texture
 
+#include <Listfile.hpp>
+
 #include <cassert>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <glm/geometric.hpp>
 #include <glm/gtx/euler_angles.hpp>
 #include <glm/gtx/quaternion.hpp>
 #include <map>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace
 {
-  // https://wowdev.wiki/M2/.skin — modern profiles start with FourCC 'SKIN' (LE 0x4E4B4953).
-  constexpr std::uint32_t kM2SkinProfileMagicLe = 0x4E4B4953u;
+  // wowlib m2::skin::skin_magic: FourCC 'SKIN' as a little-endian uint32.
+  constexpr std::uint32_t kM2SkinProfileMagicLe = 0x4E494B53u;
 
   struct M2ArrayU32
   {
@@ -192,6 +200,119 @@ namespace
     *tex_units_out = reinterpret_cast<ModelTexUnit const*>(base + aBatch.ofs);
     return true;
   }
+
+  struct ParsedM2Skin
+  {
+    std::vector<std::uint16_t> indices;
+    std::vector<ModelGeoset> geosets;
+    std::vector<ModelTexUnit> tex_units;
+    ModelView view{};
+  };
+
+  bool parse_m2_skin(BlizzardArchive::ClientFile const& g, ParsedM2Skin& out)
+  {
+    out = {};
+    if (g.isEof() || g.getSize() < 4)
+    {
+      return false;
+    }
+
+    std::uint32_t const file_magic = *reinterpret_cast<std::uint32_t const*>(g.getBuffer());
+    if (file_magic == kM2SkinProfileMagicLe)
+    {
+      ModelTexUnit const* tex_units = nullptr;
+      if (try_load_m2_skin_profile(g, out.indices, out.geosets, &out.view, &tex_units))
+      {
+        if (tex_units && out.view.n_texture_unit)
+        {
+          out.tex_units.assign(tex_units, tex_units + out.view.n_texture_unit);
+        }
+        return true;
+      }
+      // Same on-disk layout as ModelView; fall through if the strict profile
+      // walk rejected a file the overlay can still read.
+    }
+
+    if (g.getSize() < sizeof(ModelView))
+    {
+      return false;
+    }
+
+    auto const* view = reinterpret_cast<ModelView const*>(g.getBuffer());
+    auto const* indexLookup = reinterpret_cast<std::uint16_t const*>(g.getBuffer() + view->ofs_index);
+    auto const* triangles = reinterpret_cast<std::uint16_t const*>(g.getBuffer() + view->ofs_triangle);
+
+    out.indices.resize(view->n_triangle);
+    for (size_t i = 0; i < out.indices.size(); ++i)
+    {
+      out.indices[i] = indexLookup[triangles[i]];
+    }
+
+    auto const* geosets = reinterpret_cast<ModelGeoset const*>(g.getBuffer() + view->ofs_submesh);
+    out.geosets.assign(geosets, geosets + view->n_submesh);
+
+    auto const* tex = reinterpret_cast<ModelTexUnit const*>(g.getBuffer() + view->ofs_texture_unit);
+    out.tex_units.assign(tex, tex + view->n_texture_unit);
+    out.view = *view;
+    return true;
+  }
+
+  std::string m2_stem_from_key(BlizzardArchive::Listfile::FileKey const& key)
+  {
+    if (!key.hasFilepath())
+    {
+      return {};
+    }
+    std::string stem = key.filepath();
+    auto const dot = stem.find_last_of('.');
+    if (dot != std::string::npos)
+    {
+      stem.resize(dot);
+    }
+    return stem;
+  }
+
+  std::string m2_view_skin_path(std::string const& stem, unsigned index)
+  {
+    if (stem.empty())
+    {
+      return {};
+    }
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02u.skin", index);
+    return stem + buf;
+  }
+
+  std::optional<ParsedM2Skin> try_open_m2_skin(std::vector<std::uint32_t> const* sfid
+                                             , std::uint32_t sfid_index
+                                             , std::string const& path_fallback)
+  {
+    auto* client = Noggit::Application::NoggitApplication::instance()->clientData();
+
+    if (sfid && sfid_index < sfid->size() && (*sfid)[sfid_index] != 0)
+    {
+      BlizzardArchive::Listfile::FileKey key((*sfid)[sfid_index]);
+      key.deduceOtherComponent(client->listfile());
+      BlizzardArchive::ClientFile f(key, client);
+      ParsedM2Skin parsed;
+      if (!f.isEof() && parse_m2_skin(f, parsed))
+      {
+        return parsed;
+      }
+    }
+
+    if (!path_fallback.empty())
+    {
+      BlizzardArchive::ClientFile f(path_fallback, client);
+      ParsedM2Skin parsed;
+      if (!f.isEof() && parse_m2_skin(f, parsed))
+      {
+        return parsed;
+      }
+    }
+
+    return std::nullopt;
+  }
 }
 
 Model::Model(BlizzardArchive::Listfile::FileKey const& file_key, Noggit::NoggitRenderContext context)
@@ -199,6 +320,74 @@ Model::Model(BlizzardArchive::Listfile::FileKey const& file_key, Noggit::NoggitR
   , _context(context)
   , _renderer(this)
 {
+}
+
+void Model::clear_cpu_state()
+{
+  showGeosets.clear();
+  _textures.clear();
+  _textureFilenames.clear();
+  _replaceTextures.clear();
+  _specialTextures.clear();
+  _useReplaceTextures.clear();
+  _texture_flags.clear();
+  _texture_unit_lookup.clear();
+  bones.clear();
+  bone_matrices.clear();
+  blend_override.clear();
+  _vertices.clear();
+  _indices.clear();
+  _skin_profile_geosets.clear();
+  _fake_geometry.reset();
+  _animation_sequences.clear();
+  _animations_seq_per_id.clear();
+  _animation_length.clear();
+  _render_flags.clear();
+  _particles.clear();
+  _ribbons.clear();
+  _global_sequences.clear();
+  _texture_animations.clear();
+  _texture_animation_lookups.clear();
+  _texture_lookup.clear();
+  _colors.clear();
+  _transparency.clear();
+  _transparency_lookup.clear();
+  _lights.clear();
+  animated = false;
+  animGeometry = false;
+  animTextures = false;
+  animBones = false;
+  anim_calculated = false;
+  _has_billboard_bones = false;
+  _has_waterfall_path = false;
+  _m2_has_edgf = false;
+  _m2_geoset_index_is_flags2 = false;
+  nBoundingTriangles = 0;
+}
+
+void Model::setup_missing_placeholder()
+{
+  bounding_box_min = glm::vec3(-1.f, -1.f, -1.f);
+  bounding_box_max = glm::vec3( 1.f,  1.f,  1.f);
+  bounding_box_radius = glm::length(bounding_box_max - bounding_box_min) * 0.5f;
+  collision_box_min = bounding_box_min;
+  collision_box_max = bounding_box_max;
+  collision_box_radius = bounding_box_radius;
+  vertices_bounds = { bounding_box_min, bounding_box_max };
+  _fake_geometry.emplace(this);
+}
+
+void Model::error_on_loading()
+{
+  setup_missing_placeholder();
+  AsyncObject::error_on_loading();
+}
+
+void Model::begin_overlay_reload()
+{
+  _renderer.unload();
+  clear_cpu_state();
+  begin_reload();
 }
 
 void Model::finishLoading()
@@ -244,10 +433,12 @@ void Model::finishLoading()
     blend_override = M2Array<uint16_t>(f, ofs_blend_override, n_blend_override);
   }
 
-  animated = isAnimated(f, header);  // isAnimated will set animGeometry and animTextures
+  animated = isAnimated(f, header, &loaded);  // isAnimated will set animGeometry and animTextures
 
   trans = 1.0f;
   _current_anim_seq = 0;
+  _anim_time = 0;
+  _global_animtime = 0;
 
   bounding_box_min = header.bounding_box_min;
   bounding_box_max = header.bounding_box_max;
@@ -258,7 +449,8 @@ void Model::finishLoading()
   collision_box_radius = header.collision_box_radius;
 
   Flags = header.Flags;
-
+  _has_waterfall_path = loaded.has_waterfall_path;
+  _m2_has_edgf = loaded.has_edgf;
 
   if (header.nGlobalSequences)
   {
@@ -266,11 +458,11 @@ void Model::finishLoading()
   }
 
   //! \todo  This takes a biiiiiit long. Have a look at this.
-  initCommon(f, header, &loaded.texture_file_data_ids);
+  initCommon(f, header, &loaded.texture_file_data_ids, &loaded.skin_file_data_ids);
 
   if (animated)
   {
-    initAnimated(f, header);
+    initAnimated(f, header, &loaded);
 
     mesh_bounds_ratio = calcMeshBoundsRatio();
   }
@@ -352,49 +544,72 @@ Noggit::Rendering::ModelRender* Model::renderer()
   return &_renderer;
 }
 
-uint32_t Model::get_anim_lenght(int16_t anim_id)
+uint32_t Model::get_anim_lenght(int16_t anim_id) const
 {
-  return _animation_length[anim_id];
+  auto it = _animation_length.find(anim_id);
+  if (it != _animation_length.end() && it->second > 0)
+  {
+    return it->second;
+  }
+  if (!_animation_length.empty())
+  {
+    return _animation_length.begin()->second;
+  }
+  return 0;
 }
 
-bool Model::isAnimated(const BlizzardArchive::ClientFile& f, ModelHeader& header)
+bool Model::isAnimated(const BlizzardArchive::ClientFile& f, ModelHeader& header
+                     , Noggit::M2::LoadedData const* loaded)
 {
   // see if we have any animated bones
-  ModelBoneDef const* bo = reinterpret_cast<ModelBoneDef const*>(f.getBuffer() + header.ofsBones);
+  ModelBoneDef const* bo = header.nBones
+    ? reinterpret_cast<ModelBoneDef const*>(f.getBuffer() + header.ofsBones)
+    : nullptr;
 
   animGeometry = false;
   animBones = false;
   _per_instance_animation = false;
 
   ModelVertex const* verts = reinterpret_cast<ModelVertex const*>(f.getBuffer() + header.ofsVertices);
-  for (size_t i = 0; i<header.nVertices && !animGeometry; ++i) 
+  if (bo)
   {
-    for (size_t b = 0; b<4; b++) 
+    // Stopping at the first animated bone used to hide billboards behind a merely
+    // transformed one, leaving those models on the shared bone palette.
+    for (size_t i = 0; i<header.nVertices && !(animGeometry && _per_instance_animation); ++i)
     {
-      if (verts[i].weights[b]>0) 
+      for (size_t b = 0; b<4; b++)
       {
-        ModelBoneDef const& bb = bo[verts[i].bones[b]];
-        bool billboard = (bb.flags & (0x78)); // billboard | billboard_lock_[xyz]
-
-        if ((bb.flags & 0x200) || billboard) 
+        if (verts[i].weights[b]>0)
         {
-          if (billboard) 
+          std::uint8_t const bone_index = verts[i].bones[b];
+          if (bone_index >= header.nBones)
           {
-            // if we have billboarding, the model will need per-instance animation
-            _per_instance_animation = true;
+            continue;
           }
-          animGeometry = true;
-          break;
+          ModelBoneDef const& bb = bo[bone_index];
+          bool billboard = (bb.flags & (0x78)); // billboard | billboard_lock_[xyz]
+
+          if ((bb.flags & 0x200) || billboard)
+          {
+            if (billboard)
+            {
+              // if we have billboarding, the model will need per-instance animation
+              _per_instance_animation = true;
+            }
+            animGeometry = true;
+          }
         }
       }
     }
   }
 
+  _has_billboard_bones = _per_instance_animation;
+
   if (animGeometry || header.nParticleEmitters || header.nRibbonEmitters || header.nLights)
   {
     animBones = true;
   }
-  else
+  else if (bo)
   {
     for (size_t i = 0; i<header.nBones; ++i)
     {
@@ -405,6 +620,13 @@ bool Model::isAnimated(const BlizzardArchive::ClientFile& f, ModelHeader& header
         break;
       }
     }
+  }
+
+  // wowlib: SKID-engaged models keep sequences/bones in .skel; treat as animated.
+  if (loaded && loaded->skeleton_file_id != 0)
+  {
+    animBones = true;
+    animGeometry = true;
   }
 
   animTextures = header.nTexAnims > 0;
@@ -460,7 +682,8 @@ namespace
 
 
 void Model::initCommon(const BlizzardArchive::ClientFile& f, ModelHeader& header
-                     , std::vector<std::uint32_t> const* texture_file_data_ids)
+                     , std::vector<std::uint32_t> const* texture_file_data_ids
+                     , std::vector<std::uint32_t> const* skin_file_data_ids)
 {
   // vertices, normals, texcoords
   _vertices = M2Array<ModelVertex>(f, header.ofsVertices, header.nVertices);
@@ -497,9 +720,12 @@ void Model::initCommon(const BlizzardArchive::ClientFile& f, ModelHeader& header
   ModelTextureDef const* texdef = reinterpret_cast<ModelTextureDef const*>(f.getBuffer() + header.ofsTextures);
   _textureFilenames.resize(header.nTextures);
   _specialTextures.resize(header.nTextures);
+  _texture_flags.resize(header.nTextures);
 
   for (size_t i = 0; i < header.nTextures; ++i)
   {
+    _texture_flags[i] = static_cast<uint8_t>(texdef[i].flags & 0x3);
+
     if (texdef[i].type == 0)
     {
       // BFA+/Shadowlands: filenames are zeroed; TXID supplies FileDataIDs.
@@ -552,8 +778,9 @@ void Model::initCommon(const BlizzardArchive::ClientFile& f, ModelHeader& header
     }
   }
 
-  // init colors
-  if (header.nColors)
+  // Color/transparency tracks often live in .anim; fill them in initAnimated
+  // once external sequence files are loaded. Static models keep the inline path.
+  if (!animated && header.nColors)
   {
     _colors.reserve(header.nColors);
     ModelColorDef const* colorDefs = reinterpret_cast<ModelColorDef const*>(f.getBuffer() + header.ofsColors);
@@ -566,7 +793,7 @@ void Model::initCommon(const BlizzardArchive::ClientFile& f, ModelHeader& header
   // init transparency
   _transparency_lookup = M2Array<int16_t>(f, header.ofsTransparencyLookup, header.nTransparencyLookup);
 
-  if (header.nTransparency)
+  if (!animated && header.nTransparency)
   {
     _transparency.reserve(header.nTransparency);
     ModelTransDef const* trDefs = reinterpret_cast<ModelTransDef const*>(f.getBuffer() + header.ofsTransparency);
@@ -577,74 +804,30 @@ void Model::initCommon(const BlizzardArchive::ClientFile& f, ModelHeader& header
   }
 
 
-  // First LOD/view skin (00.skin). Some MD21 headers report nViews == 0 but still ship a profile/legacy skin file;
-  // load it when present so batches (projected flags) and indices are available.
-  std::string lodname = _file_key.filepath().substr(0, _file_key.filepath().length() - 3);
-  lodname.append("00.skin");
-  BlizzardArchive::ClientFile g(lodname, Noggit::Application::NoggitApplication::instance()->clientData());
-  bool const skin_file_present = !g.isEof();
-
-  if (header.nViews > 0 || skin_file_present)
+  // wowlib: SFID[0] / `{stem}00.skin` is the canonical view. Vertices live in the M2;
+  // the skin is the index/submesh/texunit table. Some MD21 headers report nViews == 0
+  // but still ship a profile/legacy 00.skin.
+  std::string const stem = m2_stem_from_key(_file_key);
+  auto parsed = try_open_m2_skin(skin_file_data_ids, 0, m2_view_skin_path(stem, 0));
+  if (!parsed)
   {
-    if (!skin_file_present)
-    {
-      LogError << "loading skinfile " << lodname << std::endl;
-      g.close();
-      return;
-    }
+    LogError << "loading skinfile " << m2_view_skin_path(stem, 0) << std::endl;
+    return;
+  }
 
-    _skin_profile_geosets.clear();
+  _indices = std::move(parsed->indices);
+  _skin_profile_geosets = std::move(parsed->geosets);
 
-    ModelView synthetic_view{};
-    ModelView const* view_for_passes = nullptr;
-    ModelTexUnit const* texture_unit = nullptr;
-    ModelGeoset const* model_geosets = nullptr;
+  _texture_lookup = M2Array<uint16_t>(f, header.ofsTexLookup, header.nTexLookup);
+  _texture_animation_lookups = M2Array<int16_t>(f, header.ofsTexAnimLookup, header.nTexAnimLookup);
+  _texture_unit_lookup = M2Array<int16_t>(f, header.ofsTexUnitLookup, header.nTexUnitLookup);
 
-    std::uint32_t const file_magic = *reinterpret_cast<std::uint32_t const*>(g.getBuffer());
-    if (file_magic == kM2SkinProfileMagicLe)
-    {
-      if (!try_load_m2_skin_profile(g, _indices, _skin_profile_geosets, &synthetic_view, &texture_unit))
-      {
-        LogError << "M2 SKIN profile parse failed (vertices/indices/submesh layout): " << lodname << std::endl;
-        g.close();
-        return;
-      }
-      view_for_passes = &synthetic_view;
-      model_geosets = _skin_profile_geosets.data();
-    }
-    else
-    {
-      auto view = reinterpret_cast<ModelView const*>(g.getBuffer());
-      auto indexLookup = reinterpret_cast<uint16_t const*>(g.getBuffer() + view->ofs_index);
-      auto triangles = reinterpret_cast<uint16_t const*>(g.getBuffer() + view->ofs_triangle);
+  showGeosets.assign(parsed->view.n_submesh, true);
+  _render_flags = M2Array<ModelRenderFlags>(f, header.ofsRenderFlags, header.nRenderFlags);
 
-      _indices.resize (view->n_triangle);
-
-      for (size_t i (0); i < _indices.size(); ++i) {
-        _indices[i] = indexLookup[triangles[i]];
-      }
-
-      model_geosets = reinterpret_cast<ModelGeoset const*>(g.getBuffer() + view->ofs_submesh);
-      texture_unit = reinterpret_cast<ModelTexUnit const*>(g.getBuffer() + view->ofs_texture_unit);
-      view_for_passes = view;
-    }
-
-    _texture_lookup = M2Array<uint16_t>(f, header.ofsTexLookup, header.nTexLookup);
-    _texture_animation_lookups = M2Array<int16_t>(f, header.ofsTexAnimLookup, header.nTexAnimLookup);
-    _texture_unit_lookup = M2Array<int16_t>(f, header.ofsTexUnitLookup, header.nTexUnitLookup);
-
-    showGeosets.resize (view_for_passes->n_submesh);
-    for (size_t i = 0; i<view_for_passes->n_submesh; ++i) 
-    {
-      showGeosets[i] = true;
-    }
-
-    _render_flags = M2Array<ModelRenderFlags>(f, header.ofsRenderFlags, header.nRenderFlags);
-
-    _renderer.initRenderPasses(view_for_passes, texture_unit, model_geosets);
-
-    g.close();
-  }  
+  _renderer.initRenderPasses(&parsed->view
+                            , parsed->tex_units.data()
+                            , _skin_profile_geosets.data());
 }
 
 
@@ -674,96 +857,315 @@ FakeGeometry::FakeGeometry(Model* m)
 }
 
 
-void Model::initAnimated(const BlizzardArchive::ClientFile& f, ModelHeader& header)
+void Model::initAnimated(const BlizzardArchive::ClientFile& f, ModelHeader& header
+                       , Noggit::M2::LoadedData const* loaded)
 {
-  std::vector<std::unique_ptr<BlizzardArchive::ClientFile>> animation_files;
+  auto* client = Noggit::Application::NoggitApplication::instance()->clientData();
+  auto* listfile = client ? client->listfile() : nullptr;
 
-  if (header.nAnimations > 0) 
+  std::optional<Noggit::M2::LoadedSkeleton> skel;
+  if (loaded && loaded->skeleton_file_id != 0)
   {
-    std::vector<ModelAnimation> animations(header.nAnimations);
-
-    memcpy(animations.data(), f.getBuffer() + header.ofsAnimations, header.nAnimations * sizeof(ModelAnimation));
-
-    for (auto& anim : animations)
-    {
-      anim.length = std::max(anim.length, 1U);
-
-      _animation_length[anim.animID] += anim.length;
-      _animations_seq_per_id[anim.animID][anim.subAnimID] = anim;
-
-      std::string lodname = _file_key.filepath().substr(0, _file_key.filepath().length() - 3);
-      std::stringstream tempname;
-      tempname << lodname << anim.animID << "-" << anim.subAnimID << ".anim";
-      if (Noggit::Application::NoggitApplication::instance()->clientData()->exists(tempname.str()))
-      {
-        animation_files.push_back(std::make_unique<BlizzardArchive::ClientFile>(tempname.str(),
-            Noggit::Application::NoggitApplication::instance()->clientData()));
-      }
-    }
+    skel = Noggit::M2::load_skeleton(loaded->skeleton_file_id);
   }
 
-  if (animBones)
+  if (skel && _global_sequences.empty() && !skel->global_loops.empty())
   {
-    ModelBoneDef const* mb = reinterpret_cast<ModelBoneDef const*>(f.getBuffer() + header.ofsBones);
-    for (size_t i = 0; i<header.nBones; ++i)
+    _global_sequences = skel->global_loops;
+  }
+
+  std::unordered_map<std::uint32_t, std::uint32_t> afid_lookup;
+  auto add_afid = [&](std::vector<Noggit::M2::AnimFileEntry> const& entries)
+  {
+    for (auto const& e : entries)
     {
-      bones.emplace_back(f, mb[i], _global_sequences.data(), animation_files);
+      if (e.file_id == 0)
+        continue;
+      afid_lookup[(static_cast<std::uint32_t>(e.anim_id) << 16) | e.sub_anim_id] = e.file_id;
+    }
+  };
+  if (loaded)
+    add_afid(loaded->anim_file_entries);
+  if (skel)
+    add_afid(skel->anim_file_entries);
+
+  bool const use_skel_sequences = skel && !skel->sequences.empty();
+  if (use_skel_sequences)
+  {
+    _animation_sequences = skel->sequences;
+  }
+  else if (header.nAnimations > 0)
+  {
+    _animation_sequences.resize(header.nAnimations);
+    std::memcpy(_animation_sequences.data(), f.getBuffer() + header.ofsAnimations
+              , header.nAnimations * sizeof(ModelAnimation));
+  }
+
+  Animation::M2AnimFileList animation_files_afm2;
+  Animation::M2AnimFileList animation_files_afsb;
+  animation_files_afm2.resize(_animation_sequences.size());
+  animation_files_afsb.resize(_animation_sequences.size());
+
+  constexpr std::uint32_t kAfm2 = Noggit::Format::make_fourcc('A', 'F', 'M', '2');
+  constexpr std::uint32_t kAfsb = Noggit::Format::make_fourcc('A', 'F', 'S', 'B');
+
+  auto wrap_payload = [&](BlizzardArchive::Listfile::FileKey const& key, std::vector<char> payload)
+    -> std::unique_ptr<BlizzardArchive::ClientFile>
+  {
+    if (!client)
+      return {};
+    BlizzardArchive::Listfile::FileKey wrap_key = key;
+    if (!wrap_key.hasFileDataID() && !wrap_key.hasFilepath())
+      wrap_key = _file_key;
+    auto wrapped = std::make_unique<BlizzardArchive::ClientFile>(
+      wrap_key, client, BlizzardArchive::ClientFile::NEW_FILE);
+    wrapped->setBuffer(std::move(payload));
+    return wrapped;
+  };
+
+  std::string const stem = _file_key.hasFilepath()
+    ? _file_key.filepath().substr(0, _file_key.filepath().length() - 3)
+    : std::string{};
+
+  for (std::size_t i = 0; i < _animation_sequences.size(); ++i)
+  {
+    auto& anim = _animation_sequences[i];
+    anim.length = std::max(anim.length, 1U);
+
+    _animation_length[anim.animID] += anim.length;
+    _animations_seq_per_id[anim.animID][anim.subAnimID] = static_cast<uint16_t>(i);
+
+    if (!Noggit::M2::sequence_owns_anim_file(anim.flags))
+      continue;
+
+    std::unique_ptr<BlizzardArchive::ClientFile> anim_file;
+    BlizzardArchive::Listfile::FileKey anim_key;
+
+    auto const afid_it = afid_lookup.find(
+      (static_cast<std::uint32_t>(anim.animID) << 16) | static_cast<std::uint16_t>(anim.subAnimID));
+    if (afid_it != afid_lookup.end() && afid_it->second != 0 && client)
+    {
+      anim_key = BlizzardArchive::Listfile::FileKey(afid_it->second);
+      if (listfile)
+        anim_key.deduceOtherComponent(listfile);
+      if (client->exists(anim_key))
+      {
+        try
+        {
+          anim_file = std::make_unique<BlizzardArchive::ClientFile>(anim_key, client);
+        }
+        catch (...)
+        {
+          anim_file.reset();
+        }
+      }
+    }
+
+    if ((!anim_file || anim_file->isEof()) && !stem.empty() && client)
+    {
+      char name_buf[64];
+      std::snprintf(name_buf, sizeof(name_buf), "%04d-%02d.anim"
+                    , static_cast<int>(anim.animID), static_cast<int>(anim.subAnimID));
+      anim_key = BlizzardArchive::Listfile::FileKey(stem + name_buf);
+      if (client->exists(anim_key))
+      {
+        try
+        {
+          anim_file = std::make_unique<BlizzardArchive::ClientFile>(anim_key, client);
+        }
+        catch (...)
+        {
+          anim_file.reset();
+        }
+      }
+    }
+
+    std::vector<char> afm2;
+    std::vector<char> afsb;
+    if (anim_file && !anim_file->isEof())
+    {
+      char const* data = anim_file->getBuffer();
+      std::size_t const len = anim_file->getSize();
+      afm2 = Noggit::M2::anim_chunk_payload(data, len, kAfm2);
+      afsb = Noggit::M2::anim_chunk_payload(data, len, kAfsb);
+    }
+    // Always occupy the slot for owned sequences so M2Value does not treat a
+    // missing AFM2/AFSB window as inline MD20 data (wowlib empty-span policy).
+    animation_files_afm2[i] = wrap_payload(anim_key, std::move(afm2));
+    animation_files_afsb[i] = wrap_payload(anim_key, std::move(afsb));
+  }
+
+  bool const use_skel_bones = skel && skel->n_bones > 0 && !skel->bone_block.empty();
+  if (animBones || use_skel_bones)
+  {
+    if (use_skel_bones && client)
+    {
+      BlizzardArchive::Listfile::FileKey skel_key(loaded->skeleton_file_id);
+      if (listfile)
+        skel_key.deduceOtherComponent(listfile);
+      auto skb_file = std::make_unique<BlizzardArchive::ClientFile>(
+        skel_key, client, BlizzardArchive::ClientFile::NEW_FILE);
+      skb_file->setBuffer(skel->bone_block);
+      ModelBoneDef const* mb = reinterpret_cast<ModelBoneDef const*>(
+        skb_file->getBuffer() + skel->ofs_bones);
+      bones.reserve(skel->n_bones);
+      for (std::uint32_t i = 0; i < skel->n_bones; ++i)
+      {
+        bones.emplace_back(*skb_file, mb[i], _global_sequences.data(), animation_files_afsb);
+      }
+    }
+    else if (header.nBones > 0)
+    {
+      ModelBoneDef const* mb = reinterpret_cast<ModelBoneDef const*>(f.getBuffer() + header.ofsBones);
+      bones.reserve(header.nBones);
+      for (size_t i = 0; i < header.nBones; ++i)
+      {
+        bones.emplace_back(f, mb[i], _global_sequences.data(), animation_files_afm2);
+      }
     }
 
     bone_matrices.resize(bones.size());
-  }  
+  }
 
-  if (animTextures) 
+  // SKID .skel bones are loaded after isAnimated(), which only sees MD20 nBones.
+  // SL fog cards keep SphericalBillboard / cylindrical lock bits on those bones;
+  // missing them leaves the billboard matrix in camera space and stretches the mesh.
+  _has_billboard_bones = false;
+  _per_instance_animation = false;
+  for (auto const& bone : bones)
   {
-    _texture_animations.reserve(header.nTexAnims);
-    ModelTexAnimDef const* ta = reinterpret_cast<ModelTexAnimDef const*>(f.getBuffer() + header.ofsTexAnims);
-    for (size_t i=0; i<header.nTexAnims; ++i) {
-      _texture_animations.emplace_back (f, ta[i], _global_sequences.data());
+    if (bone.is_billboarded())
+    {
+      _has_billboard_bones = true;
+      _per_instance_animation = true;
+      animBones = true;
+      animGeometry = true;
+      break;
     }
   }
 
-  
-  // particle systems
+  if (header.nColors)
+  {
+    _colors.clear();
+    _colors.reserve(header.nColors);
+    ModelColorDef const* colorDefs = reinterpret_cast<ModelColorDef const*>(f.getBuffer() + header.ofsColors);
+    for (size_t i = 0; i < header.nColors; ++i)
+    {
+      _colors.emplace_back(f, colorDefs[i], _global_sequences.data(), animation_files_afm2);
+    }
+  }
+
+  if (header.nTransparency)
+  {
+    _transparency.clear();
+    _transparency.reserve(header.nTransparency);
+    ModelTransDef const* trDefs = reinterpret_cast<ModelTransDef const*>(f.getBuffer() + header.ofsTransparency);
+    for (size_t i = 0; i < header.nTransparency; ++i)
+    {
+      _transparency.emplace_back(f, trDefs[i], _global_sequences.data(), animation_files_afm2);
+    }
+  }
+
+  if (animTextures)
+  {
+    _texture_animations.reserve(header.nTexAnims);
+    ModelTexAnimDef const* ta = reinterpret_cast<ModelTexAnimDef const*>(f.getBuffer() + header.ofsTexAnims);
+    for (size_t i = 0; i < header.nTexAnims; ++i)
+    {
+      _texture_animations.emplace_back(f, ta[i], _global_sequences.data(), animation_files_afm2);
+    }
+  }
+
   if (header.nParticleEmitters)
   {
+    uint32_t packed_version = 0;
+    std::memcpy(&packed_version, header.version, sizeof(packed_version));
+    bool const cata_particles = packed_version >= m2_version_cataclysm
+      || (header.Flags & m2_flag_new_particle_record);
+    std::size_t const particle_stride = cata_particles
+      ? sizeof(ModelParticleEmitterDefCata)
+      : sizeof(ModelParticleEmitterDef);
+
     _particles.reserve(header.nParticleEmitters);
-    ModelParticleEmitterDef const* pdefs = reinterpret_cast<ModelParticleEmitterDef const*>(f.getBuffer() + header.ofsParticleEmitters);
-    for (size_t i = 0; i<header.nParticleEmitters; ++i) 
+    char const* const particle_base = f.getBuffer() + header.ofsParticleEmitters;
+    for (size_t i = 0; i < header.nParticleEmitters; ++i)
     {
       try
       {
-        _particles.emplace_back(this, f, pdefs[i], _global_sequences.data(), _context);
+        std::uint64_t const rec_end = static_cast<std::uint64_t>(header.ofsParticleEmitters)
+          + (i + 1u) * particle_stride;
+        if (rec_end > f.getSize())
+        {
+          LogError << "Particle emitter " << i << " for '" << _file_key.stringRepr()
+                   << "' overruns the M2 buffer" << std::endl;
+          break;
+        }
+        auto const* pdef = reinterpret_cast<ModelParticleEmitterDef const*>(
+          particle_base + i * particle_stride);
+        ModelParticleEmitterDefCata const* cata = nullptr;
+        if (cata_particles)
+        {
+          cata = reinterpret_cast<ModelParticleEmitterDefCata const*>(
+            particle_base + i * particle_stride);
+        }
+        ParticleExtendedParams ext;
+        if (loaded && i < loaded->extended_particles.size())
+        {
+          auto const& e = loaded->extended_particles[i];
+          ext.z_source = e.z_source;
+          ext.color_mult = e.color_mult;
+          ext.alpha_mult = e.alpha_mult;
+          ext.cutoff_times = e.cutoff_times;
+          ext.cutoff_values = e.cutoff_values;
+        }
+        _particles.emplace_back(this, f, *pdef, cata_particles, cata, std::move(ext)
+                              , _global_sequences.data(), animation_files_afm2, _context);
       }
       catch (std::logic_error error)
       {
         LogError << "Loading particles for '" << _file_key.stringRepr() << "' " << error.what() << std::endl;
-      }      
+      }
     }
   }
-  
 
-  
-  // ribbons
   if (header.nRibbonEmitters)
   {
     _ribbons.reserve(header.nRibbonEmitters);
     ModelRibbonEmitterDef const* rdefs = reinterpret_cast<ModelRibbonEmitterDef const*>(f.getBuffer() + header.ofsRibbonEmitters);
-    for (size_t i = 0; i<header.nRibbonEmitters; ++i) {
-      _ribbons.emplace_back(this, f, rdefs[i], _global_sequences.data(), _context);
+    for (size_t i = 0; i < header.nRibbonEmitters; ++i)
+    {
+      _ribbons.emplace_back(this, f, rdefs[i], _global_sequences.data(), animation_files_afm2, _context);
     }
   }
-  
 
-  // init lights
   if (header.nLights)
   {
     _lights.reserve(header.nLights);
     ModelLightDef const* lDefs = reinterpret_cast<ModelLightDef const*>(f.getBuffer() + header.ofsLights);
-    for (size_t i=0; i<header.nLights; ++i)
-      _lights.emplace_back (f, lDefs[i], _global_sequences.data());
+    for (size_t i = 0; i < header.nLights; ++i)
+      _lights.emplace_back(f, lDefs[i], _global_sequences.data(), animation_files_afm2);
   }
 
   anim_calculated = false;
+}
+
+int Model::resolve_animation_sequence(int seq_index) const
+{
+  if (seq_index < 0 || static_cast<std::size_t>(seq_index) >= _animation_sequences.size())
+    return 0;
+
+  int i = seq_index;
+  for (std::size_t guard = 0; guard < _animation_sequences.size(); ++guard)
+  {
+    auto const& seq = _animation_sequences[static_cast<std::size_t>(i)];
+    if ((seq.flags & 0x40u) == 0)
+      return i;
+    int const next = seq.alias_next;
+    if (next < 0 || static_cast<std::size_t>(next) >= _animation_sequences.size())
+      return i;
+    i = next;
+  }
+  return seq_index;
 }
 
 void Model::calcBones(glm::mat4x4 const& model_view
@@ -783,16 +1185,30 @@ void Model::calcBones(glm::mat4x4 const& model_view
   }
 }
 
-void Model::updateAnimationForRender (glm::mat4x4 const& model_view, int anim_id, int anim_time)
+void Model::updateBonesForPlacement(glm::mat4x4 const& model_view, int anim_time)
 {
-  if (!(animated || animBones))
+  if (!animBones || !_has_billboard_bones)
   {
     return;
   }
 
-  if (_animations_seq_per_id.empty() || _animations_seq_per_id[anim_id].empty())
+  _global_animtime = anim_time;
+  calcBones(model_view, _current_anim_seq, _anim_time, _global_animtime);
+
+  std::size_t bone_counter = 0;
+  for (auto& bone : bones)
   {
-    anim_calculated = false;
+    bone_matrices[bone_counter] = bone.mat;
+    bone_counter++;
+  }
+
+  _renderer.updateBoneMatrices();
+}
+
+void Model::updateAnimationForRender (glm::mat4x4 const& model_view, int anim_id, int anim_time)
+{
+  if (!(animated || animBones || animTextures))
+  {
     return;
   }
 
@@ -802,36 +1218,60 @@ void Model::updateAnimationForRender (glm::mat4x4 const& model_view, int anim_id
 
 void Model::animate(glm::mat4x4 const& model_view, int anim_id, int anim_time)
 {
-  if (_animations_seq_per_id.empty() || _animations_seq_per_id[anim_id].empty())
+  _global_animtime = anim_time;
+
+  // Doodads often have no sequence 0 (Stand). Play the first available id so
+  // UV/color tracks and bones still advance. Texture-only models may have no
+  // sequences at all — still tick global-sequence UV anims.
+  if (_animations_seq_per_id.find(static_cast<uint16_t>(anim_id)) == _animations_seq_per_id.end()
+      || _animations_seq_per_id[static_cast<uint16_t>(anim_id)].empty())
   {
-    return;
+    if (!_animations_seq_per_id.empty())
+      anim_id = _animations_seq_per_id.begin()->first;
+    else
+    {
+      _current_anim_seq = 0;
+      _anim_time = anim_time;
+      for (auto& tex_anim : _texture_animations)
+        tex_anim.calc(0, anim_time, anim_time);
+      for (auto& particle : _particles)
+        particle.setup(0, anim_time, anim_time);
+      for (auto& ribbon : _ribbons)
+        ribbon.setup(0, anim_time, anim_time);
+      return;
+    }
   }
 
-  int tmax = _animation_length[anim_id];
+  int tmax = static_cast<int>(_animation_length[static_cast<int16_t>(anim_id)]);
+  if (tmax < 1)
+    tmax = 1;
   int t = anim_time % tmax;
   int current_sub_anim = 0;
   int time_for_anim = t;
 
-  for (auto const& sub_animation : _animations_seq_per_id[anim_id])
+  for (auto const& sub_animation : _animations_seq_per_id[static_cast<uint16_t>(anim_id)])
   {
-    if (static_cast<int>(sub_animation.second.length) > time_for_anim)
+    auto const& seq = _animation_sequences[sub_animation.second];
+    // Time inside this variation, not the concatenated Stand timeline.
+    // itk_lightning_exterior flashes for ~200ms at the start of sub 1+;
+    // feeding the summed clock into those tracks never hit the pulse keys.
+    if (time_for_anim < static_cast<int>(seq.length))
     {
       current_sub_anim = sub_animation.first;
       break;
     }
 
-    time_for_anim -= sub_animation.second.length;
+    time_for_anim -= seq.length;
   }
 
-  ModelAnimation const& a = _animations_seq_per_id[anim_id][current_sub_anim];
+  uint16_t const table_index = _animations_seq_per_id[static_cast<uint16_t>(anim_id)][current_sub_anim];
+  // Track arrays are indexed by the non-alias sequence that owns the data.
+  _current_anim_seq = resolve_animation_sequence(static_cast<int>(table_index));
+  _anim_time = time_for_anim;
 
-  _current_anim_seq = a.Index;//_animations_seq_lookup[anim_id][current_sub_anim];
-  _anim_time = t;
-  _global_animtime = anim_time;
-
-  if (animBones) 
+  if (animBones)
   {
-    calcBones(model_view, _current_anim_seq, t, _global_animtime);
+    calcBones(model_view, _current_anim_seq, time_for_anim, _global_animtime);
   }
 
   if (animGeometry || animBones)
@@ -844,40 +1284,42 @@ void Model::animate(glm::mat4x4 const& model_view, int anim_id, int anim_time)
     }
 
     _renderer.updateBoneMatrices();
-
-
-    // transform vertices
-    // Animations are done in GPU now
-    // getTransformVertices();
   }
 
   for (size_t i=0; i< _lights.size(); ++i)
   {
-    if (_lights[i].parent >= 0) 
+    if (_lights[i].parent >= 0)
     {
         _lights[i].tpos = bones[_lights[i].parent].mat * glm::vec4(_lights[i].pos,0);
       _lights[i].tdir = bones[_lights[i].parent].mrot * glm::vec4(_lights[i].dir,0);
     }
   }
 
-  /*
+  int const var_len = [&]() {
+    if (_current_anim_seq >= 0
+        && static_cast<std::size_t>(_current_anim_seq) < _animation_sequences.size())
+    {
+      return std::max(1, static_cast<int>(_animation_sequences[static_cast<std::size_t>(_current_anim_seq)].length));
+    }
+    return 1;
+  }();
+
   for (auto& particle : _particles)
   {
-    // random time distribution for teh win ..?
-    int pt = (t + static_cast<int>(tmax*particle.tofs)) % tmax;
+    int pt = (time_for_anim + static_cast<int>(var_len * particle.tofs)) % var_len;
     particle.setup(_current_anim_seq, pt, _global_animtime);
   }
 
-  for (size_t i = 0; i<header.nRibbonEmitters; ++i) 
+  for (auto& ribbon : _ribbons)
   {
-    _ribbons[i].setup(_current_anim_seq, t, _global_animtime);
+    ribbon.setup(_current_anim_seq, time_for_anim, _global_animtime);
   }
-
-   */
 
   for (auto& tex_anim : _texture_animations)
   {
-    tex_anim.calc(_current_anim_seq, t, _anim_time);
+    // Global-sequence UV tracks (waterfalls) must use the world clock, not the
+    // sequence-wrapped _anim_time — a 0/1ms Stand pose would freeze the scroll.
+    tex_anim.calc(_current_anim_seq, time_for_anim, _global_animtime);
   }
 }
 
@@ -919,25 +1361,14 @@ std::vector<ModelVertex> Model::getTransformVertices() const
 
 std::optional<std::array<glm::vec3, 2>> Model::getCurrentSequenceBounds()
 {
-
-  for (auto const& animation : _animations_seq_per_id)
+  if (_current_anim_seq < 0
+      || static_cast<std::size_t>(_current_anim_seq) >= _animation_sequences.size())
   {
-    int anim_id = animation.first;
-    for (auto const& sub_animation : animation.second)
-    {
-      int sub_anim_id = sub_animation.first;
-
-      auto const& animation = sub_animation.second;
-
-      if (_current_anim_seq == animation.Index)
-      {
-
-        return std::array<glm::vec3, 2>{ animation.boxA, animation.boxB };
-      }
-    }
+    return std::nullopt;
   }
 
-  return std::nullopt;
+  auto const& animation = _animation_sequences[static_cast<std::size_t>(_current_anim_seq)];
+  return std::array<glm::vec3, 2>{ animation.boxA, animation.boxB };
 }
 
 std::array<glm::vec3, 2> Model::getAnimatedBoundingBox() const
@@ -998,26 +1429,29 @@ void TextureAnim::calc(int anim, int time, int animtime)
   }
 }
 
-ModelColor::ModelColor(const BlizzardArchive::ClientFile& f, const ModelColorDef &mcd, int *global)
-  : color (mcd.color, f, global)
-  , opacity(mcd.opacity, f, global)
+ModelColor::ModelColor(const BlizzardArchive::ClientFile& f, const ModelColorDef &mcd, int *global
+                       , Animation::M2AnimFileList const& animation_files)
+  : color (mcd.color, f, global, animation_files)
+  , opacity(mcd.opacity, f, global, animation_files)
 {}
 
-ModelTransparency::ModelTransparency(const BlizzardArchive::ClientFile& f, const ModelTransDef &mcd, int *global)
-  : trans (mcd.trans, f, global)
+ModelTransparency::ModelTransparency(const BlizzardArchive::ClientFile& f, const ModelTransDef &mcd, int *global
+                                     , Animation::M2AnimFileList const& animation_files)
+  : trans (mcd.trans, f, global, animation_files)
 {}
 
-ModelLight::ModelLight(const BlizzardArchive::ClientFile& f, const ModelLightDef &mld, int *global)
+ModelLight::ModelLight(const BlizzardArchive::ClientFile& f, const ModelLightDef &mld, int *global
+                       , Animation::M2AnimFileList const& animation_files)
   : type (mld.type)
   , parent (mld.bone)
   , pos (fixCoordSystem(mld.pos))
   , tpos (fixCoordSystem(mld.pos))
   , dir (::glm::vec3(0,1,0))
   , tdir (::glm::vec3(0,1,0)) // obviously wrong
-  , diffColor (mld.color, f, global)
-  , ambColor (mld.ambColor, f, global)
-  , diffIntensity (mld.intensity, f, global)
-  , ambIntensity (mld.ambIntensity, f, global)
+  , diffColor (mld.color, f, global, animation_files)
+  , ambColor (mld.ambColor, f, global, animation_files)
+  , diffIntensity (mld.intensity, f, global, animation_files)
+  , ambIntensity (mld.ambIntensity, f, global, animation_files)
 {}
 
 void ModelLight::setup(int time, OpenGL::light, int animtime)
@@ -1050,17 +1484,18 @@ void ModelLight::setup(int time, OpenGL::light, int animtime)
   // todo: use models' light
 }
 
-TextureAnim::TextureAnim (const BlizzardArchive::ClientFile& f, const ModelTexAnimDef &mta, int *global)
-  : trans (mta.trans, f, global)
-  , rot (mta.rot, f, global)
-  , scale (mta.scale, f, global)
-  , mat (glm::mat4x4())
+TextureAnim::TextureAnim (const BlizzardArchive::ClientFile& f, const ModelTexAnimDef &mta, int *global
+                          , Animation::M2AnimFileList const& animation_files)
+  : trans (mta.trans, f, global, animation_files)
+  , rot (mta.rot, f, global, animation_files)
+  , scale (mta.scale, f, global, animation_files)
+  , mat (glm::mat4x4(1.f))
 {}
 
 Bone::Bone( const BlizzardArchive::ClientFile& f,
             const ModelBoneDef &b,
             int *global,
-            const std::vector<std::unique_ptr<BlizzardArchive::ClientFile>>& animation_files)
+            const Animation::M2AnimFileList& animation_files)
   : trans (b.translation, f, global, animation_files)
   , rot (b.rotation, f, global, animation_files)
   , scale (b.scaling, f, global, animation_files)
@@ -1088,9 +1523,9 @@ void Bone::calcMatrix(glm::mat4x4 const& model_view
   glm::mat4x4 mr = glm::mat4x4(1);
 
   if ( flags.transformed
-    || flags.billboard 
-    || flags.cylindrical_billboard_lock_x 
-    || flags.cylindrical_billboard_lock_y 
+    || flags.billboard
+    || flags.cylindrical_billboard_lock_x
+    || flags.cylindrical_billboard_lock_y
     || flags.cylindrical_billboard_lock_z
       )
   {
@@ -1108,7 +1543,7 @@ void Bone::calcMatrix(glm::mat4x4 const& model_view
       glm::quat q = rot.getValue(anim, time, animtime);
       glm::vec3 rot_euler = glm::eulerAngles(q);
 
-      glm::vec3 test_rot_vec = glm::vec3(rot_euler[2], 
+      glm::vec3 test_rot_vec = glm::vec3(rot_euler[2],
         -(rot_euler[1] + glm::radians(180.f)),
         -(rot_euler[0] + glm::radians(180.f)));
 
@@ -1122,17 +1557,85 @@ void Bone::calcMatrix(glm::mat4x4 const& model_view
       m = glm::scale(m, scale.getValue (anim, time, animtime));
     }
 
-    if (flags.billboard)
+    if (flags.billboard
+        || flags.cylindrical_billboard_lock_x
+        || flags.cylindrical_billboard_lock_y
+        || flags.cylindrical_billboard_lock_z)
     {
-        glm::vec3 vRight = model_view[0];
-        glm::vec3 vUp = model_view[1]; 
-    	vRight =  glm::vec3(vRight.x * -1, vRight.y * -1, vRight.z * -1);
-        m[0][2] = vRight.x;
-        m[1][2] = vRight.y;
-        m[2][2] = vRight.z;
-        m[0][1] = vUp.x;
-        m[1][1] = vUp.y;
-        m[2][1] = vUp.z;
+      // glm::lookAt stores camera axes on the rows (same as Particle.cpp).
+      // Using model_view[0]/[1] (columns) mixed translation into the 3x3 and
+      // stretched SL fog-volume cards across the view on map 2222.
+      auto axis_or = [](glm::vec3 v, glm::vec3 const& fallback) -> glm::vec3
+      {
+        float const l2 = glm::dot(v, v);
+        return l2 > 1e-12f ? v * (1.f / std::sqrt(l2)) : fallback;
+      };
+
+      glm::vec3 cam_right(model_view[0][0], model_view[1][0], model_view[2][0]);
+      glm::vec3 cam_up(model_view[0][1], model_view[1][1], model_view[2][1]);
+      glm::vec3 cam_forward(model_view[0][2], model_view[1][2], model_view[2][2]);
+      cam_right = axis_or(cam_right, glm::vec3(1.f, 0.f, 0.f));
+      cam_up = axis_or(cam_up, glm::vec3(0.f, 1.f, 0.f));
+      cam_forward = axis_or(cam_forward, glm::vec3(0.f, 0.f, 1.f));
+
+      glm::vec3 axis_x = -cam_right;
+      glm::vec3 axis_y = cam_up;
+      glm::vec3 axis_z = axis_or(glm::cross(axis_x, axis_y), cam_forward);
+      axis_x = axis_or(glm::cross(axis_y, axis_z), axis_x);
+
+      // File lock-Z is client vertical; fixCoordSystem maps that to Noggit Y.
+      // Cylindrical locks keep that axis and yaw the card to face the camera.
+      if (!flags.billboard)
+      {
+        glm::vec3 locked(0.f);
+        if (flags.cylindrical_billboard_lock_z)
+        {
+          locked = glm::vec3(0.f, 1.f, 0.f);
+        }
+        else if (flags.cylindrical_billboard_lock_y)
+        {
+          locked = glm::vec3(0.f, 0.f, 1.f);
+        }
+        else if (flags.cylindrical_billboard_lock_x)
+        {
+          locked = glm::vec3(1.f, 0.f, 0.f);
+        }
+
+        if (glm::dot(locked, locked) > 0.5f)
+        {
+          glm::vec3 look = cam_forward - locked * glm::dot(cam_forward, locked);
+          look = axis_or(look, axis_or(cam_right - locked * glm::dot(cam_right, locked), glm::vec3(0.f, 0.f, 1.f)));
+          glm::vec3 right = axis_or(glm::cross(locked, look), glm::vec3(1.f, 0.f, 0.f));
+          look = axis_or(glm::cross(right, locked), look);
+
+          if (flags.cylindrical_billboard_lock_z)
+          {
+            axis_x = right;
+            axis_y = locked;
+            axis_z = look;
+          }
+          else if (flags.cylindrical_billboard_lock_y)
+          {
+            axis_x = right;
+            axis_y = look;
+            axis_z = locked;
+          }
+          else
+          {
+            axis_x = locked;
+            axis_y = look;
+            axis_z = right;
+          }
+        }
+      }
+
+      glm::vec3 const scale_v(
+        glm::length(glm::vec3(m[0])),
+        glm::length(glm::vec3(m[1])),
+        glm::length(glm::vec3(m[2])));
+      m[0] = glm::vec4(axis_x * (scale_v.x > 1e-6f ? scale_v.x : 1.f), 0.f);
+      m[1] = glm::vec4(axis_y * (scale_v.y > 1e-6f ? scale_v.y : 1.f), 0.f);
+      m[2] = glm::vec4(axis_z * (scale_v.z > 1e-6f ? scale_v.z : 1.f), 0.f);
     }
 
     m = glm::translate(m, -pivot);
@@ -1147,7 +1650,7 @@ void Bone::calcMatrix(glm::mat4x4 const& model_view
   {
     mat = m;
   }
-  
+
   // transform matrix for normal vectors ... ??
   if (rot.uses(anim))
   {
@@ -1173,7 +1676,7 @@ std::vector<std::pair<float, std::tuple<int, int, int>>> Model::intersect (glm::
 {
   std::vector<std::pair<float, std::tuple<int, int, int>>> results;
 
-  if (!finishedLoading() || loading_failed())
+  if (!finishedLoading())
   {
     return results;
   }
@@ -1252,8 +1755,6 @@ void Model::lightsOff(OpenGL::light lbase)
 
 void Model::updateEmitters(float dt)
 {
-  return;
-
   if (finished)
   {
     for (auto& particle : _particles)

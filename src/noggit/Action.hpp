@@ -14,6 +14,7 @@
 #include <QObject>
 
 #include <functional>
+#include <cstdint>
 #include <unordered_set>
 
 class MapView;
@@ -43,6 +44,13 @@ namespace Noggit
         eAREA_TRIGGER_TRANSFORMED = 0x8000,
         ePOINT_LIGHTS_CHANGED     = 0x10000,
         eCHUNKS_SOUND_EMITTERS    = 0x20000,
+    };
+
+    struct ChunkHolesState
+    {
+        int holes = 0;
+        std::uint64_t holes_high_res = 0;
+        bool high_res_holes = false;
     };
 
     enum ActionModalityControllers
@@ -84,6 +92,9 @@ namespace Noggit
       glm::vec3 pos;
       math::degrees::vec3 dir;
       float scale;
+      std::uint16_t doodadset = 0;
+      std::uint16_t wmo_flags = 0;
+      std::vector<std::uint16_t> mwds_sets;
     };
 
     struct VertexSelectionCache
@@ -165,8 +176,8 @@ namespace Noggit
         std::vector<std::pair<unsigned, ObjectInstanceCache>> _transformed_objects_post;
         std::vector<std::pair<unsigned, ObjectInstanceCache>> _removed_objects_pre;
         std::vector<std::pair<unsigned, ObjectInstanceCache>> _added_objects_pre;
-        std::vector<std::pair<MapChunk*, int>> _chunk_holes_pre;
-        std::vector<std::pair<MapChunk*, int>> _chunk_holes_post;
+        std::vector<std::pair<MapChunk*, ChunkHolesState>> _chunk_holes_pre;
+        std::vector<std::pair<MapChunk*, ChunkHolesState>> _chunk_holes_post;
         std::vector<std::pair<MapChunk*, int>> _chunk_area_id_pre;
         std::vector<std::pair<MapChunk*, int>> _chunk_area_id_post;
         std::vector<std::pair<MapChunk*, std::array<layer_info, 4>>> _chunk_layerinfos_pre;

@@ -6,7 +6,7 @@
 
 namespace Noggit::MapLightTarget
 {
-  //! Retail client series Noggit Yellow targets for `_lgt.wdt` and related map light I/O.
+  //! Retail client series Noggit Slop targets for `_lgt.wdt` and related map light I/O.
   //! Matches wowlib `versions::shadowlands` / WoWDBDefs pin 9.2.7.45745.
   inline constexpr int client_version_major = 9;
   inline constexpr int client_version_minor = 2;

@@ -7,5 +7,5 @@ class World;
 
 namespace Noggit::Adt
 {
-  void save_split_tile(MapTile* tile, World* world, bool save_using_mclq_liquids);
+  void save_split_tile(MapTile* tile, World* world, bool save_using_mclq_liquids, bool quiet = false);
 }

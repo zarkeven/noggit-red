@@ -3,10 +3,14 @@
 #pragma once
 
 #include <noggit/Animated.h> // Animation::M2Value
+#include <noggit/ModelHeaders.h>
 #include <opengl/scoped.hpp>
 
+#include <array>
+#include <cstdint>
 #include <list>
 #include <memory>
+#include <string>
 #include <vector>
 
 class Bone;
@@ -27,10 +31,11 @@ namespace BlizzardArchive
 struct Particle {
   glm::vec3 pos, speed, down, origin, dir;
   glm::vec3  corners[4];
-  //glm::vec3 tpos;
-  float size, life, maxlife;
+  float size, size_y, life, maxlife;
   unsigned int tile;
   glm::vec4 color;
+  float spin;
+  float spin_speed;
 };
 
 typedef std::list<Particle> ParticleList;
@@ -54,8 +59,29 @@ public:
   Particle newParticle(ParticleSystem* sys, int anim, int time, int animtime, float w, float l, float spd, float var, float spr, float spr2);
 };
 
+class SplineParticleEmitter : public ParticleEmitter {
+public:
+  explicit SplineParticleEmitter() {}
+  Particle newParticle(ParticleSystem* sys, int anim, int time, int animtime, float w, float l, float spd, float var, float spr, float spr2);
+};
+
+class BoneParticleEmitter : public ParticleEmitter {
+public:
+  explicit BoneParticleEmitter() {}
+  Particle newParticle(ParticleSystem* sys, int anim, int time, int animtime, float w, float l, float spd, float var, float spr, float spr2);
+};
+
 struct TexCoordSet {
     glm::vec2 tc[4];
+};
+
+struct ParticleExtendedParams
+{
+  float z_source = 0.f;
+  float color_mult = 1.f;
+  float alpha_mult = 1.f;
+  std::vector<std::int16_t> cutoff_times;
+  std::vector<std::int16_t> cutoff_values;
 };
 
 class ParticleSystem 
@@ -63,34 +89,66 @@ class ParticleSystem
   Model *model;
   int emitter_type;
   std::unique_ptr<ParticleEmitter> emitter;
-  Animation::M2Value<float> speed, variation, spread, lat, gravity, lifespan, rate, areal, areaw, deacceleration;
+  Animation::M2Value<float> speed, variation, spread, lat, gravity, lifespan, rate, areaw, areal, z_source_track;
   Animation::M2Value<uint8_t> enabled;
-  std::array<glm::vec4, 3> colors;
-  std::array<float,3> sizes;
-  float mid, slowdown;
+  std::vector<std::uint16_t> color_times;
+  std::vector<glm::vec3> color_keys;
+  std::vector<std::uint16_t> alpha_times;
+  std::vector<float> alpha_keys;
+  std::vector<std::uint16_t> scale_times;
+  std::vector<glm::vec2> scale_keys;
+  std::vector<std::uint16_t> head_uv_times;
+  std::vector<std::uint16_t> head_uv_keys;
+  std::vector<std::uint16_t> tail_uv_times;
+  std::vector<std::uint16_t> tail_uv_keys;
+  glm::vec2 scale_vary;
+  float lifespan_variation;
+  float emission_rate_variation;
+  float tail_length;
+  float drag;
+  float base_spin, base_spin_variation, spin_speed, spin_speed_variation;
+  float follow_speed1, follow_scale1, follow_speed2, follow_scale2;
+  float twinkle_speed, twinkle_percent;
   glm::vec3 pos;
-  uint16_t _texture_id;
+  std::array<std::uint16_t, 3> _texture_ids{};
+  int _texture_layers = 1;
+  std::array<float, 2> _multi_tex_scale{1.f, 1.f};
+  std::array<glm::vec2, 2> _scroll_mid{};
+  std::array<glm::vec2, 2> _scroll_range{};
   ParticleList particles;
-  int blend, order, type;
+  int blend;
   int manim, mtime;
   int manimtime;
   int rows, cols;
   std::vector<TexCoordSet> tiles;
   void initTile(glm::vec2 *tc, int num);
   bool billboard;
+  bool _cata_layout;
+  bool _use_m2_blend;
+  int _head_or_tail; // 0 head, 1 tail, 2 both
+  ParticleExtendedParams _ext;
+  std::vector<glm::vec3> _spline_points;
+  glm::vec3 _emitter_pos{};
+  glm::vec3 _emitter_delta{};
+  bool _have_emitter_pos = false;
 
   float rem;
-  //bool transform;
 
-  // unknown parameters omitted for now ...
   Bone *parent;
   int32_t flags;
 
 public:
   float tofs;
 
+  //! One-line summary of flipbook tiling and blend state for the M2 diagnostic dump.
+  [[nodiscard]] std::string dump_summary() const;
+
   ParticleSystem(Model*, const BlizzardArchive::ClientFile& f, const ModelParticleEmitterDef &mta,
-                 int *globals, Noggit::NoggitRenderContext context);
+                 bool cata_layout
+                 , ModelParticleEmitterDefCata const* cata
+                 , ParticleExtendedParams ext
+                 , int *globals, Animation::M2AnimFileList const& animation_files
+                 , Noggit::NoggitRenderContext context);
 
   ParticleSystem(ParticleSystem const& other);
   ParticleSystem(ParticleSystem&&);
@@ -108,21 +166,30 @@ public:
 
   friend class PlaneParticleEmitter;
   friend class SphereParticleEmitter;
+  friend class SplineParticleEmitter;
+  friend class BoneParticleEmitter;
 
   void unload();
 
 private:
+  [[nodiscard]] glm::mat4x4 emitter_mat() const;
+  [[nodiscard]] glm::mat4x4 emitter_rot() const;
+  void finish_particle(Particle& p, int anim, int time, int animtime);
+  void apply_z_source(Particle& p, glm::vec3 const& local, float spd, float var);
+  void apply_lifetime_look(Particle& p) const;
+  [[nodiscard]] unsigned int sample_head_tile(float life01) const;
   bool _uploaded = false;
   void upload();
 
   OpenGL::Scoped::deferred_upload_vertex_arrays<1> _vertex_array;
   GLuint const& _vao = _vertex_array[0];
-  OpenGL::Scoped::deferred_upload_buffers<5> _buffers;
+  OpenGL::Scoped::deferred_upload_buffers<6> _buffers;
   GLuint const& _vertices_vbo = _buffers[0];
   GLuint const& _offsets_vbo = _buffers[1];
   GLuint const& _colors_vbo = _buffers[2];
   GLuint const& _texcoord_vbo = _buffers[3];
   GLuint const& _indices_vbo = _buffers[4];
+  GLuint const& _life_vbo = _buffers[5];
   Noggit::NoggitRenderContext _context;
 };
 
@@ -164,6 +231,7 @@ class RibbonEmitter
 
 public:
   RibbonEmitter(Model*, const BlizzardArchive::ClientFile &f, ModelRibbonEmitterDef const& mta, int *globals
+                , Animation::M2AnimFileList const& animation_files
                 , Noggit::NoggitRenderContext context);
 
   RibbonEmitter(RibbonEmitter const& other);

@@ -8,8 +8,6 @@
 #include <noggit/ui/tools/PointLightEditor/PointLightClipboard.hpp>
 #include <noggit/ui/tools/PointLightEditor/PointLightPropertyDialog.hpp>
 
-#include <math/coordinates.hpp>
-
 #include <QAbstractItemView>
 #include <QColor>
 #include <QGroupBox>
@@ -26,6 +24,7 @@
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
+#include <QWidget>
 
 #include <algorithm>
 #include <cmath>
@@ -35,7 +34,7 @@ using namespace Noggit::Ui::Tools;
 namespace
 {
   constexpr int kColGrid = 0;
-  constexpr int kColServer = 1;
+  constexpr int kColClient = 1;
   constexpr int kColType = 2;
   constexpr int kColCount = 3;
 
@@ -73,10 +72,9 @@ namespace
 
   void setRowForLight(QTableWidget* table, int row, std::size_t world_index, World::PointLight const& light)
   {
-    glm::vec3 const server = math::to_server(light.position.x, light.position.y, light.position.z);
-    int const sx = static_cast<int>(std::lround(server.x));
-    int const sy = static_cast<int>(std::lround(server.y));
-    int const sz = static_cast<int>(std::lround(server.z));
+    int const cx = static_cast<int>(std::lround(light.position.x));
+    int const cy = static_cast<int>(std::lround(light.position.y));
+    int const cz = static_cast<int>(std::lround(light.position.z));
 
     auto* grid = new SortableTableItem(
       QStringLiteral("%1,%2").arg(light.tile_x).arg(light.tile_y));
@@ -87,20 +85,20 @@ namespace
                   (static_cast<qlonglong>(light.tile_x) << 16) | static_cast<qlonglong>(light.tile_y));
     grid->setFlags(grid->flags() & ~Qt::ItemIsEditable);
 
-    auto* server_item = new SortableTableItem(
-      QStringLiteral("%1, %2, %3").arg(sx).arg(sy).arg(sz));
-    // Sort primarily by server X, then Y, then Z.
-    server_item->setData(Qt::UserRole + 1,
-                         static_cast<double>(sx) * 1e10 + static_cast<double>(sy) * 1e5
-                           + static_cast<double>(sz));
-    server_item->setFlags(server_item->flags() & ~Qt::ItemIsEditable);
+    auto* client_item = new SortableTableItem(
+      QStringLiteral("%1, %2, %3").arg(cx).arg(cy).arg(cz));
+    // Sort primarily by client X, then Y, then Z.
+    client_item->setData(Qt::UserRole + 1,
+                         static_cast<double>(cx) * 1e10 + static_cast<double>(cy) * 1e5
+                           + static_cast<double>(cz));
+    client_item->setFlags(client_item->flags() & ~Qt::ItemIsEditable);
 
     auto* type_item = new SortableTableItem(lightTypeLabel(light.light_type));
     type_item->setData(Qt::UserRole + 1, lightTypeLabel(light.light_type));
     type_item->setFlags(type_item->flags() & ~Qt::ItemIsEditable);
 
     table->setItem(row, kColGrid, grid);
-    table->setItem(row, kColServer, server_item);
+    table->setItem(row, kColClient, client_item);
     table->setItem(row, kColType, type_item);
   }
 }
@@ -125,7 +123,7 @@ PointLightEditor::PointLightEditor(Noggit::PointLightTool* tool, ::MapView* mapV
   panel_layout->setSpacing(6);
 
   _lightTable = new QTableWidget(0, kColCount, panel_box);
-  _lightTable->setHorizontalHeaderLabels({ tr("gridx,gridy"), tr("Server coord"), tr("Type") });
+  _lightTable->setHorizontalHeaderLabels({ tr("gridx,gridy"), tr("Client coord"), tr("Type") });
   _lightTable->setSelectionBehavior(QAbstractItemView::SelectRows);
   _lightTable->setSelectionMode(QAbstractItemView::SingleSelection);
   _lightTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -378,25 +376,22 @@ void PointLightEditor::refreshFromWorld()
 
 void PointLightEditor::openPropertyDialog(std::optional<std::size_t> light_index)
 {
-  if (!light_index || !_mapView || !_mapView->getWorld())
+  if (!light_index || !_mapView || !_mapView->getWorld() || !_tool)
     return;
 
-  if (_tool)
-    _tool->closePropertyDialogs();
+  if (*light_index >= _mapView->getWorld()->pointLights().size())
+    return;
 
-  auto* dialog = new PointLightPropertyDialog(_tool, _mapView, light_index, _mapView);
-  dialog->setAttribute(Qt::WA_DeleteOnClose);
-  if (_tool)
-    _tool->_property_dialog = dialog;
-
-  QObject::connect(dialog, &PointLightPropertyDialog::dialogClosed, [this, dialog]()
+  if (!_tool->_property_dialog)
   {
-    if (_tool && _tool->_property_dialog == dialog)
-      _tool->_property_dialog = nullptr;
-    refreshFromWorld();
-    _mapView->invalidate();
-  });
+    _tool->_property_dialog = new PointLightPropertyDialog(_tool, _mapView, light_index, _mapView);
+  }
+  else if (!_tool->_property_dialog->bindToLight(*light_index))
+  {
+    return;
+  }
 
+  auto* dialog = _tool->_property_dialog;
   dialog->show();
   dialog->raise();
   dialog->activateWindow();

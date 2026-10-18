@@ -84,6 +84,13 @@ WMOGroupRender::WMOGroupRender(WMOGroup* wmo_group)
 
 void WMOGroupRender::upload()
 {
+  // Vector copies of WMOGroup construct a fresh renderer and drop this mapping.
+  if (_render_batches.size() != _wmo_group->_batches.size()
+      || _render_batch_mapping.size() != _wmo_group->_vertices.size())
+  {
+    initRenderBatches();
+  }
+
   // render batches
 
   bool texture_not_uploaded = false;
@@ -132,6 +139,11 @@ void WMOGroupRender::upload()
       }
     }
 
+    if (batch_counter >= _render_batches.size())
+    {
+      break;
+    }
+
     _render_batches[batch_counter].tex_array0 = tex_array0;
     _render_batches[batch_counter].tex_array1 = tex_array1;
     _render_batches[batch_counter].tex0 = array_index0;
@@ -152,6 +164,11 @@ void WMOGroupRender::upload()
   batch_counter = 0;
   for (auto& batch : _wmo_group->_batches)
   {
+    if (batch_counter >= _render_batches.size())
+    {
+      break;
+    }
+
     std::uint16_t const material_to_use =
       resolve_wmo_batch_material(batch, use_large_material, material_count);
 
@@ -465,9 +482,15 @@ void WMOGroupRender::initRenderBatches()
 
   _render_batches.resize(_wmo_group->_batches.size());
 
-  QSettings settings;
   bool const use_large_material = wmo_uses_large_material_id();
-  bool log_wmo_terrain_blend = settings.value("log_wmo_terrain_blend", false).toBool();
+  static bool log_inited = false;
+  static bool log_wmo_terrain_blend = false;
+  if (!log_inited)
+  {
+    QSettings settings;
+    log_wmo_terrain_blend = settings.value("log_wmo_terrain_blend", false).toBool();
+    log_inited = true;
+  }
   std::size_t const material_count = _wmo_group->wmo->materials.size();
 
   std::size_t batch_counter = 0;
@@ -494,7 +517,8 @@ void WMOGroupRender::initRenderBatches()
 
     std::uint32_t flags = 0;
 
-    if (_wmo_group->header.flags.has_vertex_color || _wmo_group->header.flags.use_mocv2_for_texture_blending)
+    if ((_wmo_group->header.flags.has_vertex_color || _wmo_group->header.flags.use_mocv2_for_texture_blending)
+        && !_wmo_group->_vertex_colors.empty())
     {
       flags |= WMORenderBatchFlags::eWMOBatch_HasMOCV;
     }
@@ -549,7 +573,17 @@ void WMOGroupRender::initRenderBatches()
         break;
     }
 
-    _render_batches[batch_counter] = WMORenderBatch{flags, mat.shader, 0, 0, 0, 0, alpha_test, 0};
+    _render_batches[batch_counter] = WMORenderBatch{flags, mat.shader, 0, 0, 0, 0, alpha_test, 0
+      , 0.f, 0.f, 0.f, 0.f};
+
+    auto const& speeds = _wmo_group->wmo->material_uv_speed;
+    if (material_to_use < speeds.size())
+    {
+      _render_batches[batch_counter].uv_speed0_x = speeds[material_to_use][0];
+      _render_batches[batch_counter].uv_speed0_y = speeds[material_to_use][1];
+      _render_batches[batch_counter].uv_speed1_x = speeds[material_to_use][2];
+      _render_batches[batch_counter].uv_speed1_y = speeds[material_to_use][3];
+    }
 
     if (log_wmo_terrain_blend && mat.shader == 16)
     {

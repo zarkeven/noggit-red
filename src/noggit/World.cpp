@@ -47,6 +47,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <string>
@@ -1425,7 +1426,7 @@ namespace
       return;
     }
 
-    for (auto&& result : model->intersect (model_view, subray, animtime, animate))
+    for (auto&& result : model->intersect (model_view * world_transform, subray, animtime, animate))
     {
       float const dist = result.first * scale;
       if (dist > ray_epsilon && dist < closest)
@@ -1783,6 +1784,57 @@ glm::vec3 World::pickShaderColor(glm::vec3 const& pos)
   return color;
 }
 
+glm::vec3 World::pickNearestShaderColor(glm::vec3 const& pos, float radius)
+{
+  ZoneScoped;
+  float const r = std::max(0.01f, radius);
+  float const r2 = r * r;
+
+  glm::vec3 color(1.0f, 1.0f, 1.0f);
+  float best_dist2 = std::numeric_limits<float>::max();
+  bool found = false;
+
+  for (MapTile* tile : mapIndex.loaded_tiles())
+  {
+    if (!tile || !tile->finishedLoading())
+    {
+      continue;
+    }
+
+    for (MapChunk* chunk : tile->chunks_in_range(pos, r))
+    {
+      if (!chunk)
+      {
+        continue;
+      }
+
+      glm::vec3 const default_c(1.0f, 1.0f, 1.0f);
+      for (int i = 0; i < mapbufsize; ++i)
+      {
+        glm::vec3 const& v = chunk->mVertices[i];
+        glm::vec2 const xz(pos.x - v.x, pos.z - v.z);
+        if (glm::dot(xz, xz) > r2)
+        {
+          continue;
+        }
+
+        glm::vec3 const d = pos - v;
+        float const dist2 = glm::dot(d, d);
+        if (dist2 >= best_dist2)
+        {
+          continue;
+        }
+
+        best_dist2 = dist2;
+        found = true;
+        color = chunk->hasColors() ? chunk->mccv[i] : default_c;
+      }
+    }
+  }
+
+  return found ? color : pickShaderColor(pos);
+}
+
 auto World::stamp(glm::vec3 const& pos, float dt, QImage const* img, float radiusOuter
 , float radiusInner, int brushType, bool sculpt) -> void
 {
@@ -2053,7 +2105,8 @@ void World::flattenTerrainFast(glm::vec3 const& pos, float remain, float radius,
   updateWaterOpacityInRange(pos, radius);
 }
 
-void World::applyTerrainRamp(glm::vec3 const& A, glm::vec3 const& B, float radius, float cap_len, float blend_strength)
+void World::applyTerrainRamp(glm::vec3 const& A, glm::vec3 const& B, float radius, float cap_len, float blend_strength,
+                             bool record_undo)
 {
   ZoneScoped;
 
@@ -2072,7 +2125,10 @@ void World::applyTerrainRamp(glm::vec3 const& A, glm::vec3 const& B, float radiu
     ( mid, range
     , [&] (MapChunk* chunk)
       {
-        NOGGIT_CUR_ACTION->registerChunkTerrainChange(chunk);
+        if (record_undo && NOGGIT_CUR_ACTION)
+        {
+          NOGGIT_CUR_ACTION->registerChunkTerrainChange(chunk);
+        }
         return chunk->applyTerrainRamp(A, B, radius, cap, blend_strength);
       }
     , [this] (MapChunk* chunk)
@@ -2643,6 +2699,7 @@ void World::addWMO ( BlizzardArchive::Listfile::FileKey const& file_key
 
   // to ensure the tiles are updated correctly
   wmo_instance.wmo->wait_until_loaded();
+  wmo_instance.apply_suggested_doodad_set();
   wmo_instance.recalcExtents();
 
   _model_instance_storage.add_wmo_instance(std::move(wmo_instance), true, action);
@@ -2665,6 +2722,7 @@ WMOInstance* World::addWMOAndGetInstance ( BlizzardArchive::Listfile::FileKey co
 
   // to ensure the tiles are updated correctly
   wmo_instance.wmo->wait_until_loaded();
+  wmo_instance.apply_suggested_doodad_set();
   wmo_instance.recalcExtents();
 
   std::uint32_t uid = _model_instance_storage.add_wmo_instance(std::move(wmo_instance), true, action);
@@ -3208,6 +3266,122 @@ void World::importADTVertexColorMap(glm::vec3 const& pos, QImage const& image, i
   }
 }
 
+World::ImportMapPasteResult World::pasteImportImageOnTiles(TileIndex origin
+                                                         , int tiles_x
+                                                         , int tiles_z
+                                                         , QImage const& image
+                                                         , ImportMapKind kind
+                                                         , float min_height
+                                                         , float max_height
+                                                         , int mode
+                                                         , unsigned alpha_layer
+                                                         , bool alpha_cleanup)
+{
+  ZoneScoped;
+  ImportMapPasteResult result;
+
+  if (!origin.is_valid())
+  {
+    return result;
+  }
+
+  (void)tiles_x;
+  (void)tiles_z;
+
+  constexpr int kAdtPx = 128;
+  // Keep source pixels 1:1. Never scale the whole image down onto one ADT.
+  QImage const src = image.convertToFormat(QImage::Format_ARGB32);
+  int stamp_x = src.width() / kAdtPx;
+  int stamp_z = src.height() / kAdtPx;
+  if (src.width() % kAdtPx)
+  {
+    ++stamp_x;
+  }
+  if (src.height() % kAdtPx)
+  {
+    ++stamp_z;
+  }
+  if (stamp_x < 1 || stamp_z < 1)
+  {
+    return result;
+  }
+
+  auto scale_slice = [](QImage const& slice, int dim) -> QImage
+  {
+    if (slice.width() == dim && slice.height() == dim)
+    {
+      return slice;
+    }
+    return slice.scaled(dim, dim, Qt::IgnoreAspectRatio, Qt::FastTransformation);
+  };
+
+  for (int tz = 0; tz < stamp_z; ++tz)
+  {
+    for (int tx = 0; tx < stamp_x; ++tx)
+    {
+      TileIndex const idx(origin.x + static_cast<std::size_t>(tx), origin.z + static_cast<std::size_t>(tz));
+      if (!idx.is_valid() || !mapIndex.hasTile(idx))
+      {
+        ++result.skipped_tiles;
+        continue;
+      }
+
+      MapTile* tile = mapIndex.loadTile(idx);
+      if (!tile)
+      {
+        ++result.skipped_tiles;
+        continue;
+      }
+
+      tile->wait_until_loaded();
+
+      QImage slice = src.copy(tx * kAdtPx, tz * kAdtPx, kAdtPx, kAdtPx);
+
+      switch (kind)
+      {
+        case ImportMapKind::Height:
+          for_all_chunks_on_tile(tile, [](MapChunk* chunk)
+          {
+            NOGGIT_CUR_ACTION->registerChunkTerrainChange(chunk);
+          });
+          tile->setHeightmapImage(scale_slice(slice, 257)
+                                , min_height
+                                , max_height
+                                , mode
+                                , false
+                                , true);
+          break;
+
+        case ImportMapKind::VertexColor:
+          for_all_chunks_on_tile(tile, [](MapChunk* chunk)
+          {
+            NOGGIT_CUR_ACTION->registerChunkVertexColorChange(chunk);
+          });
+          tile->setVertexColorImage(scale_slice(slice, 257)
+                                 , mode
+                                 , false
+                                 , true);
+          break;
+
+        case ImportMapKind::Alphamap:
+          for_all_chunks_on_tile(tile, [](MapChunk* chunk)
+          {
+            NOGGIT_CUR_ACTION->registerChunkTextureChange(chunk);
+          });
+          tile->setAlphaImage(scale_slice(slice, 1024)
+                            , alpha_layer
+                            , alpha_cleanup
+                            , true);
+          break;
+      }
+
+      ++result.applied_tiles;
+    }
+  }
+
+  return result;
+}
+
 void World::setBaseTexture(glm::vec3 const& pos)
 {
   ZoneScoped;
@@ -3557,8 +3731,15 @@ bool World::isUnderMap(glm::vec3 const& pos) const
     unsigned chnkX = (pos.x / CHUNKSIZE) - tile.x * 16;
     unsigned chnkZ = (pos.z / CHUNKSIZE) - tile.z * 16;
 
+    MapTile* map_tile = mapIndex.getTile(tile);
+    MapChunk* chunk = map_tile ? map_tile->getChunk(chnkX, chnkZ) : nullptr;
+    if (!chunk)
+    {
+      return false;
+    }
+
     // check using the cursor height
-    return (mapIndex.getTile(tile)->getChunk(chnkX, chnkZ)->getMinHeight()) > pos.y + 2.0f;
+    return chunk->getMinHeight() > pos.y + 2.0f;
   }
 
   return true;
@@ -3841,223 +4022,304 @@ void World::setVertexSelectionCache(Noggit::VertexSelectionCache& cache)
   _vertex_border_updated = false;
 }
 
-void World::exportAllADTsAlphamap()
+namespace
 {
-  ZoneScoped;
-  for (size_t z = 0; z < 64; z++)
+  // Per-ADT cell size. Vertex matches Import Map (128 px). Height and alpha stay at their tile export sizes.
+  constexpr int kVertexAdtPx = 128;
+  constexpr int kHeightAdtPx = 257;
+  constexpr int kAlphaAdtPx = 1024;
+
+  struct AdtBounds
   {
-    for (size_t x = 0; x < 64; x++)
+    int min_x = 64;
+    int min_z = 64;
+    int max_x = -1;
+    int max_z = -1;
+
+    bool valid() const
     {
-      TileIndex tile(x, z);
+      return max_x >= min_x && max_z >= min_z;
+    }
 
-      bool unload = !mapIndex.tileLoaded(tile) && !mapIndex.tileAwaitingLoading(tile);
-      MapTile* mTile = mapIndex.loadTile(tile);
+    int tilesX() const
+    {
+      return max_x - min_x + 1;
+    }
 
-      if (mTile)
+    int tilesZ() const
+    {
+      return max_z - min_z + 1;
+    }
+  };
+
+  AdtBounds existingAdtBounds(MapIndex const& index)
+  {
+    AdtBounds bounds;
+    for (std::size_t z = 0; z < 64; ++z)
+    {
+      for (std::size_t x = 0; x < 64; ++x)
       {
-        mTile->wait_until_loaded();
-
-        QString path = QString(Noggit::Project::CurrentProject::get()->ProjectPath.c_str());
-        if (!(path.endsWith('\\') || path.endsWith('/')))
+        if (!index.hasTile(TileIndex(x, z)))
         {
-          path += "/";
+          continue;
         }
 
-        QDir dir(path + "/world/maps/" + basename.c_str());
-        if (!dir.exists())
-          dir.mkpath(".");
+        int const ix = static_cast<int>(x);
+        int const iz = static_cast<int>(z);
+        bounds.min_x = std::min(bounds.min_x, ix);
+        bounds.min_z = std::min(bounds.min_z, iz);
+        bounds.max_x = std::max(bounds.max_x, ix);
+        bounds.max_z = std::max(bounds.max_z, iz);
+      }
+    }
+    return bounds;
+  }
 
-        for (int i = 1; i < 4; ++i)
+  QString mapExportDirectory(std::string const& map_basename)
+  {
+    QString path = QString(Noggit::Project::CurrentProject::get()->ProjectPath.c_str());
+    if (!(path.endsWith('\\') || path.endsWith('/')))
+    {
+      path += "/";
+    }
+
+    QString const dir = path + "/world/maps/" + map_basename.c_str();
+    QDir().mkpath(dir);
+    return dir;
+  }
+
+  bool atlasPixelsOk(int tiles_x, int tiles_z, int cell_px)
+  {
+    if (tiles_x <= 0 || tiles_z <= 0 || cell_px <= 0)
+    {
+      return false;
+    }
+    if (tiles_x > std::numeric_limits<int>::max() / cell_px)
+    {
+      return false;
+    }
+    if (tiles_z > std::numeric_limits<int>::max() / cell_px)
+    {
+      return false;
+    }
+    return true;
+  }
+
+  QImage makeAtlas(int tiles_x, int tiles_z, int cell_px, QImage::Format format)
+  {
+    if (!atlasPixelsOk(tiles_x, tiles_z, cell_px))
+    {
+      return {};
+    }
+
+    QImage atlas(tiles_x * cell_px, tiles_z * cell_px, format);
+    if (!atlas.isNull())
+    {
+      atlas.fill(Qt::transparent);
+    }
+    return atlas;
+  }
+
+  void blitImage(QImage& dest, QImage const& src, int dest_x, int dest_y)
+  {
+    if (dest.isNull() || src.isNull() || dest_x < 0 || dest_y < 0)
+    {
+      return;
+    }
+
+    QImage const image = (src.format() == dest.format()) ? src : src.convertToFormat(dest.format());
+    int const bpp = dest.depth() / 8;
+    int const copy_w = std::min(image.width(), dest.width() - dest_x);
+    int const copy_h = std::min(image.height(), dest.height() - dest_y);
+    if (bpp <= 0 || copy_w <= 0 || copy_h <= 0)
+    {
+      return;
+    }
+
+    for (int y = 0; y < copy_h; ++y)
+    {
+      std::memcpy(dest.scanLine(dest_y + y) + static_cast<std::size_t>(dest_x) * static_cast<std::size_t>(bpp)
+                , image.scanLine(y)
+                , static_cast<std::size_t>(copy_w) * static_cast<std::size_t>(bpp));
+    }
+  }
+
+  template <typename Fn>
+  void forEachExistingTile(MapIndex& map_index, Fn&& fn)
+  {
+    for (std::size_t z = 0; z < 64; ++z)
+    {
+      for (std::size_t x = 0; x < 64; ++x)
+      {
+        TileIndex const tile(x, z);
+        if (!map_index.hasTile(tile))
         {
-          QImage img = mTile->getAlphamapImage(i);
-          img.save(path + "/world/maps/" + basename.c_str() + "/" + basename.c_str()
-                   + "_" + std::to_string(mTile->index.x).c_str() + "_" + std::to_string(mTile->index.z).c_str()
-                   + "_layer" + std::to_string(i).c_str() + ".png", "PNG");
+          continue;
         }
 
+        bool const unload = !map_index.tileLoaded(tile) && !map_index.tileAwaitingLoading(tile);
+        MapTile* tile_ptr = map_index.loadTile(tile);
+        if (!tile_ptr)
+        {
+          continue;
+        }
+
+        tile_ptr->wait_until_loaded();
+        fn(*tile_ptr);
         if (unload)
         {
-          mapIndex.unloadTile(tile);
+          map_index.unloadTile(tile);
         }
       }
     }
+  }
+}
+
+void World::exportAllADTsAlphamap()
+{
+  ZoneScoped;
+  AdtBounds const bounds = existingAdtBounds(mapIndex);
+  if (!bounds.valid())
+  {
+    return;
+  }
+
+  QString const dir = mapExportDirectory(basename);
+
+  for (int layer = 1; layer < 4; ++layer)
+  {
+    QImage atlas = makeAtlas(bounds.tilesX(), bounds.tilesZ(), kAlphaAdtPx, QImage::Format_RGBA8888);
+    if (atlas.isNull())
+    {
+      QMessageBox::warning(nullptr
+                         , QStringLiteral("Export alphamaps")
+                         , QStringLiteral("The alphamap is too large to export (%1 x %2 ADTs).")
+                             .arg(bounds.tilesX())
+                             .arg(bounds.tilesZ()));
+      return;
+    }
+
+    forEachExistingTile(mapIndex, [&](MapTile& tile)
+    {
+      blitImage(atlas
+              , tile.getAlphamapImage(static_cast<unsigned>(layer))
+              , (static_cast<int>(tile.index.x) - bounds.min_x) * kAlphaAdtPx
+              , (static_cast<int>(tile.index.z) - bounds.min_z) * kAlphaAdtPx);
+    });
+
+    atlas.save(dir + "/" + basename.c_str() + "_layer" + QString::number(layer) + ".png", "PNG");
   }
 }
 
 void World::exportAllADTsAlphamap(const std::string& filename)
 {
   ZoneScoped;
-  for (size_t z = 0; z < 64; z++)
+  AdtBounds const bounds = existingAdtBounds(mapIndex);
+  if (!bounds.valid())
   {
-    for (size_t x = 0; x < 64; x++)
-    {
-      TileIndex tile(x, z);
-
-      bool unload = !mapIndex.tileLoaded(tile) && !mapIndex.tileAwaitingLoading(tile);
-      MapTile* mTile = mapIndex.loadTile(tile);
-
-      if (mTile)
-      {
-        mTile->wait_until_loaded();
-
-        bool found = false;
-
-        for (int i = 0; i < 16; ++i)
-        {
-          for (int j = 0; j < 16; ++j)
-          {
-            auto chunk = mTile->getChunk(i, j);
-
-            for (int k = 1; k < chunk->texture_set->num(); ++k)
-            {
-              if (chunk->texture_set->filename(k) == filename)
-              {
-                found = true;
-                break;
-              }
-            }
-          }
-        }
-
-        if (!found)
-          continue;
-
-        QString path = QString(Noggit::Project::CurrentProject::get()->ProjectPath.c_str());
-        if (!(path.endsWith('\\') || path.endsWith('/')))
-        {
-          path += "/";
-        }
-
-        QDir dir(path + "/world/maps/" + basename.c_str());
-        if (!dir.exists())
-          dir.mkpath(".");
-
-        QString tex(filename.c_str());
-        QImage img = mTile->getAlphamapImage(filename);
-        img.save(path + "/world/maps/" + basename.c_str() + "/" + basename.c_str()
-                 + "_" + std::to_string(mTile->index.x).c_str() + "_" + std::to_string(mTile->index.z).c_str()
-                 + "_" + tex.replace("/", "-") + ".png", "PNG");
-
-        if (unload)
-        {
-          mapIndex.unloadTile(tile);
-        }
-      }
-    }
+    return;
   }
+
+  QImage atlas = makeAtlas(bounds.tilesX(), bounds.tilesZ(), kAlphaAdtPx, QImage::Format_RGBA8888);
+  if (atlas.isNull())
+  {
+    QMessageBox::warning(nullptr
+                       , QStringLiteral("Export alphamaps")
+                       , QStringLiteral("The alphamap is too large to export (%1 x %2 ADTs).")
+                           .arg(bounds.tilesX())
+                           .arg(bounds.tilesZ()));
+    return;
+  }
+
+  forEachExistingTile(mapIndex, [&](MapTile& tile)
+  {
+    blitImage(atlas
+            , tile.getAlphamapImage(filename)
+            , (static_cast<int>(tile.index.x) - bounds.min_x) * kAlphaAdtPx
+            , (static_cast<int>(tile.index.z) - bounds.min_z) * kAlphaAdtPx);
+  });
+
+  QString tex = QString::fromStdString(filename);
+  tex.replace("/", "-");
+  atlas.save(mapExportDirectory(basename) + "/" + basename.c_str() + "_" + tex + ".png", "PNG");
 }
 
 void World::exportAllADTsHeightmap()
 {
   ZoneScoped;
+  AdtBounds const bounds = existingAdtBounds(mapIndex);
+  if (!bounds.valid())
+  {
+    return;
+  }
+
   float min_height = std::numeric_limits<float>::max();
   float max_height = std::numeric_limits<float>::lowest();
 
-  for (size_t z = 0; z < 64; z++)
+  forEachExistingTile(mapIndex, [&](MapTile& tile)
   {
-    for (size_t x = 0; x < 64; x++)
-    {
-      TileIndex tile(x, z);
+    max_height = std::max(max_height, tile.getMaxHeight());
+    min_height = std::min(min_height, tile.getMinHeight());
+  });
 
-      bool unload = !mapIndex.tileLoaded(tile) && !mapIndex.tileAwaitingLoading(tile);
-      MapTile* mTile = mapIndex.loadTile(tile);
-
-      if (mTile)
-      {
-        mTile->wait_until_loaded();
-
-        float max = mTile->getMaxHeight();
-        float min = mTile->getMinHeight();
-
-        if (max_height < max)
-          max_height = max;
-
-        if (min_height > min)
-          min_height = min;
-
-        if (unload)
-        {
-          mapIndex.unloadTile(tile);
-        }
-      }
-    }
+  if (!(max_height > min_height))
+  {
+    max_height = min_height + 1.f;
   }
 
-  for (size_t z = 0; z < 64; z++)
+  QImage atlas = makeAtlas(bounds.tilesX(), bounds.tilesZ(), kHeightAdtPx, QImage::Format_RGBA64);
+  if (atlas.isNull())
   {
-    for (size_t x = 0; x < 64; x++)
-    {
-      TileIndex tile(x, z);
-
-      bool unload = !mapIndex.tileLoaded(tile) && !mapIndex.tileAwaitingLoading(tile);
-      MapTile* mTile = mapIndex.loadTile(tile);
-
-      if (mTile)
-      {
-        mTile->wait_until_loaded();
-
-        QString path = QString(Noggit::Project::CurrentProject::get()->ProjectPath.c_str());
-        if (!(path.endsWith('\\') || path.endsWith('/')))
-        {
-          path += "/";
-        }
-
-        QDir dir(path + "/world/maps/" + basename.c_str());
-        if (!dir.exists())
-          dir.mkpath(".");
-
-        QImage img = mTile->getHeightmapImage(min_height, max_height);
-        img.save(path + "/world/maps/" + basename.c_str() + "/" + basename.c_str()
-                 + "_" + std::to_string(mTile->index.x).c_str() + "_" + std::to_string(mTile->index.z).c_str()
-                 + "_height.png", "PNG");
-
-        if (unload)
-        {
-          mapIndex.unloadTile(tile);
-        }
-      }
-    }
+    QMessageBox::warning(nullptr
+                       , QStringLiteral("Export heightmap")
+                       , QStringLiteral("The heightmap is too large to export (%1 x %2 ADTs).")
+                           .arg(bounds.tilesX())
+                           .arg(bounds.tilesZ()));
+    return;
   }
+
+  forEachExistingTile(mapIndex, [&](MapTile& tile)
+  {
+    blitImage(atlas
+            , tile.getHeightmapImage(min_height, max_height)
+            , (static_cast<int>(tile.index.x) - bounds.min_x) * kHeightAdtPx
+            , (static_cast<int>(tile.index.z) - bounds.min_z) * kHeightAdtPx);
+  });
+
+  atlas.save(mapExportDirectory(basename) + "/" + basename.c_str() + "_height.png", "PNG");
 }
 
 void World::exportAllADTsVertexColorMap()
 {
   ZoneScoped;
-  for (size_t z = 0; z < 64; z++)
+  AdtBounds const bounds = existingAdtBounds(mapIndex);
+  if (!bounds.valid())
   {
-    for (size_t x = 0; x < 64; x++)
-    {
-      TileIndex tile(x, z);
-
-      bool unload = !mapIndex.tileLoaded(tile) && !mapIndex.tileAwaitingLoading(tile);
-      MapTile* mTile = mapIndex.loadTile(tile);
-
-      if (mTile)
-      {
-        mTile->wait_until_loaded();
-
-        QString path = QString(Noggit::Project::CurrentProject::get()->ProjectPath.c_str());
-        if (!(path.endsWith('\\') || path.endsWith('/')))
-        {
-          path += "/";
-        }
-
-        QDir dir(path + "/world/maps/" + basename.c_str());
-        if (!dir.exists())
-          dir.mkpath(".");
-
-        QImage img = mTile->getVertexColorsImage();
-        img.save(path + "/world/maps/" + basename.c_str() + "/" + basename.c_str()
-                 + "_" + std::to_string(mTile->index.x).c_str() + "_" + std::to_string(mTile->index.z).c_str()
-                 + "_vcol.png", "PNG");
-
-        if (unload)
-        {
-          mapIndex.unloadTile(tile);
-        }
-      }
-    }
+    return;
   }
+
+  QImage atlas = makeAtlas(bounds.tilesX(), bounds.tilesZ(), kVertexAdtPx, QImage::Format_RGBA8888);
+  if (atlas.isNull())
+  {
+    QMessageBox::warning(nullptr
+                       , QStringLiteral("Export vertex color map")
+                       , QStringLiteral("The vertex color map is too large to export (%1 x %2 ADTs).")
+                           .arg(bounds.tilesX())
+                           .arg(bounds.tilesZ()));
+    return;
+  }
+
+  forEachExistingTile(mapIndex, [&](MapTile& tile)
+  {
+    QImage img = tile.getVertexColorsImage().scaled(
+      kVertexAdtPx, kVertexAdtPx, Qt::IgnoreAspectRatio, Qt::FastTransformation);
+    blitImage(atlas
+            , img
+            , (static_cast<int>(tile.index.x) - bounds.min_x) * kVertexAdtPx
+            , (static_cast<int>(tile.index.z) - bounds.min_z) * kVertexAdtPx);
+  });
+
+  atlas.save(mapExportDirectory(basename) + "/" + basename.c_str() + "_vcol.png", "PNG");
 }
 
 void World::importAllADTsAlphamaps(QProgressDialog* progress_dialog)
@@ -4372,8 +4634,9 @@ void World::select_objects_in_area(
 
     for (auto const& pair : tile->getObjectInstances())
     {
+      // failed loads keep a placeholder box and stay selectable
       [[unlikely]]
-      if (!(pair.first->finishedLoading()) || pair.first->loading_failed())
+      if (!(pair.first->finishedLoading()))
         continue;
 
       [[unlikely]]

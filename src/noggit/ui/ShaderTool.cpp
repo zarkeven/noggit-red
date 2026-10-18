@@ -341,9 +341,11 @@ namespace Noggit
       return _radius_slider->value();
     }
 
-    void ShaderTool::pickColor(World* world, glm::vec3 const& pos)
+    void ShaderTool::pickColor(World* world, glm::vec3 const& pos, float nearest_in_radius)
     {
-      glm::vec3 color = world->pickShaderColor(pos);
+      glm::vec3 color = nearest_in_radius > 0.f
+        ? world->pickNearestShaderColor(pos, nearest_in_radius)
+        : world->pickShaderColor(pos);
 
       QColor new_color;
       new_color.setRgbF(color.x * 0.5, color.y * 0.5, color.z * 0.5);

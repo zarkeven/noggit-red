@@ -31,7 +31,7 @@ $env:WOWLIB_TEST_LISTFILE = "C:\Users\donal\Desktop\noggit-red-upstream\dist\lis
 ```
 
 Layouts verified byte-perfect in wowlib for SL include: **WDT**, **`_lgt.wdt`**, **WDL**, **BLP**, **WDC3 DB2**.
-ADT/M2 are semantic round-trips. **MH2O liquids** follow wowlib (`liquid.hpp` / `chunks/liquid.hpp`): UVMapEntry is `u16 / 8` in shaders; LiquidObject LVF resolve uses exact bytes-per-vertex `1/5/8/9` only.
+ADT/M2 are semantic round-trips. **MH2O liquids** follow wowlib (`liquid.hpp` / `chunks/liquid.hpp`): UVMapEntry is `u16 / 8` in shaders (LVF 3 water); magma/slime LVF 1 keeps the client `u16 * 3/256` TEXCOORD0 scale. LiquidObject LVF resolve uses exact bytes-per-vertex `1/5/8/9` only. Liquid rendering samples the six `LiquidType` texture slots from CASC/MPQ (`FileDataID` via `LiquidTypeXTexture` on SL); Noggit does not vendor `XTextures` BLPs.
 
 Agents and contributors: always consult the local wowlib clone before changing format readers/writers (see `.cursor/rules/wowlib-format-oracle.mdc`).
 
@@ -49,6 +49,14 @@ Against the same 9.2.7 client, confirm in Noggit (SL project) and optionally via
 
 - **NGPL** on ADT roots: Noggit-only point-light cap chunk; not a client/wowlib format.
 - **`{map}_lights.json`**: project-side manifest used when writing `_lgt.wdt`.
+
+## Terrain LOD (`_lod.adt` + WDL)
+
+wowlib still stores `_lod.adt` as a raw blob. Noggit ports the wowdev MLHD/MLVH/MLVI/MLLL/MLND/MLSI layout (surveyed against client `2289_*_lod.adt`: 4 MLLL bands 32/16/8/4, BFS quadtree of 85 nodes, finest 16×16 leaves with 2-unit mid-corner fans):
+
+- **Viewport:** tiles outside the ADT loading radius draw `_lod.adt` (maptexture albedo when `textures/maptextures/{map}_{x}_{y}.blp` exists). Remaining far tiles use the WDL 17×17 heightfield (no longer gated on fog).
+- **Save (non-WotLK):** Split ADT write generates `_lod.adt` from the tile heightmap/quadtree instead of preserving a stale sibling. WDT MPHD sets `0x100` (`load_lod_adt`) and `0x8000`. Modern WDL omit empty pre-Legion MWMO/MWID/MODF; object LOD chunks (MLDD/MLMD) are a later pass.
+- **View → Terrain LOD** toggles `_lod.adt` drawing.
 
 ## Reader note
 

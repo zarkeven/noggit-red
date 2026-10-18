@@ -3,6 +3,9 @@
 #pragma once
 
 #include <QWidget>
+#include <QPoint>
+#include <QPointF>
+#include <QRect>
 #include <glm/vec3.hpp>
 
 #include <string>
@@ -56,7 +59,13 @@ namespace Noggit
       void set_use_orange_selection_overlay(bool state);
 
       void camera (Noggit::Camera* camera);
-      void set_resizeable(bool state);;
+      void set_resizeable(bool state);
+      void set_fit_to_existing_tiles(bool state);
+      bool fit_to_existing_tiles() const;
+
+      //! When both axes are > 0, click places a tiles_x × tiles_z rectangle instead of toggling tiles.
+      void set_fixed_selection_size(int tiles_x, int tiles_z);
+      void place_fixed_selection(QPoint origin);
 
     protected:
       virtual void paintEvent (QPaintEvent* paint_event) override;
@@ -67,6 +76,26 @@ namespace Noggit
       virtual void wheelEvent(QWheelEvent* event) override;
 
       QPoint locateTile(QMouseEvent* event);
+
+      struct view_layout
+      {
+        int min_x = 0;
+        int min_z = 0;
+        int cols = 64;
+        int rows = 64;
+        int tile_size = 1;
+        QRect drawing_rect;
+        qreal scale_factor = 1.0;
+        qreal origin_x = 0.0;
+        qreal origin_z = 0.0;
+
+        QPointF worldToWidget(float world_x, float world_z) const
+        {
+          return QPointF(world_x * scale_factor - origin_x, world_z * scale_factor - origin_z);
+        }
+      };
+
+      view_layout current_view_layout() const;
 
     signals:
       void map_clicked(const glm::vec3&);
@@ -82,10 +111,13 @@ namespace Noggit
       bool _draw_camera;
       bool _draw_boundaries;
       bool _resizeable;
+      bool _fit_existing_tiles = false;
 
       bool _use_selection = false;
       bool _is_selecting = false;
       bool _orange_selection_overlay = false;
+      int _fixed_sel_w = 0;
+      int _fixed_sel_h = 0;
       std::vector<checkout_overlay_entry> _checkout_overlays;
     };
   }

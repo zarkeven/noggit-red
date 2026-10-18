@@ -3,6 +3,7 @@
 #include "WMORender.hpp"
 #include <noggit/Model.h>
 #include <noggit/ModelInstance.h>
+#include <noggit/Sky.h>
 #include <noggit/WMO.h>
 #include <noggit/rendering/Primitives.hpp>
 
@@ -46,8 +47,8 @@ void WMORender::draw(OpenGL::Scoped::use_program& wmo_shader
     , display_mode display
     , bool interior_only
     , bool render_group_bounds
-    , bool grouped
-    , bool shadow_depth_pass
+        , bool grouped
+        , bool shadow_depth_pass
 )
 {
 
@@ -70,13 +71,17 @@ void WMORender::draw(OpenGL::Scoped::use_program& wmo_shader
           continue;
       }
 
-    /*
-    if (!group.is_visible(transform_matrix, frustum, cull_distance, camera, display))
+      if (!group.has_drawable_mesh() || group.is_antiportal())
+      {
+          continue;
+      }
+
+    // Shadow casters are selected against the light, not the camera, so the
+    // camera frustum must not reject them here.
+    if (!shadow_depth_pass && !group.is_mesh_in_frustum(transform_matrix, frustum))
     {
       continue;
     }
-
-     */
 
     group.renderer()->draw(wmo_shader
         , frustum
@@ -96,6 +101,8 @@ void WMORender::draw(OpenGL::Scoped::use_program& wmo_shader
 
                      */
   }
+
+  (void)display;
 
   if (boundingbox)
   {
@@ -134,9 +141,12 @@ void WMORender::draw(OpenGL::Scoped::use_program& wmo_shader
 
 bool WMORender::drawSkybox(const glm::mat4x4& model_view, const glm::vec3& camera_pos,
                            OpenGL::Scoped::use_program& m2_shader, const math::frustum& frustum,
-                           const float& cull_distance, int animtime, bool draw_particles, glm::vec3 aabb_min,
+                           const float& cull_distance, int animtime, int time, bool draw_particles, glm::vec3 aabb_min,
                            glm::vec3 aabb_max,
-                           const std::map<int, std::pair<glm::vec3, glm::vec3>>& group_extents) const
+                           const std::map<int, std::pair<glm::vec3, glm::vec3>>& group_extents,
+                           OpenGL::program* particles_program,
+                           OpenGL::program* ribbons_program,
+                           glm::mat4x4 const* mvp) const
 {
   if (!_wmo->skybox || !math::is_inside_of_aabb(camera_pos,aabb_min, aabb_max))
   {
@@ -171,17 +181,21 @@ bool WMORender::drawSkybox(const glm::mat4x4& model_view, const glm::vec3& camer
       model_render_state.tex_arrays = {0, 0};
       model_render_state.tex_indices = {0, 0};
       model_render_state.tex_unit_lookups = {-1, -1};
-      gl.blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-      gl.disable(GL_BLEND);
-      gl.depthMask(GL_TRUE);
+      model_render_state.unlit = true;
+      model_render_state.unfogged = true;
+      model_render_state.force_unfogged = true;
       m2_shader.uniform("blend_mode", 0);
-      m2_shader.uniform("unfogged", static_cast<int>(model_render_state.unfogged));
+      m2_shader.uniform("unfogged", 1);
       m2_shader.uniform("unlit",  static_cast<int>(model_render_state.unlit));
       m2_shader.uniform("tex_unit_lookup_1", 0);
       m2_shader.uniform("tex_unit_lookup_2", 0);
       m2_shader.uniform("pixel_shader", 0);
 
-      _wmo->skybox->get()->renderer()->draw(model_view
+      // MOSB has no LightSkybox flags; play the M2 on World::animtime like the client.
+      (void)time;
+      sky.model->anim_calculated = false;
+
+      sky.model->renderer()->draw(model_view
                                            , sky
                                            , m2_shader
                                            , model_render_state
@@ -192,6 +206,15 @@ bool WMORender::drawSkybox(const glm::mat4x4& model_view, const glm::vec3& camer
                                            , display_mode::in_3D
                                            , true
                                            , true);
+
+      if (mvp && draw_particles)
+      {
+        sky.model->renderer()->drawPlacementEffects(model_view
+                                                             , sky.transformMatrix()
+                                                             , *mvp
+                                                             , particles_program
+                                                             , ribbons_program);
+      }
 
       return true;
     }

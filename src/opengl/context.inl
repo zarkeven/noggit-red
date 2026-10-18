@@ -89,14 +89,25 @@ namespace
     static constexpr char const* const name = "GL_ARB_vertex_program";
   };
 
+  // Each drain of glGetError() is a driver round-trip, and this guard is
+  // constructed around every single wrapped GL call. Scenes that issue tens of
+  // thousands of draws/binds per frame spend the majority of their frame time
+  // here, so NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS compiles the validation out
+  // entirely rather than relying on a correct #ifndef at all ~117 call sites.
   struct verify_context_and_check_for_gl_errors
   {
     template<typename ExtraInfo> verify_context_and_check_for_gl_errors
-      (QOpenGLContext* current_context, char const* function, ExtraInfo&& extra_info)
+      ( QOpenGLContext* current_context
+      , char const* function
+      , [[maybe_unused]] ExtraInfo&& extra_info
+      )
       : _current_context (current_context)
       , _function (function)
+#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
       , _extra_info (extra_info)
+#endif
     {
+#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
       if (!_current_context)
       {
         throw std::runtime_error (std::string(_function) + ": called without active OpenGL context: no context at all");
@@ -116,6 +127,7 @@ namespace
       while (glGetError())
       {
       }
+#endif
     }
     verify_context_and_check_for_gl_errors (QOpenGLContext* current_context, char const* function)
       : verify_context_and_check_for_gl_errors (current_context, function, &verify_context_and_check_for_gl_errors::no_extra_info)
@@ -146,8 +158,13 @@ namespace
     QOpenGLContext* _current_context;
     char const* _function;
     static std::string no_extra_info() { return {}; }
+#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
     std::function<std::string()> _extra_info;
+#endif
 
+#ifdef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
+    ~verify_context_and_check_for_gl_errors() = default;
+#else
     ~verify_context_and_check_for_gl_errors()
     {
       if (inside_gl_begin_end)
@@ -193,6 +210,7 @@ namespace
 #endif
       }
     }
+#endif
 
     verify_context_and_check_for_gl_errors (verify_context_and_check_for_gl_errors const&) = delete;
     verify_context_and_check_for_gl_errors (verify_context_and_check_for_gl_errors&&) = delete;
@@ -372,6 +390,20 @@ void OpenGL::context::texImage2D (GLenum target, GLint level, GLint internal_for
   verify_context_and_check_for_gl_errors const _ (_current_context, NOGGIT_CURRENT_FUNCTION);
 #endif
   return _current_context->functions()->glTexImage2D (target, level, internal_format, width, height, border, format, type, data);
+}
+void OpenGL::context::copyTexImage2D (GLenum target, GLint level, GLenum internal_format, GLint x, GLint y, GLsizei width, GLsizei height, GLint border)
+{
+#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
+  verify_context_and_check_for_gl_errors const _ (_current_context, NOGGIT_CURRENT_FUNCTION);
+#endif
+  return _current_context->functions()->glCopyTexImage2D (target, level, internal_format, x, y, width, height, border);
+}
+void OpenGL::context::copyTexSubImage2D (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height)
+{
+#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
+  verify_context_and_check_for_gl_errors const _ (_current_context, NOGGIT_CURRENT_FUNCTION);
+#endif
+  return _current_context->functions()->glCopyTexSubImage2D (target, level, xoffset, yoffset, x, y, width, height);
 }
 void OpenGL::context::texSubImage2D(GLenum target,
                                     GLint level,
@@ -919,6 +951,14 @@ void OpenGL::context::uniform1iv (GLint location, GLsizei count, GLint const* va
   return _current_context->functions()->glUniform1iv(location, count, value);
 }
 
+void OpenGL::context::uniform1fv (GLint location, GLsizei count, GLfloat const* value)
+{
+#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
+  verify_context_and_check_for_gl_errors const _(_current_context, NOGGIT_CURRENT_FUNCTION);
+#endif
+  return _current_context->functions()->glUniform1fv(location, count, value);
+}
+
 void OpenGL::context::uniform2iv (GLint location, GLsizei count, GLint const* value)
 {
   verify_context_and_check_for_gl_errors const _(_current_context, NOGGIT_CURRENT_FUNCTION);
@@ -998,6 +1038,13 @@ void OpenGL::context::genFramebuffers (GLsizei n, GLuint *ids)
 #endif
   return _current_context->functions()->glGenFramebuffers (n, ids);
 }
+void OpenGL::context::deleteFramebuffers (GLsizei n, GLuint *ids)
+{
+#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
+  verify_context_and_check_for_gl_errors const _ (_current_context, NOGGIT_CURRENT_FUNCTION);
+#endif
+  return _current_context->functions()->glDeleteFramebuffers (n, ids);
+}
 void OpenGL::context::bindFramebuffer (GLenum target, GLuint framebuffer)
 {
 #ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
@@ -1011,6 +1058,23 @@ void OpenGL::context::framebufferTexture2D (GLenum target, GLenum attachment, GL
   verify_context_and_check_for_gl_errors const _ (_current_context, NOGGIT_CURRENT_FUNCTION);
 #endif
   return _current_context->functions()->glFramebufferTexture2D (target, attachment, textarget, texture, level);
+}
+void OpenGL::context::blitFramebuffer (GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
+                                       GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
+                                       GLbitfield mask, GLenum filter)
+{
+#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
+  verify_context_and_check_for_gl_errors const _ (_current_context, NOGGIT_CURRENT_FUNCTION);
+#endif
+  return _4_1_core_func->glBlitFramebuffer (srcX0, srcY0, srcX1, srcY1,
+                                            dstX0, dstY0, dstX1, dstY1, mask, filter);
+}
+void OpenGL::context::drawBuffer (GLenum buf)
+{
+#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
+  verify_context_and_check_for_gl_errors const _ (_current_context, NOGGIT_CURRENT_FUNCTION);
+#endif
+  return _4_1_core_func->glDrawBuffer (buf);
 }
 
 void OpenGL::context::genRenderbuffers (GLsizei n, GLuint *ids)
@@ -1056,7 +1120,9 @@ void OpenGL::context::bufferData (GLuint buffer, GLsizeiptr size, GLvoid const* 
   buffer_data_request_scope const _req_scope(target, buffer);
   GLuint old = 0;
 
-#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
+  // Must stay outside the error-check guard: restoring the previous binding is
+  // required behaviour, not diagnostics. Skipping it would unbind whatever the
+  // caller had bound (including a VAO's element buffer).
   gl.getIntegerv ( target == GL_ARRAY_BUFFER ? GL_ARRAY_BUFFER_BINDING
   : target == GL_DRAW_INDIRECT_BUFFER ? GL_DRAW_INDIRECT_BUFFER_BINDING
   : target == GL_ELEMENT_ARRAY_BUFFER ? GL_ELEMENT_ARRAY_BUFFER_BINDING
@@ -1067,7 +1133,6 @@ void OpenGL::context::bufferData (GLuint buffer, GLsizeiptr size, GLvoid const* 
   : throw std::logic_error ("bad bind target")
     , reinterpret_cast<GLint*> (&old)
   );
-#endif
 
   gl.bindBuffer (target, buffer);
   bufferData (target, size, data, usage);
@@ -1082,7 +1147,6 @@ void OpenGL::context::bufferData(GLuint buffer, std::vector<T> const& data, GLen
 {
   buffer_data_request_scope const _req_scope(target, buffer);
 
-#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
   GLuint old = 0;
   gl.getIntegerv ( target == GL_ARRAY_BUFFER ? GL_ARRAY_BUFFER_BINDING
   : target == GL_DRAW_INDIRECT_BUFFER ? GL_DRAW_INDIRECT_BUFFER_BINDING
@@ -1098,11 +1162,6 @@ void OpenGL::context::bufferData(GLuint buffer, std::vector<T> const& data, GLen
   gl.bindBuffer(target, buffer);
   bufferData(target, sizeof(T) * data.size(), data.data(), usage);
   gl.bindBuffer(target, old);
-#else
-  gl.bindBuffer(target, buffer);
-  bufferData(target, sizeof(T) * data.size(), data.data(), usage);
-#endif
-
 }
 
 void OpenGL::context::bufferData (GLenum target, GLsizeiptr size, GLvoid const* data, GLenum usage)
@@ -1187,8 +1246,8 @@ template<GLenum target>
 void OpenGL::context::bufferSubData (GLuint buffer, GLintptr offset, GLsizeiptr size, GLvoid const* data)
 {
   buffer_data_request_scope const _req_scope(target, buffer);
-#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
-  GLuint old;
+
+  GLuint old = 0;
   gl.getIntegerv ( target == GL_ARRAY_BUFFER ? GL_ARRAY_BUFFER_BINDING
   : target == GL_DRAW_INDIRECT_BUFFER ? GL_DRAW_INDIRECT_BUFFER_BINDING
   : target == GL_ELEMENT_ARRAY_BUFFER ? GL_ELEMENT_ARRAY_BUFFER_BINDING
@@ -1202,18 +1261,13 @@ void OpenGL::context::bufferSubData (GLuint buffer, GLintptr offset, GLsizeiptr 
   gl.bindBuffer(target, buffer);
   bufferSubData(target, offset, size, data);
   gl.bindBuffer(target, old);
-
-#else
-  gl.bindBuffer (target, buffer);
-  bufferSubData (target, offset, size, data);
-#endif
 }
 
 template<GLenum target, typename T>
 void OpenGL::context::bufferSubData(GLuint buffer, GLintptr offset, std::vector<T> const& data)
 {
   buffer_data_request_scope const _req_scope(target, buffer);
-#ifndef NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS
+
   GLuint old = 0;
   gl.getIntegerv ( target == GL_ARRAY_BUFFER ? GL_ARRAY_BUFFER_BINDING
                    : target == GL_DRAW_INDIRECT_BUFFER ? GL_DRAW_INDIRECT_BUFFER_BINDING
@@ -1228,10 +1282,6 @@ void OpenGL::context::bufferSubData(GLuint buffer, GLintptr offset, std::vector<
   gl.bindBuffer(target, buffer);
   bufferSubData(target, offset, sizeof(T) * data.size(), data.data());
   gl.bindBuffer(target, old);
-#else
-  gl.bindBuffer (target, buffer);
-  bufferSubData(target, offset, sizeof(T) * data.size(), data.data());
-#endif
 }
 
 template void OpenGL::context::bufferData<GL_ARRAY_BUFFER, float>(GLuint buffer, std::vector<float> const& data, GLenum usage);

@@ -41,6 +41,12 @@ void Brush::setHardness(float hardness)
   updateFalloffBand();
 }
 
+void Brush::setFalloffOpacity(bool enabled, float opacity)
+{
+  _falloff_opacity_enabled = enabled;
+  _falloff_opacity = std::clamp(opacity, 0.f, 255.f);
+}
+
 float Brush::getInnerRadius() const
 {
   return _inner_radius;
@@ -78,4 +84,59 @@ float Brush::getValue(float dist) const
   }
 
   return 1.f - (dist - _inner_radius) / falloff_band;
+}
+
+BrushPaintSample Brush::samplePaint(float dist, float inner_strength, float pressure) const
+{
+  BrushPaintSample sample;
+  sample.target = inner_strength;
+  sample.apply = 0.f;
+  sample.additive = false;
+
+  if (dist > _outer_radius)
+  {
+    return sample;
+  }
+
+  // Inner radius 0: original texture brush — pressure * linear falloff from
+  // center to outer edge. Hard disk / falloff-opacity only apply when inner > 0.
+  if (_inner_radius <= k_radius_epsilon)
+  {
+    if (_outer_radius <= k_radius_epsilon)
+    {
+      sample.apply = pressure;
+      return sample;
+    }
+    sample.apply = pressure * (1.f - dist / _outer_radius);
+    return sample;
+  }
+
+  sample.additive = _falloff_opacity_enabled;
+
+  if (dist <= _inner_radius)
+  {
+    sample.apply = 1.f;
+    return sample;
+  }
+
+  float const falloff_band = _outer_radius - _inner_radius;
+  if (falloff_band <= k_radius_epsilon)
+  {
+    sample.apply = 1.f;
+    return sample;
+  }
+
+  float const t = (dist - _inner_radius) / falloff_band;
+
+  if (_falloff_opacity_enabled)
+  {
+    sample.target = inner_strength + (_falloff_opacity - inner_strength) * t;
+    sample.apply = pressure;
+  }
+  else
+  {
+    sample.apply = pressure * (1.f - t);
+  }
+
+  return sample;
 }

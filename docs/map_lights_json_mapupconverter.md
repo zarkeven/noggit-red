@@ -1,6 +1,6 @@
 # Map lights JSON — MapUpconverter upstream follow-up
 
-Noggit Yellow writes `{map}_lights.json` beside the WotLK map folder:
+Noggit Slop writes `{map}_lights.json` beside the WotLK map folder:
 
 ```
 {project}/World/Maps/{map}/{map}_lights.json
@@ -36,7 +36,7 @@ See `src/noggit/map_lights/MapLightsManifest.hpp` and a saved `{map}_lights.json
 
 Key fields:
 
-- `position_disk` — absolute server/GPS coords (same as retail `_lgt` MPL3/MSLT `.gps`)
+- `position_disk` — absolute **server/GPS** coords (same as retail `_lgt.wdt` / MapUpconverter `LightWDT`; Noggit converts to client/Y-up for editing via `math::to_client`)
 - `adt_light_caps[].ngpl_cap_encoded` — `0` = WoW default 104; `1..255` = explicit per-ADT cap written to `NGPL`
 
 ## Noggit injection (today)

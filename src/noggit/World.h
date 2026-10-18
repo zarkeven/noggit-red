@@ -6,6 +6,7 @@
 #include <noggit/Selection.h>
 #include <noggit/map_horizon.h>
 #include <noggit/map_index.hpp>
+#include <noggit/TileIndex.hpp>
 #include <noggit/world_tile_update_queue.hpp>
 #include <noggit/world_model_instances_storage.hpp>
 #include <noggit/ContextObject.hpp>
@@ -40,7 +41,6 @@ namespace BlizzardDatabaseLib::Structures
   struct BlizzardDatabaseRow;
 }
 
-struct TileIndex;
 struct flatten_mode;
 
 class Model;
@@ -208,6 +208,7 @@ protected:
 public:
 
   Noggit::Rendering::WorldRender* renderer();
+  [[nodiscard]] Noggit::NoggitRenderContext renderContext() const { return _context; }
 
   [[nodiscard]] Noggit::Ui::Tools::ChunkManipulator::ChunkClipboard* chunkClipboard() const noexcept
   {
@@ -356,11 +357,15 @@ public:
   void stampShader(glm::vec3 const& pos, glm::vec4 const& color, float change, float radius, bool editMode, QImage* img, bool paint, bool use_image_colors);
   void replaceShader(glm::vec3 const& pos, glm::vec4 const& color, float radius, QImage* img, bool use_image_mask, bool use_image_colors);
   glm::vec3 pickShaderColor(glm::vec3 const& pos);
+  //! Nearest terrain vertex inside \a radius (XZ), matching MCCV Alt visualization balls.
+  glm::vec3 pickNearestShaderColor(glm::vec3 const& pos, float radius);
   void flattenTerrain(glm::vec3 const& pos, float remain, float radius, int BrushType, flatten_mode const& mode, const glm::vec3& origin, math::degrees angle, math::degrees orientation,
                         Noggit::BrushFalloffCurve const* radial_falloff = nullptr);
   void flattenTerrainFast(glm::vec3 const& pos, float remain, float radius, int BrushType, flatten_mode const& mode, const glm::vec3& origin, math::degrees angle, math::degrees orientation,
                           Noggit::BrushFalloffCurve const* radial_falloff = nullptr);
-  void applyTerrainRamp(glm::vec3 const& A, glm::vec3 const& B, float radius, float cap_len, float blend_strength);
+  //! \a record_undo registers vertex undo when an action is open. Live ramp preview passes false.
+  void applyTerrainRamp(glm::vec3 const& A, glm::vec3 const& B, float radius, float cap_len, float blend_strength,
+                        bool record_undo = true);
   std::vector<std::pair<SceneObject*, float>> getObjectsGroundDistance(glm::vec3 const& pos, float radius, bool iter_wmos_, bool iter_m2s);
   void blurTerrain(glm::vec3 const& pos, float remain, float radius, int BrushType, flatten_mode const& mode,
                    Noggit::BrushFalloffCurve const* radial_falloff = nullptr);
@@ -403,6 +408,32 @@ public:
   void importADTWatermap(glm::vec3 const& pos, QImage const& image, float min_height, float max_height, unsigned mode, bool tiledEdges);
   void importADTVertexColorMap(glm::vec3 const& pos, int mode, bool tiledEdges);
   void importADTVertexColorMap(glm::vec3 const& pos, QImage const& image, int mode, bool tiledEdges);
+
+  enum class ImportMapKind : std::uint8_t
+  {
+    Height = 0,
+    VertexColor = 1,
+    Alphamap = 2,
+  };
+
+  struct ImportMapPasteResult
+  {
+    int applied_tiles = 0;
+    int skipped_tiles = 0;
+  };
+
+  //! Paste a 128-px-per-ADT image onto a tile rectangle. Image should be tiles_x*128 by tiles_z*128.
+  ImportMapPasteResult pasteImportImageOnTiles ( TileIndex origin
+                                               , int tiles_x
+                                               , int tiles_z
+                                               , QImage const& image
+                                               , ImportMapKind kind
+                                               , float min_height
+                                               , float max_height
+                                               , int mode
+                                               , unsigned alpha_layer
+                                               , bool alpha_cleanup
+                                               );
 
   void importAllADTsAlphamaps(QProgressDialog* progress_dialog);
   void importAllADTsHeightmaps(QProgressDialog* progress_dialog, float min_height, float max_height, unsigned mode, bool tiledEdges);

@@ -2,6 +2,7 @@
 
 #include <noggit/ModernLightTables.hpp>
 #include <noggit/ModernLightDb2Loader.hpp>
+#include <noggit/map_lights/LightTableSchema.hpp>
 #include <noggit/DBC.h>
 #include <noggit/Log.h>
 #include <noggit/MapHeaders.h>
@@ -30,20 +31,24 @@
 
 namespace
 {
-  glm::vec3 color_from_bgr_int(int col)
-  {
-    return glm::vec3(((col & 0xff0000) >> 16) / 255.f
-                   , ((col & 0x00ff00) >> 8) / 255.f
-                   , (col & 0x0000ff) / 255.f);
-  }
-
   int field_index(std::vector<QString> const& header, char const* name)
   {
+    if (!name)
+      return -1;
     QString const key = QString::fromUtf8(name);
     for (int i = 0; i < header.size(); ++i)
     {
       if (header[i].compare(key, Qt::CaseInsensitive) == 0)
         return i;
+    }
+    if (char const* alias = Noggit::LightTables::csv_field_alias(name))
+    {
+      QString const alias_key = QString::fromUtf8(alias);
+      for (int i = 0; i < header.size(); ++i)
+      {
+        if (header[i].compare(alias_key, Qt::CaseInsensitive) == 0)
+          return i;
+      }
     }
     return -1;
   }
@@ -65,6 +70,73 @@ namespace
     int v = fields[idx].toInt(&ok);
     return ok ? v : def;
   }
+
+  //! Adapts one CSV line to the shared light-table field mapping. The bundled CSVs are
+  //! WoWDBDefs exports, so their headers already use the DB2 column names with array
+  //! fields flattened to `Name_0`, `Name_1`, ...
+  class CsvFieldSource : public Noggit::LightTables::FieldSource
+  {
+  public:
+    CsvFieldSource(std::vector<QString> const& header, QStringList const& fields)
+      : _header(header)
+      , _fields(fields)
+    {
+    }
+
+    [[nodiscard]] bool has(char const* column) const override
+    {
+      return field_index(_header, column) >= 0;
+    }
+
+    [[nodiscard]] int get_int(char const* column, int fallback) const override
+    {
+      return field_int(_fields, field_index(_header, column), fallback);
+    }
+
+    [[nodiscard]] float get_float(char const* column, float fallback) const override
+    {
+      return field_float(_fields, field_index(_header, column), fallback);
+    }
+
+    [[nodiscard]] std::string get_string(char const* column) const override
+    {
+      int const idx = field_index(_header, column);
+      return idx >= 0 && idx < _fields.size() ? _fields[idx].trimmed().toStdString() : std::string();
+    }
+
+    [[nodiscard]] int get_int_at(char const* column, std::size_t index, int fallback) const override
+    {
+      return field_int(_fields, indexed_field(column, index), fallback);
+    }
+
+    [[nodiscard]] float get_float_at(char const* column, std::size_t index, float fallback) const override
+    {
+      return field_float(_fields, indexed_field(column, index), fallback);
+    }
+
+  private:
+    [[nodiscard]] int indexed_field(char const* column, std::size_t index) const
+    {
+      std::string const flattened = std::string(column) + "_" + std::to_string(index);
+      int idx = field_index(_header, flattened.c_str());
+      if (idx >= 0)
+        return idx;
+      if (char const* alias = Noggit::LightTables::csv_field_alias(column))
+      {
+        std::string const alias_flat = std::string(alias) + "_" + std::to_string(index);
+        QString const alias_key = QString::fromUtf8(alias_flat.c_str());
+        for (int i = 0; i < _header.size(); ++i)
+        {
+          if (_header[i].compare(alias_key, Qt::CaseInsensitive) == 0)
+            return i;
+        }
+      }
+      return index == 0 ? field_index(_header, column) : -1;
+    }
+
+    std::vector<QString> const& _header;
+    QStringList const& _fields;
+  };
 }
 
 bool noggit_modern_features_enabled()
@@ -197,40 +269,22 @@ void ModernLightTables::load_from_csv()
   };
 
   load_table("LightParams.csv", [&](std::vector<QString> const& header, QStringList const& fields) {
-    int const id = field_int(fields, field_index(header, "ID"));
-    if (id <= 0)
+    auto rec = Noggit::LightTables::read_param(CsvFieldSource(header, fields));
+    if (rec.id <= 0)
       return;
-    ModernLightParamRecord rec;
-    rec.id = id;
-    rec.highlight_sky = field_int(fields, field_index(header, "HighlightSky")) != 0;
-    rec.river_shallow_alpha = field_float(fields, field_index(header, "WaterShallowAlpha"), 0.5f);
-    rec.river_deep_alpha = field_float(fields, field_index(header, "WaterDeepAlpha"), 1.f);
-    rec.ocean_shallow_alpha = field_float(fields, field_index(header, "OceanShallowAlpha"), 0.75f);
-    rec.ocean_deep_alpha = field_float(fields, field_index(header, "OceanDeepAlpha"), 1.f);
-    rec.glow = field_float(fields, field_index(header, "Glow"), 0.5f);
-    rec.skybox_id = field_int(fields, field_index(header, "LightSkyboxID"));
-    rec.skybox_flags = field_int(fields, field_index(header, "Flags"));
-    _params[static_cast<unsigned>(id)] = std::move(rec);
+    _params[static_cast<unsigned>(rec.id)] = std::move(rec);
   });
 
   load_table("LightSkybox.csv", [&](std::vector<QString> const& header, QStringList const& fields) {
-    int const id = field_int(fields, field_index(header, "ID"));
-    if (id <= 0)
+    auto rec = Noggit::LightTables::read_skybox(CsvFieldSource(header, fields));
+    if (rec.id <= 0)
       return;
-    ModernLightSkyboxRecord rec;
-    rec.id = id;
-    int const name_idx = field_index(header, "Name");
-    rec.name = (name_idx >= 0 && name_idx < fields.size())
-      ? fields[name_idx].trimmed().toStdString()
-      : std::string();
-    rec.flags = field_int(fields, field_index(header, "Flags"));
-    rec.file_data_id = field_int(fields, field_index(header, "SkyboxFileDataID"));
-    rec.celestial_file_data_id = field_int(fields, field_index(header, "CelestialSkyboxFileDataID"));
-    _skyboxes[static_cast<unsigned>(id)] = std::move(rec);
+    _skyboxes[static_cast<unsigned>(rec.id)] = std::move(rec);
   });
 
   load_table("LightData.csv", [&](std::vector<QString> const& header, QStringList const& fields) {
-    int const param_id = field_int(fields, field_index(header, "LightParamID"));
+    CsvFieldSource const source(header, fields);
+    int const param_id = source.get_int(Noggit::LightTables::columns::light_param_id, 0);
     if (param_id <= 0)
       return;
 
@@ -242,49 +296,7 @@ void ModernLightTables::load_from_csv()
       it = _params.emplace(static_cast<unsigned>(param_id), std::move(rec)).first;
     }
 
-    LightDataKeyframe kf;
-    kf.time = field_int(fields, field_index(header, "Time"));
-    kf.colors[LIGHT_GLOBAL_DIFFUSE] = color_from_bgr_int(field_int(fields, field_index(header, "DirectColor")));
-    kf.colors[LIGHT_GLOBAL_AMBIENT] = color_from_bgr_int(field_int(fields, field_index(header, "AmbientColor")));
-    kf.colors[SKY_COLOR_TOP] = color_from_bgr_int(field_int(fields, field_index(header, "SkyTopColor")));
-    kf.colors[SKY_COLOR_MIDDLE] = color_from_bgr_int(field_int(fields, field_index(header, "SkyMiddleColor")));
-    kf.colors[SKY_COLOR_BAND1] = color_from_bgr_int(field_int(fields, field_index(header, "SkyBand1Color")));
-    kf.colors[SKY_COLOR_BAND2] = color_from_bgr_int(field_int(fields, field_index(header, "SkyBand2Color")));
-    kf.colors[SKY_COLOR_SMOG] = color_from_bgr_int(field_int(fields, field_index(header, "SkySmogColor")));
-    kf.colors[SKY_FOG_COLOR] = color_from_bgr_int(field_int(fields, field_index(header, "SkyFogColor")));
-    kf.colors[SUN_COLOR] = color_from_bgr_int(field_int(fields, field_index(header, "SunColor")));
-    kf.colors[SUN_CLOUD_COLOR] = color_from_bgr_int(field_int(fields, field_index(header, "CloudSunColor")));
-    kf.colors[CLOUD_EMISSIVE_COLOR] = color_from_bgr_int(field_int(fields, field_index(header, "CloudEmissiveColor")));
-    kf.colors[CLOUD_LAYER1_AMBIENT_COLOR] = color_from_bgr_int(field_int(fields, field_index(header, "CloudLayer1AmbientColor")));
-    kf.colors[CLOUD_LAYER2_AMBIENT_COLOR] = color_from_bgr_int(field_int(fields, field_index(header, "CloudLayer2AmbientColor")));
-    kf.colors[OCEAN_COLOR_LIGHT] = color_from_bgr_int(field_int(fields, field_index(header, "OceanCloseColor")));
-    kf.colors[OCEAN_COLOR_DARK] = color_from_bgr_int(field_int(fields, field_index(header, "OceanFarColor")));
-    kf.colors[RIVER_COLOR_LIGHT] = color_from_bgr_int(field_int(fields, field_index(header, "RiverCloseColor")));
-    kf.colors[RIVER_COLOR_DARK] = color_from_bgr_int(field_int(fields, field_index(header, "RiverFarColor")));
-    kf.colors[SHADOW_OPACITY] = color_from_bgr_int(field_int(fields, field_index(header, "ShadowOpacity")));
-
-    kf.fog_end = field_float(fields, field_index(header, "FogEnd"), 6500.f);
-    kf.fog_scaler = field_float(fields, field_index(header, "FogScaler"), 0.1f);
-    kf.fog_density = field_float(fields, field_index(header, "FogDensity"));
-    kf.fog_height = field_float(fields, field_index(header, "FogHeight"));
-    kf.fog_height_scaler = field_float(fields, field_index(header, "FogHeightScaler"));
-    kf.fog_height_density = field_float(fields, field_index(header, "FogHeightDensity"));
-    kf.end_fog_color = color_from_bgr_int(field_int(fields, field_index(header, "EndFogColor")));
-    kf.end_fog_color_distance = field_float(fields, field_index(header, "EndFogColorDistance"));
-    kf.sun_fog_color = color_from_bgr_int(field_int(fields, field_index(header, "SunFogColor")));
-    kf.sun_fog_strength = field_float(fields, field_index(header, "SunFogStrength"), 1.f);
-    kf.fog_height_color = color_from_bgr_int(field_int(fields, field_index(header, "FogHeightColor")));
-    kf.fog_height_coeff[0] = field_float(fields, field_index(header, "FogHeightCoefficients_0"));
-    kf.fog_height_coeff[1] = field_float(fields, field_index(header, "FogHeightCoefficients_1"));
-    kf.fog_height_coeff[2] = field_float(fields, field_index(header, "FogHeightCoefficients_2"));
-    kf.fog_height_coeff[3] = field_float(fields, field_index(header, "FogHeightCoefficients_3"));
-    kf.main_fog_coeff[0] = field_float(fields, field_index(header, "MainFogCoefficients_0"));
-    kf.main_fog_coeff[1] = field_float(fields, field_index(header, "MainFogCoefficients_1"));
-    kf.main_fog_coeff[2] = field_float(fields, field_index(header, "MainFogCoefficients_2"));
-    kf.main_fog_coeff[3] = field_float(fields, field_index(header, "MainFogCoefficients_3"));
-    kf.cloud_density = field_float(fields, field_index(header, "CloudDensity"), 1.f);
-
-    it->second.keyframes.push_back(kf);
+    it->second.keyframes.push_back(Noggit::LightTables::read_keyframe(source));
   });
 
   for (auto& pair : _params)
@@ -296,38 +308,26 @@ void ModernLightTables::load_from_csv()
   }
 
   load_table("Light.csv", [&](std::vector<QString> const& header, QStringList const& fields) {
-    ModernLightRecord rec;
-    rec.id = field_int(fields, field_index(header, "ID"));
-    rec.map_id = field_int(fields, field_index(header, "ContinentID"));
+    auto rec = Noggit::LightTables::read_light(CsvFieldSource(header, fields));
     if (rec.id <= 0)
       return;
-
-    // Light.csv GameCoords are yard-scale server/GPS (not classic Light.dbc *36).
-    rec.pos = math::to_client(field_float(fields, field_index(header, "GameCoords_0"))
-                            , field_float(fields, field_index(header, "GameCoords_1"))
-                            , field_float(fields, field_index(header, "GameCoords_2")));
-    rec.r1 = field_float(fields, field_index(header, "GameFalloffStart"));
-    rec.r2 = field_float(fields, field_index(header, "GameFalloffEnd"));
-
-    for (int i = 0; i < NUM_SkyParamsNames; ++i)
-    {
-      std::string col = "LightParamsID_" + std::to_string(i);
-      rec.sky_params[i] = static_cast<unsigned>(field_int(fields, field_index(header, col.c_str())));
-    }
-    _lights.push_back(rec);
+    _lights.push_back(std::move(rec));
   });
 
   load_table("ZoneLight.csv", [&](std::vector<QString> const& header, QStringList const& fields) {
+    namespace columns = Noggit::LightTables::columns;
+    CsvFieldSource const source(header, fields);
+
     ZoneLight zl;
-    zl.id = static_cast<unsigned>(field_int(fields, field_index(header, "ID")));
-    zl.name = field_index(header, "Name") >= 0 && field_index(header, "Name") < fields.size()
-      ? fields[field_index(header, "Name")].toStdString()
-      : std::string();
-    int const map_id = field_int(fields, field_index(header, "MapID"));
-    zl.lightId = static_cast<unsigned>(field_int(fields, field_index(header, "LightID")));
+    zl.id = static_cast<unsigned>(source.get_int(columns::id, 0));
     if (zl.id == 0)
       return;
-    (void)map_id;
+
+    zl.name = source.get_string(columns::name);
+    zl.mapId = static_cast<unsigned>(source.get_int(columns::map_id, 0));
+    zl.lightId = static_cast<unsigned>(source.get_int(columns::light_id, 0));
+    zl.zMin = source.get_float(columns::z_min, zl.zMin);
+    zl.zMax = source.get_float(columns::z_max, zl.zMax);
     _zone_lights.push_back(zl);
   });
 
@@ -413,8 +413,7 @@ void ModernLightTables::fill_zone_lights(unsigned map_id, std::vector<ZoneLight>
 {
   for (auto const& zl : _zone_lights)
   {
-    (void)map_id;
-    if (zl.points.size() >= 3)
+    if (zl.mapId == map_id && zl.points.size() >= 3)
       out.push_back(zl);
   }
 }

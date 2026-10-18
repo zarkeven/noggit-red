@@ -60,6 +60,7 @@ namespace Noggit
         void fill(BlizzardDatabaseLib::Structures::BlizzardDatabaseRow& record, std::string columnName);
         void clear();
         void toRecord(DBCFile::Record& record, size_t field);
+        void toRow(BlizzardDatabaseLib::Structures::BlizzardDatabaseRow& record, std::string const& columnName);
         void setDefaultLocValue(const std::string& text);
 
       private:

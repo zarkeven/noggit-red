@@ -7,6 +7,8 @@
 #include <QMainWindow>
 #include <QMap>
 
+class QShowEvent;
+
 namespace Ui
 {
   class AssetBrowser;
@@ -80,11 +82,14 @@ namespace Noggit
       NoggitExpendableFilterProxyModel* _sort_model;
       PreviewRenderer* _preview_renderer;
       bool _is_initializing = true;
+      bool _suppress_preview_on_expand = false;
+      bool _model_populated = false;
       QRegularExpression _wmo_group_and_lod_regex;
       MapView* _map_view;
       std::string _selected_path;
 
       void updateModelData();
+      void applySearch();
       void recurseDirectory(Model::TreeManager& tree_mgr, const QString& s_dir, const QString& project_dir);
       bool validateBrowseMode(const QString& wow_file_path);
 
@@ -104,6 +109,7 @@ namespace Noggit
 
     protected:
       void keyPressEvent(QKeyEvent* event) override;
+      void showEvent(QShowEvent* event) override;
 
       void setupConnectsCommon();
 

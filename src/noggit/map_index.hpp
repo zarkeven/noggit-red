@@ -8,9 +8,13 @@
 #include <noggit/TileIndex.hpp>
 #include <noggit/ContextObject.hpp>
 
+#include <Listfile.hpp>
+
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <vector>
 
 
 enum class uid_fix_status
@@ -32,6 +36,7 @@ private:
   uint32_t flags;
   std::unique_ptr<MapTile> tile;
   bool onDisc;
+  uint32_t minimap_texture_fdid;
 
   MapTileEntry();
 
@@ -165,11 +170,14 @@ public:
   void setChanged(const TileIndex& tile);
   void setChanged(MapTile* tile);
 
-  //! Marks the WDT and ADTs that contain point/spot lights for the next save (_lgt.wdt + MPHD.lgtFileDataID).
+  //! Marks lights dirty for the next save (_lgt.wdt + JSON). Does not dirty every light-bearing ADT.
   void markPointLightsDirty();
 
   //! Write `{map}_lights.json` and `_lgt.wdt` immediately (used by point-light auto-save).
   bool savePointLights(World* world);
+
+  //! True if dirty loaded ADTs or unsaved light edits need a live-preview flush.
+  bool hasLivePreviewWork() const;
 
   void unsetChanged(const TileIndex& tile);
   void setFlag(bool to, glm::vec3 const& pos, uint32_t flag);
@@ -177,6 +185,8 @@ public:
 
   void saveTile(const TileIndex& tile, World*, bool save_unloaded = false);
   void saveChanged (World*, bool save_unloaded = false);
+  //! Dirty ADTs plus lights JSON/_lgt when lights changed. Skips WDT, UID, horizon, git.
+  int saveChangedForLivePreview(World* world);
   void reloadTile(const TileIndex& tile);
   void unloadTiles(const TileIndex& tile);  // unloads all tiles more then x adts away from given
   void unloadTile(const TileIndex& tile);  // unload given tile
@@ -227,6 +237,15 @@ public:
   void loadMinimapMD5translate();
   void saveMinimapMD5translate();
 
+  //! Resolve the client/project minimap BLP for one ADT, if it exists.
+  //! Order: WDT MAID FileDataID, md5translate.trs, then Noggit MinimapCreator path.
+  std::optional<BlizzardArchive::Listfile::FileKey> minimapTileKey(TileIndex const& tile) const;
+
+  //! True if any existing ADT already has a resolvable minimap BLP.
+  bool hasAnyMinimap() const;
+  std::vector<TileIndex> existingTiles() const;
+  std::vector<TileIndex> unsavedTiles() const;
+
 private:
 	uint32_t getHighestGUIDFromFile(const std::string& pFilename) const;
 
@@ -242,6 +261,7 @@ public:
 public:
   // reloadable settings
   void setLoadingRadius(int value);
+  [[nodiscard]] int loadingRadius() const { return _loading_radius; }
 
   void setUnloadDistance(int value);
 
@@ -258,6 +278,7 @@ private:
   bool mBigAlpha;
   bool mHasAGlobalWMO;
   bool changed;
+  bool _lights_dirty = false;
 
   bool _sort_models_by_size_class;
 

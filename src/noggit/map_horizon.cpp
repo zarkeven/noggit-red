@@ -6,13 +6,28 @@
 #include <noggit/Log.h>
 #include <noggit/map_index.hpp>
 #include <noggit/MapChunk.h>
+#include <noggit/MapHeaders.h>
 #include <noggit/MapTile.h>
+#include <noggit/Misc.h>
+#include <noggit/TextureManager.h>
 #include <noggit/World.h>
+#include <noggit/rendering/LodAdtRender.hpp>
+
+#include <ClientData.hpp>
 
 #include <opengl/context.hpp>
 #include <opengl/context.inl>
 
+#include <util/sExtendableArray.hpp>
+
+#include <QColor>
+#include <QPainter>
+#include <QRect>
+
+#include <algorithm>
 #include <bitset>
+#include <cmath>
+#include <cstring>
 #include <sstream>
 
 struct color
@@ -94,7 +109,19 @@ static inline uint32_t color_for_height (int16_t height)
 namespace Noggit
 {
 
+namespace
+{
+  constexpr int kQtMinimapPixelsPerTile = 32;
+
+  int qt_minimap_tile_px(QImage const& image)
+  {
+    int const width = image.width();
+    return width >= 64 ? width / 64 : kQtMinimapPixelsPerTile;
+  }
+}
+
 map_horizon::map_horizon(const std::string& basename, const MapIndex * const index)
+  : _index(index)
 {
   std::stringstream filename;
   filename << "World\\Maps\\" << basename << "\\" << basename << ".wdl";
@@ -224,8 +251,17 @@ map_horizon::map_horizon(const std::string& basename, const MapIndex * const ind
   set_minimap(index);
 }
 
-void map_horizon::update_minimap_tile(int y, int x, bool has_data = false )
+void map_horizon::update_minimap_tile(int y, int x, bool has_data)
 {
+    if (_qt_minimap.isNull() || _qt_minimap.width() < 64)
+    {
+        return;
+    }
+
+    int const px = qt_minimap_tile_px(_qt_minimap);
+    int const scale = std::max(1, px / 16);
+    QRect const tile_rect(x * px, y * px, px, px);
+
     if (_tiles[y][x])
     {
         //! \todo There also is a second heightmap appended which has additional 16*16 pixels.
@@ -236,29 +272,62 @@ void map_horizon::update_minimap_tile(int y, int x, bool has_data = false )
             for (int i(0); i < 16; ++i)
             {
                 //! \todo R and B are inverted here
-                _qt_minimap.setPixel(x * 16 + i, y * 16 + j, color_for_height(_tiles[y][x]->height_17[j][i]));
+                uint32_t const c = color_for_height(_tiles[y][x]->height_17[j][i]);
+                int const sx = x * px + i * scale;
+                int const sy = y * px + j * scale;
+                for (int dy = 0; dy < scale; ++dy)
+                {
+                    for (int dx = 0; dx < scale; ++dx)
+                    {
+                        _qt_minimap.setPixel(sx + dx, sy + dy, c);
+                    }
+                }
             }
         }
     }
     // the adt exist but there's no data in the wdl
     else if (has_data)
     {
-        for (int j(0); j < 16; ++j)
-        {
-            for (int i(0); i < 16; ++i)
-            {
-                _qt_minimap.setPixel(x * 16 + i, y * 16 + j, color(200, 100, 25));
-            }
-        }
+        QPainter painter(&_qt_minimap);
+        painter.fillRect(tile_rect, QColor(200, 100, 25));
     }
+
+    if (!has_data || !_index)
+    {
+        return;
+    }
+
+    auto const key = _index->minimapTileKey(TileIndex(x, y));
+    if (!key)
+    {
+        return;
+    }
+
+    QImage const blp = Noggit::decode_blp_to_qimage(*key);
+    if (blp.isNull())
+    {
+        return;
+    }
+
+    QPainter painter(&_qt_minimap);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.drawImage(tile_rect, blp);
 }
 
 void map_horizon::set_minimap(const MapIndex* const index, bool set_empty)
 {
-    _qt_minimap = QImage(16 * 64, 16 * 64, QImage::Format_ARGB32);
+    if (index)
+    {
+        _index = index;
+    }
+
+    _qt_minimap = QImage(kQtMinimapPixelsPerTile * 64, kQtMinimapPixelsPerTile * 64, QImage::Format_ARGB32);
     _qt_minimap.fill(Qt::transparent);
 
     if (set_empty)
+        return;
+
+    if (!index)
         return;
 
     for (int y(0); y < 64; ++y)
@@ -273,14 +342,16 @@ void map_horizon::set_minimap(const MapIndex* const index, bool set_empty)
 void map_horizon::remove_horizon_tile(int y, int x)
 {
     _tiles[y][x].reset();
+    _gpu_dirty = true;
 
-    for (int j(0); j < 16; ++j)
+    if (_qt_minimap.isNull() || _qt_minimap.width() < 64)
     {
-        for (int i(0); i < 16; ++i)
-        {
-            _qt_minimap.setPixel(x * 16 + i, y * 16 + j, color(255, 25, 25));
-        }
+        return;
     }
+
+    int const px = qt_minimap_tile_px(_qt_minimap);
+    QPainter painter(&_qt_minimap);
+    painter.fillRect(QRect(x * px, y * px, px, px), QColor(255, 25, 25));
 }
 
 Noggit::map_horizon_tile* map_horizon::get_horizon_tile(int y, int x)
@@ -288,8 +359,18 @@ Noggit::map_horizon_tile* map_horizon::get_horizon_tile(int y, int x)
     return _tiles[y][x].get();
 }
 
+bool map_horizon::take_gpu_dirty()
+{
+  bool const dirty = _gpu_dirty;
+  _gpu_dirty = false;
+  return dirty;
+}
+
 int16_t map_horizon::getWdlheight(MapTile* tile, float x, float y)
 {
+    if (!tile)
+        return 0;
+
     int cx = std::min(std::max(static_cast<int>(x / CHUNKSIZE), 0), 15);
     int cy = std::min(std::max(static_cast<int>(y / CHUNKSIZE), 0), 15);
 
@@ -298,23 +379,23 @@ int16_t map_horizon::getWdlheight(MapTile* tile, float x, float y)
 
     int row = static_cast<int>(y / (UNITSIZE * 0.5f) + 0.5f);
     int col = static_cast<int>((x - UNITSIZE * 0.5f * (row % 2)) / UNITSIZE + 0.5f);
-    bool inner = (row % 2) == 1;
 
-    if (row < 0 || col < 0 || row > 16 || col >(inner ? 8 : 9))
+    if ((row < 0) || (col < 0) || (row > 16) || (col > ((row % 2) ? 7 : 8)))
         return 0;
 
-    // truncate and clamp the float value
     auto chunk = tile->getChunk(cx, cy);
-    // float height = heights[cy * 16 + cx][17 * (row / 2) + (inner ? 9 : 0) + col];
     if (!chunk)
-        return 0.0f;
+        return 0;
 
-    float height = chunk->getHeightmap()[17 * (row / 2) + (inner ? 9 : 0) + col].y;
+    float height = chunk->getHeightmap()[17 * (row / 2) + ((row % 2) ? 9 : 0) + col].y;
     return std::min(std::max(static_cast<int16_t>(height), static_cast<int16_t>(SHRT_MIN)), static_cast<int16_t>(SHRT_MAX));
 }
 
 void map_horizon::update_horizon_tile(MapTile* mTile)
 {
+    if (!mTile)
+        return;
+
     auto tile_index = mTile->index;
 
     // calculate the heightmap as a short array
@@ -362,6 +443,7 @@ void map_horizon::update_horizon_tile(MapTile* mTile)
     }
 
     update_minimap_tile(tile_index.z, tile_index.x, true);
+    _gpu_dirty = true;
 }
 
 void map_horizon::save_wdl(World* world, bool regenerate)
@@ -385,26 +467,28 @@ void map_horizon::save_wdl(World* world, bool regenerate)
     curPos += 8 + 0x4;
     //  }
 
-    // MWMO
-    //  {
-    wdlFile.Extend(8);
-    SetChunkHeader(wdlFile, curPos, 'MWMO', 0);
-    curPos += 8;
-    //  }
+    // MWMO / MWID / MODF are pre-Legion WDL object silhouettes. Modern maps use
+    // MLDD/MLMD instead (filled in a later object-LOD pass); empty classic chunks
+    // are omitted so the client does not look for the old path.
+    bool const modern_wdl = [] {
+      auto* app = Noggit::Application::NoggitApplication::instance();
+      return app && app->hasClientData()
+          && app->clientData()->version() != BlizzardArchive::ClientVersion::WOTLK;
+    }();
+    if (!modern_wdl)
+    {
+      wdlFile.Extend(8);
+      SetChunkHeader(wdlFile, curPos, 'MWMO', 0);
+      curPos += 8;
 
-    // MWID
-    //  {
-    wdlFile.Extend(8);
-    SetChunkHeader(wdlFile, curPos, 'MWID', 0);
-    curPos += 8;
-    //  }
+      wdlFile.Extend(8);
+      SetChunkHeader(wdlFile, curPos, 'MWID', 0);
+      curPos += 8;
 
-    // TODO : MODF
-    //  {
-    wdlFile.Extend(8);
-    SetChunkHeader(wdlFile, curPos, 'MODF', 0);
-    curPos += 8;
-    //  }
+      wdlFile.Extend(8);
+      SetChunkHeader(wdlFile, curPos, 'MODF', 0);
+      curPos += 8;
+    }
 
     //uint32_t mare_offsets[64][64] = { 0 };
     // MAOF
@@ -445,19 +529,19 @@ void map_horizon::save_wdl(World* world, bool regenerate)
                     auto nloadedtiles = world->mapIndex.getNLoadedTiles();
 
                     if (mTile)
+                    {
                         mTile->wait_until_loaded();
-
-                    update_horizon_tile(mTile);
+                        update_horizon_tile(mTile);
+                    }
                     if (unload)
                         world->mapIndex.unloadTile(index);
 
-                    auto test = get_horizon_tile(y, x);
                     horizon_tile = get_horizon_tile(y, x);
                 }
                 if (!horizon_tile)
                 {
-                    return; // failed to generate data somehow
-                    LogError << "Failed to generate the WDL file." << std::endl;
+                    LogError << "Failed to generate WDL data for tile " << x << "," << y << std::endl;
+                    continue;
                 }
 
                 wdlFile.Insert(mareoffset, sizeof(Noggit::map_horizon_tile::height_17), reinterpret_cast<char*>(&horizon_tile->height_17));
@@ -487,6 +571,7 @@ void map_horizon::save_wdl(World* world, bool regenerate)
     f.close();
 
     set_minimap(&world->mapIndex);
+    _gpu_dirty = true;
 }
 
 map_horizon::minimap::minimap(const map_horizon& horizon)
@@ -534,6 +619,7 @@ map_horizon::render::render(const map_horizon& horizon)
         continue;
 
       _batches[y][x] = map_horizon_batch (static_cast<std::uint32_t>(vertices.size()), 17 * 17 + 16 * 16);
+      std::memcpy(_batches[y][x].holes, horizon._tiles[y][x]->holes, sizeof(_batches[y][x].holes));
 
       for (size_t j (0); j < 17; ++j)
       {
@@ -576,45 +662,50 @@ void map_horizon::render::draw( glm::mat4x4 const& model_view
                               , glm::mat4x4 const& projection
                               , MapIndex *index
                               , const glm::vec3& color
-                              , const float& cull_distance
                               , const math::frustum& frustum
                               , const glm::vec3& camera 
-                              , display_mode display
+                              , display_mode /*display*/
+                              , Noggit::Rendering::LodAdtRenderer const* lod_renderer
                               )
 {
   std::vector<uint32_t> indices;
 
-  const TileIndex current_index(camera);
-  const int lrr = 2;
-
-  for (size_t y (current_index.z - lrr); y <= current_index.z + lrr; ++y)
+  for (int y = 0; y < 64; ++y)
   {
-    for (size_t x (current_index.x - lrr); x < current_index.x + lrr; ++x)
+    for (int x = 0; x < 64; ++x)
     {
-      // x and y are unsigned so negative signed int value are positive and > 63
-      if (x > 63 || y > 63)
+      TileIndex const tile_index(static_cast<std::size_t>(x), static_cast<std::size_t>(y));
+      if (index && (index->tileLoaded(tile_index) || index->tileAwaitingLoading(tile_index)))
+      {
+        continue;
+      }
+      if (lod_renderer && lod_renderer->covers_tile(x, y))
       {
         continue;
       }
 
       map_horizon_batch const& batch = _batches[y][x];
-
       if (batch.vertex_count == 0)
-        continue;
-
-      for (int j (0); j < 16; ++j)
       {
-        for (int i (0); i < 16; ++i)
-        {
-          // do not draw over visible chunks
+        continue;
+      }
 
-          /* TODO: when this optimization is turned off, we end up with inconsistent rendering between chunks and horizon batches.
-           * Potentially it is caused by inconsistent coordinate space in visibility checking or chunk update system.
-          if (index->tileLoaded({y, x}) && index->getTile({y, x})->getChunk(j, i)->is_visible(cull_distance, frustum, camera, display))
+      float const tile_min_x = TILESIZE * static_cast<float>(x);
+      float const tile_min_z = TILESIZE * static_cast<float>(y);
+      glm::vec3 const center(tile_min_x + TILESIZE * 0.5f, camera.y, tile_min_z + TILESIZE * 0.5f);
+      if (!frustum.intersectsSphere(center, static_cast<float>(TILE_RADIUS)))
+      {
+        continue;
+      }
+
+      for (int j = 0; j < 16; ++j)
+      {
+        for (int i = 0; i < 16; ++i)
+        {
+          if ((batch.holes[j] >> i) & 1)
           {
-            //continue;
+            continue;
           }
-          */
 
           indices.push_back (inner_index (batch, j, i));
           indices.push_back (outer_index (batch, j, i));
@@ -634,6 +725,11 @@ void map_horizon::render::draw( glm::mat4x4 const& model_view
         }
       }
     }
+  }
+
+  if (indices.empty())
+  {
+    return;
   }
 
   if (_map_horizon_program)

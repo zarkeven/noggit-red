@@ -3,6 +3,7 @@
 #include <noggit/Log.h>
 #include <noggit/project/ApplicationProjectReader.h>
 #include <noggit/project/CurrentProject.hpp>
+#include <noggit/project/WowExportListfileDownload.hpp>
 #include <noggit/ui/FontAwesome.hpp>
 #include <noggit/ui/windows/noggitWindow/NoggitWindow.hpp>
 #include <noggit/ui/windows/projectCreation/NoggitProjectCreationDialog.h>
@@ -15,8 +16,10 @@
 
 #include <QFile>
 #include <QFileDialog>
+#include <QMessageBox>
 #include <QSettings>
 #include <QString>
+#include <QtGui/QCloseEvent>
 
 #include "ui_NoggitProjectSelectionWindow.h"
 
@@ -93,7 +96,7 @@ NoggitProjectSelectionWindow::NoggitProjectSelectionWindow(Noggit::Application::
             selected_project);
         _project_selection_page->showMaximized();
 
-        close();
+        closeForProjectLaunch();
         return;
       }
     }
@@ -204,7 +207,7 @@ NoggitProjectSelectionWindow::NoggitProjectSelectionWindow(Noggit::Application::
                          project_to_launch);
                      _project_selection_page->showMaximized();
 
-                     close();
+                     closeForProjectLaunch();
                    }
   );
 
@@ -225,7 +228,7 @@ NoggitProjectSelectionWindow::NoggitProjectSelectionWindow(Noggit::Application::
                          selected_project);
                          _project_selection_page->showMaximized();
 
-                     close();
+                     closeForProjectLaunch();
                    }
   );
 
@@ -332,6 +335,24 @@ void Noggit::Ui::Windows::NoggitProjectSelectionWindow::resetFavoriteProject()
     QSettings settings;
     settings.sync();
     settings.setValue("favorite_project", -1);
+}
+
+void NoggitProjectSelectionWindow::closeForProjectLaunch()
+{
+  _opening_project = true;
+  close();
+}
+
+void NoggitProjectSelectionWindow::closeEvent(QCloseEvent* event)
+{
+  if (!_opening_project
+      && !Noggit::Project::ListfileDownloadManager::instance().promptAbortIfExiting(this))
+  {
+    event->ignore();
+    return;
+  }
+
+  QMainWindow::closeEvent(event);
 }
 
 NoggitProjectSelectionWindow::~NoggitProjectSelectionWindow()

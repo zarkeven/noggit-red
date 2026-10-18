@@ -88,6 +88,8 @@ namespace OpenGL
     NOGGIT_FORCEINLINE void deleteTextures (GLuint, GLuint*);
     NOGGIT_FORCEINLINE void bindTexture (GLenum target, GLuint);
     NOGGIT_FORCEINLINE void texImage2D (GLenum target, GLint level, GLint internal_format, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, GLvoid const* data);
+    NOGGIT_FORCEINLINE void copyTexImage2D (GLenum target, GLint level, GLenum internal_format, GLint x, GLint y, GLsizei width, GLsizei height, GLint border);
+    NOGGIT_FORCEINLINE void copyTexSubImage2D (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height);
     NOGGIT_FORCEINLINE void texSubImage2D(GLenum target,
                                          GLint level,
                                          GLint xoffset,
@@ -204,6 +206,7 @@ namespace OpenGL
     NOGGIT_FORCEINLINE void uniform1i (GLint location, GLint value);
     NOGGIT_FORCEINLINE void uniform1f (GLint location, GLfloat value);
     NOGGIT_FORCEINLINE void uniform1iv (GLint location, GLsizei count, GLint const* value);
+    NOGGIT_FORCEINLINE void uniform1fv (GLint location, GLsizei count, GLfloat const* value);
     NOGGIT_FORCEINLINE void uniform2iv (GLint location, GLsizei count, GLint const* value);
     NOGGIT_FORCEINLINE void uniform2fv (GLint location, GLsizei count, GLfloat const* value);
     NOGGIT_FORCEINLINE void uniform3fv (GLint location, GLsizei count, GLfloat const* value);
@@ -218,8 +221,13 @@ namespace OpenGL
     NOGGIT_FORCEINLINE void polygonOffset (GLfloat factor, GLfloat units);
 
     NOGGIT_FORCEINLINE void genFramebuffers (GLsizei n, GLuint *ids);
+    NOGGIT_FORCEINLINE void deleteFramebuffers (GLsizei n, GLuint *ids);
     NOGGIT_FORCEINLINE void bindFramebuffer (GLenum target, GLuint framebuffer);
     NOGGIT_FORCEINLINE void framebufferTexture2D (GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
+    NOGGIT_FORCEINLINE void blitFramebuffer (GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
+                                             GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
+                                             GLbitfield mask, GLenum filter);
+    NOGGIT_FORCEINLINE void drawBuffer (GLenum buf);
 
     NOGGIT_FORCEINLINE void genRenderbuffers (GLsizei n, GLuint* renderbuffers);
     NOGGIT_FORCEINLINE void bindRenderbuffer (GLenum target, GLuint renderbuffer);

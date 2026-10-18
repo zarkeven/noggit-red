@@ -1,9 +1,11 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 
 #include <mysql/mysql.h>
+#include <noggit/Branding.hpp>
 #include <noggit/world.h>
 
 #include <QtCore/QSettings>
+#include <QtWidgets/QMessageBox>
 
 #include <driver.h>
 #include <prepared_statement.h>
@@ -83,8 +85,9 @@ namespace mysql
 	  {
 		  
 		  prompt.setIcon(QMessageBox::Warning);
-		  prompt.setText("Failed to load MySQL database, check your settings. \nIf you did not intend to use this feature, disable it in Noggit->settings->MySQL");
-		  prompt.setWindowTitle("Noggit Database Error");
+		  prompt.setText(QString("Failed to load MySQL database, check your settings. \nIf you did not intend to use this feature, disable it in %1->settings->MySQL")
+		                   .arg(QString::fromUtf8(Noggit::Branding::product_name)));
+		  prompt.setWindowTitle(QString("%1 Database Error").arg(QString::fromUtf8(Noggit::Branding::product_name)));
 		  // disable if connection is not valid
 		  // settings.value("project/mysql/enabled") = false;
 		  std::stringstream promptText;

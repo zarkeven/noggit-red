@@ -318,15 +318,6 @@ void ChunkWater::updateOpacityFromTerrain(MapChunk* chunk)
   update_layers();
 }
 
-void ChunkWater::update_underground_vertices_depth(MapChunk* chunk)
-{
-  for (liquid_layer& layer : _layers)
-  {
-    layer.update_underground_vertices_depth(chunk);
-  }
-}
-
-
 void ChunkWater::CropWater(MapChunk* chunkTerrain)
 {
   for (liquid_layer& layer : _layers)
@@ -469,6 +460,8 @@ void ChunkWater::paintLiquid( glm::vec3 const& pos
                             , float opacity_factor
                             )
 {
+  float const plane_y = lock ? origin.y : pos.y + 1.0f;
+
   if (override_liquid_id && !override_height)
   {
     bool layer_found = false;
@@ -484,7 +477,7 @@ void ChunkWater::paintLiquid( glm::vec3 const& pos
 
     if (!layer_found)
     {
-      liquid_layer layer(this, glm::vec3(xbase, 0.0f, zbase), pos.y, liquid_id);
+      liquid_layer layer(this, glm::vec3(xbase, 0.0f, zbase), plane_y, liquid_id);
       copy_height_to_layer(layer, pos, radius);
       _water_tile->tagUpdate();
       _layers.push_back(layer);
@@ -525,7 +518,7 @@ void ChunkWater::paintLiquid( glm::vec3 const& pos
   }
   else
   {
-    liquid_layer layer(this, glm::vec3(xbase, 0.0f, zbase), pos.y, liquid_id);
+    liquid_layer layer(this, glm::vec3(xbase, 0.0f, zbase), plane_y, liquid_id);
     layer.paintLiquid(pos, radius, true, angle, orientation, lock, origin, override_height, chunk, opacity_factor);
     _water_tile->tagUpdate();
     _layers.push_back(layer);

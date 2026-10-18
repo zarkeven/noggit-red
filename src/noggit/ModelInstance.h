@@ -121,6 +121,11 @@ public:
       , BlizzardArchive::ClientFile* f
       , Noggit::NoggitRenderContext context );
 
+  //! `modd_entry` is one 0x28-byte wowlib SMODoodadDef record.
+  explicit wmo_doodad_instance(BlizzardArchive::Listfile::FileKey const& file_key
+      , char const* modd_entry
+      , Noggit::NoggitRenderContext context );
+
   // titi : issue with those constructors: ModelInstance data is lost (scale, pos...)
   /**/
   wmo_doodad_instance(wmo_doodad_instance const& other);;

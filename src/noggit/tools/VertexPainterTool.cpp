@@ -138,7 +138,16 @@ namespace Noggit
             return;
         }
 
-        _shaderTool->pickColor(mapView()->getWorld(), mapView()->cursorPosition());
+        // While Alt visualization balls are shown, lock the sample to the nearest ball.
+        if (params.mod_alt_down)
+        {
+            _shaderTool->pickColor(mapView()->getWorld(), mapView()->cursorPosition(),
+                                   _shaderTool->brushRadius());
+        }
+        else
+        {
+            _shaderTool->pickColor(mapView()->getWorld(), mapView()->cursorPosition());
+        }
     }
 
     void VertexPainterTool::onMouseMove(MouseMoveParameters const& params)

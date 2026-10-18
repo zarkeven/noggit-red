@@ -28,6 +28,11 @@ class ModelInstance;
 class ParticleSystem;
 class RibbonEmitter;
 
+namespace Noggit::M2
+{
+  struct LoadedData;
+}
+
 namespace Noggit::Rendering
 {
   struct ModelRenderPass;
@@ -56,7 +61,7 @@ enum M2GlobalFlags
   // m2_flag_unk_0x4 = 0x4,
   m2_flag_use_texture_combiner_combos = 0x8,
   // m2_flag_unk_0x10 = 0x10
-  // TODO : MOP +
+  m2_flag_new_particle_record = 0x200, // wowlib GlobalFlags::NewParticleRecord (492-byte emitters)
 };
 
 glm::vec3 fixCoordSystem(glm::vec3 v);
@@ -96,11 +101,19 @@ public:
                  , int time
                  , int animtime
                  );
+
+  [[nodiscard]] bool is_billboarded() const
+  {
+    return flags.billboard
+      || flags.cylindrical_billboard_lock_x
+      || flags.cylindrical_billboard_lock_y
+      || flags.cylindrical_billboard_lock_z;
+  }
   Bone ( const BlizzardArchive::ClientFile& f,
          const ModelBoneDef &b,
          int *global,
-         const std::vector<std::unique_ptr<BlizzardArchive::ClientFile>>& animation_files
-       );
+         const Animation::M2AnimFileList& animation_files
+  );
 
 };
 
@@ -111,23 +124,26 @@ class TextureAnim {
   Animation::M2Value<glm::vec3> scale;
 
 public:
-  glm::mat4x4 mat;
+  glm::mat4x4 mat = glm::mat4x4(1.f);
 
   void calc(int anim, int time, int animtime);
-  TextureAnim(const BlizzardArchive::ClientFile& f, const ModelTexAnimDef &mta, int *global);
+  TextureAnim(const BlizzardArchive::ClientFile& f, const ModelTexAnimDef &mta, int *global
+              , Animation::M2AnimFileList const& animation_files = {});
 };
 
 struct ModelColor {
   Animation::M2Value<glm::vec3> color;
   Animation::M2Value<float, int16_t> opacity;
 
-  ModelColor(const BlizzardArchive::ClientFile& f, const ModelColorDef &mcd, int *global);
+  ModelColor(const BlizzardArchive::ClientFile& f, const ModelColorDef &mcd, int *global
+             , Animation::M2AnimFileList const& animation_files = {});
 };
 
 struct ModelTransparency {
   Animation::M2Value<float, int16_t> trans;
 
-  ModelTransparency(const BlizzardArchive::ClientFile& f, const ModelTransDef &mtd, int *global);
+  ModelTransparency(const BlizzardArchive::ClientFile& f, const ModelTransDef &mtd, int *global
+                    , Animation::M2AnimFileList const& animation_files = {});
 };
 
 
@@ -147,7 +163,8 @@ struct ModelLight {
   //Animation::M2Value<float> attStart,attEnd;
   //Animation::M2Value<bool> Enabled;
 
-  ModelLight(const BlizzardArchive::ClientFile&  f, const ModelLightDef &mld, int *global);
+  ModelLight(const BlizzardArchive::ClientFile&  f, const ModelLightDef &mld, int *global
+             , Animation::M2AnimFileList const& animation_files = {});
   void setup(int time, OpenGL::light l, int animtime);
 };
 
@@ -172,6 +189,10 @@ public:
 
   void finishLoading() override;
   void waitForChildrenLoaded() override;
+  void error_on_loading() override;
+
+  //! GL context must be current. Unloads GPU, clears CPU caches, then begin_reload().
+  void begin_overlay_reload();
 
   [[nodiscard]]
   bool is_hidden() const;
@@ -195,10 +216,20 @@ public:
   [[nodiscard]]
   Noggit::Rendering::ModelRender* renderer();
 
+  //! Texture-lookup table index → `_textures` slot (identity if lookup is empty/OOB).
+  uint16_t resolve_texture_lookup(uint16_t lookup_id) const;
+
   //! Refreshes bone matrices (and related animation state) for GPU skinning.
   void updateAnimationForRender (glm::mat4x4 const& model_view, int anim_id, int anim_time);
 
-  uint32_t get_anim_lenght(int16_t anim_id);
+  //! Re-solves and re-uploads bone matrices. Billboard aiming uses the view
+  //! matrix's camera axes, so every instance of a model can share one palette.
+  void updateBonesForPlacement(glm::mat4x4 const& model_view, int anim_time);
+
+  //! True if any bone has spherical or cylindrical billboard flags.
+  [[nodiscard]] bool has_billboard_bones() const { return _has_billboard_bones; }
+
+  uint32_t get_anim_lenght(int16_t anim_id) const;
 
   // only useful if model has multiple anims with varying bound sizes
   // probably never happens with world objects, but this should be more accurate than global bounds
@@ -222,6 +253,8 @@ public:
   std::map<std::size_t, scoped_blp_texture_reference> _replaceTextures;
   std::vector<int> _specialTextures;
   std::vector<bool> _useReplaceTextures;
+  //! wowlib M2Texture.flags per texture: 0x1 wrap X, 0x2 wrap Y.
+  std::vector<uint8_t> _texture_flags;
   std::vector<int16_t> _texture_unit_lookup;
 
   // ===============================
@@ -262,7 +295,7 @@ public:
 
   std::vector<uint16_t> _indices;
 
-  /// Filled when the first LOD skin uses the modern `SKIN` (M2SkinProfile) header; used as geoset table for render passes.
+  /// Filled when the first skin uses the modern `SKIN` (M2SkinProfile) header; used as geoset table for render passes.
   std::vector<ModelGeoset> _skin_profile_geosets;
 
   std::optional<FakeGeometry> _fake_geometry;
@@ -274,19 +307,28 @@ public:
 
 private:
   bool _per_instance_animation;
+  bool _has_billboard_bones = false;
   int _current_anim_seq;
   int _anim_time;
   int _global_animtime;
 
   Noggit::NoggitRenderContext _context;
 
+  void setup_missing_placeholder();
+  void clear_cpu_state();
   void initCommon(const BlizzardArchive::ClientFile& f, ModelHeader& header
-                , std::vector<std::uint32_t> const* texture_file_data_ids = nullptr);
-  bool isAnimated(const BlizzardArchive::ClientFile& f, ModelHeader& header);
-  void initAnimated(const BlizzardArchive::ClientFile& f, ModelHeader& header);
+                , std::vector<std::uint32_t> const* texture_file_data_ids = nullptr
+                , std::vector<std::uint32_t> const* skin_file_data_ids = nullptr);
+  bool isAnimated(const BlizzardArchive::ClientFile& f, ModelHeader& header
+                , Noggit::M2::LoadedData const* loaded = nullptr);
+  void initAnimated(const BlizzardArchive::ClientFile& f, ModelHeader& header
+                  , Noggit::M2::LoadedData const* loaded = nullptr);
 
   void animate(glm::mat4x4 const& model_view, int anim_id, int anim_time);
   void calcBones(glm::mat4x4 const& model_view, int anim, int time, int animation_time);
+
+  //! Follow alias_next until a non-alias sequence (wowlib M2Sequence::is_alias).
+  int resolve_animation_sequence(int seq_index) const;
 
   std::vector<ModelVertex> getTransformVertices() const;
 
@@ -304,8 +346,10 @@ private:
   bool animated;
   bool animGeometry, animTextures, animBones;
 
-  //      <anim_id, <sub_anim_id, animation>
-  std::map<uint16_t, std::map<uint16_t, ModelAnimation>> _animations_seq_per_id;
+  //! Flat sequence table (same order as MD20); track arrays index into this.
+  std::vector<ModelAnimation> _animation_sequences;
+  //! sequence table index per (anim_id, sub_anim_id)
+  std::map<uint16_t, std::map<uint16_t, uint16_t>> _animations_seq_per_id;
   std::map<int16_t, uint32_t> _animation_length;
 
   std::vector<ModelRenderFlags> _render_flags;
@@ -328,6 +372,14 @@ private:
   Noggit::Rendering::ModelRender _renderer;
 
   bool _hidden = false;
+
+  //! wowlib WFV1/2/3: client waterfall shader path. Used when TextureAnim is idle.
+  bool _has_waterfall_path = false;
+  //! wowlib EDGF chunk. When set, M2Batch.geoset_index is BfA+ flags2.
+  bool _m2_has_edgf = false;
+  //! True when geoset_index is flags2 (0x2 projected, 0x8 EDGF), not a pre-BfA leftover id.
+  bool _m2_geoset_index_is_flags2 = false;
+  glm::mat4x4 _waterfall_uv_mat = glm::mat4x4(1.f);
 
 };
 

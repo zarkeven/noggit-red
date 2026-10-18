@@ -15,6 +15,9 @@
 #include <noggit/Sky.h>
 
 #include <noggit/rendering/Primitives.hpp>
+#include <noggit/rendering/LightCookieAtlas.hpp>
+#include <noggit/rendering/PointLightSphereBatch.hpp>
+#include <noggit/rendering/LodAdtRender.hpp>
 
 #include <QOpenGLFramebufferObject>
 
@@ -66,6 +69,7 @@ struct WorldRenderParams
   bool camera_moved;
   bool draw_mfbo;
   bool draw_terrain;
+  bool draw_lod_adt = true;
   bool draw_wmo;
   bool draw_water;
   bool draw_wmo_doodads;
@@ -98,13 +102,22 @@ struct WorldRenderParams
 
   /// Ramp creation tool preview (Editor menu)
   bool draw_ramp_preview = false;
+  bool ramp_preview_has_a = false;
+  bool ramp_preview_has_b = false;
   glm::vec3 ramp_preview_a{};
   glm::vec3 ramp_preview_b{};
   float ramp_preview_radius = 0.f;
   float ramp_preview_cap_len = 0.f;
+  //! 1 = first handle, 2 = second handle
+  int ramp_preview_selected = 0;
 
   /// Highlight quick-selected ADT chunks (Chunk Manipulator tool).
   bool draw_chunk_manipulator_selection = false;
+
+  /// When the ImGuizmo transform gizmo is hidden, draw a simple RGB axis triad at the selection.
+  bool draw_selection_axis_marker = false;
+  //! If true, object axes follow local transform; otherwise world XYZ.
+  bool selection_axis_local = true;
 
   /// Per-chunk texture layer count (0–4) as camera-facing billboards (not painted on terrain).
   bool draw_texture_layer_count_overlay = false;
@@ -117,6 +130,14 @@ struct WorldRenderParams
 
   /// Directional shadow map for M2 / WMO (fixed NW 45° sun).
   bool draw_realtime_shadows = false;
+
+  /// WMO shader-16 terrain blend (cached; do not read QSettings in the draw loop).
+  bool wmo_terrain_blend = false;
+
+  /// WoD+ WMO MOPL terrain cutting (runtime clip; does not write ADT holes).
+  bool wmo_terrain_cut = false;
+  bool draw_wmo_terrain_cut_planes = false;
+  bool wmo_terrain_cut_flip = false;
 };
 
 namespace Noggit::Rendering
@@ -150,6 +171,7 @@ namespace Noggit::Rendering
     void markTerrainParamsUniformBlockDirty();;
 
     void invalidateRealtimeShadows();
+    void invalidateLodTile(TileIndex const& tile);
 
     [[nodiscard]] std::unique_ptr<Skies>& skies();;
 
@@ -160,6 +182,9 @@ namespace Noggit::Rendering
 
     bool directional_lightning;
     bool local_lightning;
+    // WaterSpec vs WaterNoSpec, the client's `specular` cvar split (chosen at
+    // map load there, live here so the two can be compared side by side)
+    bool water_specular = true;
 
   private:
     void drawMinimap ( MapTile *tile
@@ -181,6 +206,7 @@ namespace Noggit::Rendering
     void setupOccluderBuffers();
     void setupChunkBuffers();
     void setupLiquidChunkBuffers();
+    void captureLiquidSceneDepth();
 
     World* _world;
     float _cull_distance;
@@ -207,6 +233,7 @@ namespace Noggit::Rendering
 
     // horizon && skies && lighting
     std::unique_ptr<Noggit::map_horizon::render> _horizon_render;
+    Noggit::Rendering::LodAdtRenderer _lod_adt_renderer;
     std::unique_ptr<OutdoorLighting> _outdoor_lighting;
     OutdoorLightStats _outdoor_light_stats;
     std::unique_ptr<Skies> _skies;
@@ -217,6 +244,8 @@ namespace Noggit::Rendering
     Noggit::Rendering::Primitives::Square _square_render;
     Noggit::Rendering::Primitives::Line _line_render;
     Noggit::Rendering::Primitives::WireBox _wirebox_render;
+    Noggit::Rendering::LightCookieAtlas _light_cookie_atlas;
+    Noggit::Rendering::PointLightSphereBatch _point_light_sphere_batch;
 
     // buffers
     OpenGL::Scoped::deferred_upload_buffers<16> _buffers;
@@ -255,10 +284,22 @@ namespace Noggit::Rendering
     GLuint const& _sound_emitter_billboard_vao = _vertex_arrays[6];
 
     LiquidTextureManager _liquid_texture_manager;
+    GLuint _liquid_scene_depth_tex = 0;
+    GLuint _liquid_scene_color_tex = 0;
+    GLuint _liquid_scene_depth_fbo = 0;
+    int _liquid_scene_depth_w = 0;
+    int _liquid_scene_depth_h = 0;
+    glm::vec4 _liquid_scene_depth_viewport {0.f, 0.f, 1.f, 1.f};
+    bool _liquid_scene_depth_valid = false;
+    bool _liquid_scene_color_valid = false;
+    bool _liquid_scene_depth_copy_failed = false;
+    bool _liquid_scene_color_copy_failed = false;
+    GLuint _main_draw_fbo = 0;
 
     bool _need_terrain_params_ubo_update = false;
 
-    void updatePointLightsUniformBlock(bool enabled, glm::vec3 const& camera_pos, bool camera_moved);
+    void updatePointLightsUniformBlock(bool enabled, glm::vec3 const& camera_pos
+                                     , glm::vec3 const& camera_forward, bool camera_moved);
 
     std::vector<std::size_t> _point_light_sort_order;
     glm::vec3 _point_light_sort_camera_pos = glm::vec3(std::numeric_limits<float>::max());
@@ -266,6 +307,9 @@ namespace Noggit::Rendering
     glm::vec3 _last_modern_fog_camera_pos = glm::vec3(std::numeric_limits<float>::max());
     bool _last_draw_volumetric_fog = true;
     int _point_light_ubo_upload_frame = 0;
+    tsl::robin_map<Model*, std::vector<glm::mat4x4>> _m2_through_water;
+    tsl::robin_map<Model*, std::vector<glm::mat4x4>> _m2_above_water;
+    std::size_t _m2_liquid_split_model_count = 0;
 
     void setupMccvVizBuffers();
     void setupTextureLayerBillboardResources();
@@ -292,7 +336,7 @@ namespace Noggit::Rendering
                               , WorldRenderParams const& render_settings
                               );
 
-    void drawRampPreview(glm::mat4x4 const& mvp, WorldRenderParams const& render_settings);
+    void drawRampPreview(glm::mat4x4 const& mvp, glm::vec3 const& camera_pos, WorldRenderParams const& render_settings);
 
     void drawBrushCursorOverlay ( glm::mat4x4 const& mvp
                                 , glm::vec3 const& cursor_pos

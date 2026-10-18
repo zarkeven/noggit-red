@@ -35,11 +35,24 @@ void main()
 
   if (anim_bones)
   {
-    boneTransformMat = mat4(0.0);
-    boneTransformMat += (float(bones_weight.x) / 255.0) * get_bone_matrix(bones_indices.x);
-    boneTransformMat += (float(bones_weight.y) / 255.0) * get_bone_matrix(bones_indices.y);
-    boneTransformMat += (float(bones_weight.z) / 255.0) * get_bone_matrix(bones_indices.z);
-    boneTransformMat += (float(bones_weight.w) / 255.0) * get_bone_matrix(bones_indices.w);
+    float wx = float(bones_weight.x);
+    float wy = float(bones_weight.y);
+    float wz = float(bones_weight.z);
+    float ww = float(bones_weight.w);
+    float wsum = wx + wy + wz + ww;
+    if (wsum >= 0.5)
+    {
+      boneTransformMat = mat4(0.0);
+      boneTransformMat += (wx / 255.0) * get_bone_matrix(bones_indices.x);
+      boneTransformMat += (wy / 255.0) * get_bone_matrix(bones_indices.y);
+      boneTransformMat += (wz / 255.0) * get_bone_matrix(bones_indices.z);
+      boneTransformMat += (ww / 255.0) * get_bone_matrix(bones_indices.w);
+      float rem = 255.0 - wsum;
+      if (rem > 0.5)
+      {
+        boneTransformMat += (rem / 255.0) * get_bone_matrix(0u);
+      }
+    }
   }
 
   vec4 world_vertex = transform * boneTransformMat * pos;

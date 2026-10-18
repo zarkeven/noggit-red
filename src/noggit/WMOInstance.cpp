@@ -2,6 +2,7 @@
 
 #include <noggit/application/Configuration/NoggitApplicationConfiguration.hpp>
 #include <noggit/application/NoggitApplication.hpp>
+#include <noggit/Log.h>
 #include <noggit/MapHeaders.h>
 #include <noggit/MapTile.h>
 #include <noggit/ModelInstance.h>
@@ -17,9 +18,12 @@
 #include <math/frustum.hpp>
 #include <math/ray.hpp>
 
+#include <algorithm>
 #include <sstream>
 
 #include <QtCore/QSettings>
+
+#include <ClientData.hpp>
 
 WMOInstance::WMOInstance(BlizzardArchive::Listfile::FileKey const& file_key, ENTRY_MODF const* d, Noggit::NoggitRenderContext context)
   : SceneObject(SceneObjectTypes::eWMO, context)
@@ -49,7 +53,7 @@ WMOInstance::WMOInstance(BlizzardArchive::Listfile::FileKey const& file_key, ENT
 
   _need_recalc_extents = true;
   updateTransformMatrix();
-  change_doodadset(_doodadset);
+  rebuild_doodads_from_sets();
 }
 
 WMOInstance::WMOInstance(BlizzardArchive::Listfile::FileKey const& file_key, Noggit::NoggitRenderContext context)
@@ -76,6 +80,7 @@ WMOInstance::WMOInstance(WMOInstance&& other) noexcept
   , mFlags(other.mFlags)
   , mNameset(other.mNameset)
   , _doodadset(other._doodadset)
+  , _mwds_set_indices(other._mwds_set_indices)
   , _doodads_per_group(other._doodads_per_group)
   , _need_doodadset_update(other._need_doodadset_update)
   , _need_recalc_extents(other._need_recalc_extents)
@@ -103,6 +108,7 @@ WMOInstance& WMOInstance::operator= (WMOInstance&& other) noexcept
   std::swap(mFlags, other.mFlags);
   std::swap(mNameset, other.mNameset);
   std::swap(_doodadset, other._doodadset);
+  std::swap(_mwds_set_indices, other._mwds_set_indices);
   std::swap(_doodads_per_group, other._doodads_per_group);
   std::swap(_need_doodadset_update, other._need_doodadset_update);
   std::swap(_transform_mat, other._transform_mat);
@@ -130,14 +136,43 @@ void WMOInstance::draw ( OpenGL::Scoped::use_program& wmo_shader
                        , bool render_selection_aabb
                        , bool render_group_bounds
                        , bool shadow_depth_pass
+                       , bool draw_missing_placeholder
                        )
 {
-  if (!wmo->finishedLoading() || wmo->loading_failed())
+  if (!wmo->finishedLoading())
   {
     return;
   }
 
   ensureExtents();
+
+  // Missing client file: draw a magenta placeholder box at the instance extents instead of nothing.
+  if (wmo->loading_failed())
+  {
+    if (shadow_depth_pass || !draw_missing_placeholder)
+    {
+      return;
+    }
+
+    if (!no_cull && !frustum.intersects(extents[1], extents[0]))
+    {
+      return;
+    }
+
+    gl.enable(GL_BLEND);
+    gl.blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    glm::vec4 const color = is_selected ? glm::vec4(0.0f, 1.0f, 0.0f, 1.0f)
+                                        : glm::vec4(1.0f, 0.0f, 1.0f, 1.0f);
+
+    Noggit::Rendering::Primitives::WireBox::getInstance(_context).draw(model_view
+       , projection
+       , glm::mat4x4(glm::mat4x4(1))
+       , color
+       , extents[0]
+       , extents[1]);
+    return;
+  }
 
   {
     unsigned region_visible = 0;
@@ -203,13 +238,22 @@ void WMOInstance::draw ( OpenGL::Scoped::use_program& wmo_shader
 
 void WMOInstance::intersect (math::ray const& ray, selection_result* results, bool do_exterior)
 {
-  if (!finishedLoading() || wmo->loading_failed())
+  if (!finishedLoading())
     return;
 
   ensureExtents();
 
   if (!ray.intersect_bounds (extents[0], extents[1]))
   {
+    return;
+  }
+
+  if (wmo->loading_failed())
+  {
+    if (auto const dist = ray.intersect_bounds (extents[0], extents[1]))
+    {
+      results->emplace_back (*dist, this);
+    }
     return;
   }
 
@@ -276,8 +320,56 @@ void WMOInstance::updateDetails(Noggit::Ui::detail_infos* detail_widget)
     << "<br><b>position X/Y/Z: </b>{" << pos.x << ", " << pos.y << ", " << pos.z << "}"
     << "<br><b>rotation X/Y/Z: </b>{" << dir.x << ", " << dir.y << ", " << dir.z << "}"
     << "<br><b>WMO Id: </b>" << wmo->WmoId
-    << "<br><b>doodad set: </b>" << doodadset()
-    << "<br><b>name set: </b>" << mNameset
+    << "<br><b>doodad set: </b>";
+
+  if (wmo->finishedLoading())
+  {
+    auto const exclusive = exclusive_doodad_sets();
+    if (exclusive.empty())
+    {
+      if (!wmo->doodadsets.empty())
+      {
+        select_info << wmo->doodadsets[0].name << " (always on)";
+      }
+      else
+      {
+        select_info << "0";
+      }
+    }
+    else
+    {
+      if (!wmo->doodadsets.empty())
+      {
+        select_info << wmo->doodadsets[0].name << " + ";
+      }
+      for (std::size_t i = 0; i < exclusive.size(); ++i)
+      {
+        if (i != 0)
+        {
+          select_info << ", ";
+        }
+        uint16_t const idx = exclusive[i];
+        if (idx < wmo->doodadsets.size())
+        {
+          select_info << wmo->doodadsets[idx].name;
+        }
+        else
+        {
+          select_info << idx;
+        }
+      }
+      if (uses_mwds())
+      {
+        select_info << " (MWDS)";
+      }
+    }
+  }
+  else
+  {
+    select_info << doodadset();
+  }
+
+  select_info << "<br><b>name set: </b>" << mNameset
 
     << "<br><b>server position X/Y/Z: </b>{" << (ZEROPOINT - pos.z) << ", " << (ZEROPOINT - pos.x) << ", " << pos.y << "}"
     << "<br><b>server orientation:  </b>" << fabs(2 * glm::pi<float>() - glm::pi<float>() / 180.0 * (float(dir.y) < 0 ? fabs(float(dir.y)) + 180.0 : fabs(float(dir.y) - 180.0)))
@@ -324,14 +416,48 @@ void WMOInstance::recalcExtents()
       return;
   }
 
+  updateTransformMatrix();
+
   if (wmo->loading_failed())
   {
-      extents[0] = extents[1] = pos;
-      _need_recalc_extents = false;
-      return;
+    auto const aabb_valid = [](glm::vec3 const& mn, glm::vec3 const& mx)
+    {
+      return mn.x <= mx.x && mn.y <= mx.y && mn.z <= mx.z
+          && glm::length(mx - mn) > 0.05f;
+    };
+
+    glm::vec3 const placeholder_min(-5.f, -5.f, -5.f);
+    glm::vec3 const placeholder_max( 5.f,  5.f,  5.f);
+    bool const local_is_placeholder =
+         glm::length(wmo->extents[0] - placeholder_min) < 0.01f
+      && glm::length(wmo->extents[1] - placeholder_max) < 0.01f;
+
+    // Bake MODF world extents into shared local space once so later moves follow.
+    if (local_is_placeholder && aabb_valid(extents[0], extents[1]))
+    {
+      std::vector<glm::vec3> local_file;
+      local_file.reserve(8);
+      for (auto const& corner : math::aabb(extents[0], extents[1]).all_corners())
+      {
+        glm::vec3 const local_noggit = _transform_mat_inverted * glm::vec4(corner, 1.f);
+        // inverse of misc::transform_model_box_coords ({x, z, -y})
+        local_file.emplace_back(local_noggit.x, -local_noggit.z, local_noggit.y);
+      }
+      math::aabb const local(local_file);
+      wmo->extents[0] = local.min;
+      wmo->extents[1] = local.max;
+    }
+
+    std::array<glm::vec3, 8> const rotated
+      = math::aabb(wmo->extents[0], wmo->extents[1]).rotated_corners(_transform_mat, true);
+    math::aabb const world(std::vector<glm::vec3>(rotated.begin(), rotated.end()));
+    extents[0] = world.min;
+    extents[1] = world.max;
+    bounding_radius = glm::distance(extents[1], extents[0]) * 0.5f;
+    _need_recalc_extents = false;
+    return;
   }
 
-  updateTransformMatrix();
   update_doodads();
 
   std::vector<glm::vec3> points;
@@ -387,7 +513,128 @@ uint16_t WMOInstance::doodadset() const
   return _doodadset;
 }
 
+bool WMOInstance::uses_mwds() const
+{
+  return !_mwds_set_indices.empty()
+      || (mFlags & k_modf_use_sets_from_mwds) != 0;
+}
+
+std::vector<uint16_t> WMOInstance::exclusive_doodad_sets() const
+{
+  std::vector<uint16_t> out;
+  auto add = [&](uint16_t set)
+  {
+    if (set == 0)
+    {
+      return;
+    }
+    if (std::find(out.begin(), out.end(), set) == out.end())
+    {
+      out.push_back(set);
+    }
+  };
+
+  if (!_mwds_set_indices.empty())
+  {
+    for (uint16_t const set : _mwds_set_indices)
+    {
+      add(set);
+    }
+  }
+  else if (_doodadset != 0 && (mFlags & k_modf_use_sets_from_mwds) == 0)
+  {
+    add(_doodadset);
+  }
+
+  return out;
+}
+
+std::vector<uint16_t> const& WMOInstance::mwds_doodad_sets() const
+{
+  return _mwds_set_indices;
+}
+
 void WMOInstance::change_doodadset(uint16_t doodad_set)
+{
+  _doodadset = doodad_set;
+  _mwds_set_indices.clear();
+  mFlags = static_cast<uint16_t>(mFlags & ~k_modf_use_sets_from_mwds);
+  rebuild_doodads_from_sets();
+}
+
+void WMOInstance::set_mwds_doodad_sets(std::vector<uint16_t> sets)
+{
+  _mwds_set_indices = std::move(sets);
+  mFlags |= k_modf_use_sets_from_mwds;
+  rebuild_doodads_from_sets();
+}
+
+void WMOInstance::set_exclusive_doodad_sets(std::vector<uint16_t> sets)
+{
+  std::vector<uint16_t> exclusive;
+  exclusive.reserve(sets.size());
+  for (uint16_t const set : sets)
+  {
+    if (set == 0)
+    {
+      continue;
+    }
+    if (std::find(exclusive.begin(), exclusive.end(), set) == exclusive.end())
+    {
+      exclusive.push_back(set);
+    }
+  }
+
+  bool allow_mwds = false;
+  if (auto* app = Noggit::Application::NoggitApplication::instance())
+  {
+    if (auto* client_data = app->clientData())
+    {
+      allow_mwds = client_data->version() != BlizzardArchive::ClientVersion::WOTLK;
+    }
+  }
+
+  bool const keep_mwds = uses_mwds() || (allow_mwds && exclusive.size() > 1);
+  if (keep_mwds)
+  {
+    mFlags |= k_modf_use_sets_from_mwds;
+    _mwds_set_indices = exclusive;
+    _doodadset = exclusive.empty() ? 0 : exclusive.front();
+    rebuild_doodads_from_sets();
+  }
+  else
+  {
+    change_doodadset(exclusive.empty() ? 0 : exclusive.front());
+  }
+}
+
+void WMOInstance::restore_doodad_state(uint16_t flags, uint16_t doodadset, std::vector<uint16_t> mwds)
+{
+  mFlags = flags;
+  _doodadset = doodadset;
+  _mwds_set_indices = std::move(mwds);
+  rebuild_doodads_from_sets();
+}
+
+void WMOInstance::apply_suggested_doodad_set()
+{
+  if (!wmo->finishedLoading())
+  {
+    return;
+  }
+  if (!exclusive_doodad_sets().empty())
+  {
+    return;
+  }
+  std::uint16_t const suggested = wmo->suggested_doodad_set_index();
+  if (suggested == 0)
+  {
+    return;
+  }
+  change_doodadset(suggested);
+}
+
+void WMOInstance::rebuild_doodads_from_sets()
 {
   if (!wmo->finishedLoading())
   {
@@ -395,14 +642,29 @@ void WMOInstance::change_doodadset(uint16_t doodad_set)
     return;
   }
 
-  // don't set an invalid doodad set
-  if (doodad_set >= wmo->doodadsets.size())
+  if (!_mwds_set_indices.empty())
   {
-    return;
+    _doodads_per_group = wmo->doodads_per_groups(_mwds_set_indices);
+  }
+  else if ((mFlags & k_modf_use_sets_from_mwds) != 0)
+  {
+    // Flag 0x80 with no resolved MWDS (missing/unparsed tables): still show the
+    // first non-empty exclusive set so SL trees are not bald trunks.
+    std::uint16_t const suggested = wmo->suggested_doodad_set_index();
+    _doodads_per_group = suggested != 0
+      ? wmo->doodads_per_group(suggested)
+      : wmo->doodads_per_groups({});
+  }
+  else if (_doodadset >= wmo->doodadsets.size())
+  {
+    LogError << "Invalid doodadset for instance of wmo " << wmo->file_key().stringRepr() << std::endl;
+    _doodads_per_group.clear();
+  }
+  else
+  {
+    _doodads_per_group = wmo->doodads_per_group(_doodadset);
   }
 
-  _doodadset = doodad_set;
-  _doodads_per_group = wmo->doodads_per_group(_doodadset);
   _need_doodadset_update = false;
 
   ensureExtents();
@@ -448,7 +710,7 @@ std::vector<wmo_doodad_instance*> WMOInstance::get_visible_doodads
 
   if (_need_doodadset_update)
   {
-    change_doodadset(_doodadset);
+    rebuild_doodads_from_sets();
   }
 
   if (!wmo->is_hidden() || draw_hidden_models)
@@ -483,7 +745,7 @@ std::map<uint32_t, std::vector<wmo_doodad_instance>>* WMOInstance::get_doodads(b
 
   if (_need_doodadset_update)
   {
-    change_doodadset(_doodadset);
+    rebuild_doodads_from_sets();
   }
 
   if (wmo->is_hidden() && !draw_hidden_models)
@@ -496,7 +758,7 @@ std::map<uint32_t, std::vector<wmo_doodad_instance>>* WMOInstance::get_doodads(b
     {
       for (auto& doodad : _doodads_per_group[i])
       {
-        if (doodad.finishedLoading() && doodad.need_matrix_update())
+        if (doodad.need_matrix_update())
         {
           doodad.update_transform_matrix_wmo(this);
         }

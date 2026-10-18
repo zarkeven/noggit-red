@@ -16,14 +16,165 @@
 #include <math/bounding_box.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <limits>
+#include <mutex>
 #include <string>
 #include <array>
 #include <unordered_map>
+#include <QtCore/QCoreApplication>
 #include <QFile>
 #include <QTextStream>
 #include <QStringList>
 
 const float skymul = 36.0f;
+
+namespace
+{
+  bool usable_fog_rgb(glm::vec3 const& c)
+  {
+    return std::max(c.x, std::max(c.y, c.z)) > 0.05f;
+  }
+
+  Sky* closest_local_sky(std::vector<Sky>& skies, glm::vec3 const& pos)
+  {
+    Sky* closest = nullptr;
+    float best = std::numeric_limits<float>::max();
+    for (Sky& sky : skies)
+    {
+      if (sky.global)
+        continue;
+      float const d = glm::distance(pos, sky.pos);
+      if (d < best)
+      {
+        best = d;
+        closest = &sky;
+      }
+    }
+    return closest;
+  }
+
+  // Hover / walk stays near 4s; noggit fly speeds collapse toward 2s.
+  float closest_light_blend_duration(float speed_yds)
+  {
+    constexpr float k_slow_yds = 20.f;
+    constexpr float k_fast_yds = 160.f;
+    float const t = std::clamp((speed_yds - k_slow_yds) / (k_fast_yds - k_slow_yds), 0.f, 1.f);
+    return glm::mix(4.f, 2.f, t);
+  }
+
+  bool sky_has_skybox(Sky const& sky)
+  {
+    auto param_opt = sky.getCurrentParam();
+    return param_opt.has_value() && param_opt.value()->skybox.has_value();
+  }
+
+  bool camera_inside_zone(ZoneLight const& zl, glm::vec3 const& pos)
+  {
+    if (zl.points.size() < 3)
+      return false;
+
+    float const z0 = std::min(zl.zMin, zl.zMax);
+    float const z1 = std::max(zl.zMin, zl.zMax);
+    if ((z1 - z0) > 1.f && (pos.y < z0 || pos.y > z1))
+      return false;
+
+    glm::vec2 const pos_2d(pos.x, pos.z);
+    if (!math::is_inside_of_aabb_2d(pos_2d, zl._extents[0], zl._extents[1]))
+      return false;
+
+    return math::is_inside_of_polygon(pos_2d, zl.points);
+  }
+
+  template <typename SkyVec>
+  auto find_sky_id(SkyVec& skies, int id) -> decltype(&skies[0])
+  {
+    for (auto& sky : skies)
+    {
+      if (sky.getId() == id)
+        return &sky;
+    }
+    return nullptr;
+  }
+
+  // Outdoor skyboxes live on ZoneLight LightParams (e.g. 3535 → 8KUL_Sky01).
+  // Closest-sphere lights often ship LightSkyboxID=0, so fog/colors stay on
+  // those spheres while the dome comes from the zone the camera is in.
+  // A LightParam skybox on the light actually blending this area overrides that.
+  template <typename SkyVec>
+  auto find_skybox_source(SkyVec& skies
+                         , std::vector<ZoneLight> const& zones
+                         , glm::vec3 const& pos) -> decltype(&skies[0])
+  {
+    using SkyPtr = decltype(&skies[0]);
+
+    SkyPtr area = nullptr;
+    float best_w = 0.f;
+    for (auto& sky : skies)
+    {
+      if (sky.weight > 0.f && sky.weight >= best_w)
+      {
+        best_w = sky.weight;
+        area = &sky;
+      }
+    }
+    if (area && sky_has_skybox(*area))
+      return area;
+
+    SkyPtr best_zone = nullptr;
+    float best_extent = std::numeric_limits<float>::max();
+    for (auto const& zl : zones)
+    {
+      if (!camera_inside_zone(zl, pos))
+        continue;
+      SkyPtr sky = find_sky_id(skies, static_cast<int>(zl.lightId));
+      if (!sky || !sky_has_skybox(*sky))
+        continue;
+      float const extent = std::abs(zl._extents[1].x - zl._extents[0].x)
+                         * std::abs(zl._extents[1].y - zl._extents[0].y);
+      if (extent < best_extent)
+      {
+        best_extent = extent;
+        best_zone = sky;
+      }
+    }
+    if (best_zone)
+      return best_zone;
+
+    SkyPtr nearest_zone = nullptr;
+    float nearest = std::numeric_limits<float>::max();
+    for (auto const& zl : zones)
+    {
+      SkyPtr sky = find_sky_id(skies, static_cast<int>(zl.lightId));
+      if (!sky || !sky_has_skybox(*sky))
+        continue;
+      float const d = glm::distance(pos, sky->pos);
+      if (d < nearest)
+      {
+        nearest = d;
+        nearest_zone = sky;
+      }
+    }
+    if (nearest_zone)
+      return nearest_zone;
+
+    SkyPtr nearest_any = nullptr;
+    nearest = std::numeric_limits<float>::max();
+    for (auto& sky : skies)
+    {
+      if (!sky_has_skybox(sky))
+        continue;
+      float const d = glm::distance(pos, sky.pos);
+      if (d < nearest)
+      {
+        nearest = d;
+        nearest_any = &sky;
+      }
+    }
+    return nearest_any;
+  }
+}
 
 namespace skyparams
 {
@@ -313,7 +464,7 @@ Sky::Sky(ModernLightRecord const& data, Noggit::NoggitRenderContext context)
   pos = data.pos;
   r1 = data.r1;
   r2 = data.r2;
-  global = (pos.x == 0.0f && pos.y == 0.0f && pos.z == 0.0f);
+  global = data.global || (pos.x == 0.0f && pos.y == 0.0f && pos.z == 0.0f);
 
   for (int i = 0; i < NUM_SkyParamsNames; ++i)
     skyParams[i] = data.sky_params[i];
@@ -392,30 +543,53 @@ bool SkyParam::interpolate_light_data(int time, LightDataKeyframe& out) const
 
   if (time < kfs.front().time)
   {
+    // Before the first sample: wrap from last → first across midnight.
     a = &kfs.back();
     b = &kfs.front();
     t_wrap = time + DAY_DURATION;
   }
   else
   {
-    for (std::size_t i = 0; i < kfs.size(); ++i)
+    // Find the last keyframe with time <= query (same rule as Sky::colorFor).
+    // A forward scan that breaks on the first match always picks kf[0]/kf[1]
+    // (often two identical night samples), so afternoon stays stuck at midnight lighting.
+    bool found = false;
+    for (std::size_t i = kfs.size(); i-- > 0; )
     {
       if (kfs[i].time <= time)
       {
         a = &kfs[i];
-        b = (i + 1 < kfs.size()) ? &kfs[i + 1] : &kfs.front();
-        if (i + 1 >= kfs.size())
-          t_wrap = (time < kfs.front().time) ? time + DAY_DURATION : time;
+        if (i + 1 < kfs.size())
+        {
+          b = &kfs[i + 1];
+          t_wrap = time;
+        }
+        else
+        {
+          b = &kfs.front();
+          t_wrap = time;
+        }
+        found = true;
         break;
       }
+    }
+    if (!found)
+    {
+      a = &kfs.back();
+      b = &kfs.front();
+      t_wrap = time + DAY_DURATION;
     }
   }
 
   int t1 = a->time;
   int t2 = b->time;
-  if (t2 < t1)
+  if (t2 <= t1)
     t2 += DAY_DURATION;
-  float const tt = (t2 == t1) ? 0.f : static_cast<float>(t_wrap - t1) / static_cast<float>(t2 - t1);
+  if (t_wrap < t1)
+    t_wrap += DAY_DURATION;
+  float const tt = (t2 == t1) ? 0.f
+                              : std::clamp(static_cast<float>(t_wrap - t1)
+                                           / static_cast<float>(t2 - t1), 0.f, 1.f);
 
   out = *a;
   for (int i = 0; i < kModernLightColorCount; ++i)
@@ -427,6 +601,9 @@ bool SkyParam::interpolate_light_data(int time, LightDataKeyframe& out) const
   out.fog_height = a->fog_height + (b->fog_height - a->fog_height) * tt;
   out.fog_height_scaler = a->fog_height_scaler + (b->fog_height_scaler - a->fog_height_scaler) * tt;
   out.fog_height_density = a->fog_height_density + (b->fog_height_density - a->fog_height_density) * tt;
+  out.main_fog_start = a->main_fog_start + (b->main_fog_start - a->main_fog_start) * tt;
+  out.main_fog_end = a->main_fog_end + (b->main_fog_end - a->main_fog_end) * tt;
+  out.fog_start_offset = a->fog_start_offset + (b->fog_start_offset - a->fog_start_offset) * tt;
   out.end_fog_color = glm::mix(a->end_fog_color, b->end_fog_color, tt);
   out.end_fog_color_distance = a->end_fog_color_distance + (b->end_fog_color_distance - a->end_fog_color_distance) * tt;
   out.sun_fog_color = glm::mix(a->sun_fog_color, b->sun_fog_color, tt);
@@ -626,7 +803,29 @@ const int hseg = 32;
 
 namespace
 {
+  // wowdev Light.db2: empty map, or a continent with no (0,0,0) global, uses
+  // record id 1 — Eastern Kingdoms worldwide default (Elwynn / LightParams 12).
   constexpr int kDefaultSkyLightId = 1;
+
+  void apply_as_origin_global(Sky& sky)
+  {
+    sky.global = true;
+    sky.r1 = 0.f;
+    sky.r2 = 0.f;
+    sky.pos = glm::vec3(0.f);
+  }
+
+  void log_default_light(Sky const& sky, unsigned int mapid)
+  {
+    LogDebug << "Client default light id " << kDefaultSkyLightId
+             << " (Eastern Kingdoms global) applied to map " << mapid
+             << " LightParamsID="
+             << sky.skyParams[0] << "," << sky.skyParams[1] << ","
+             << sky.skyParams[2] << "," << sky.skyParams[3] << ","
+             << sky.skyParams[4] << "," << sky.skyParams[5] << ","
+             << sky.skyParams[6] << "," << sky.skyParams[7]
+             << std::endl;
+  }
 
   bool add_default_light_from_modern(std::vector<Sky>& skies, int& numSkies, Noggit::NoggitRenderContext context)
   {
@@ -636,7 +835,7 @@ namespace
       return false;
 
     Sky s(*fallback, context);
-    s.global = true;
+    apply_as_origin_global(s);
     skies.push_back(s);
     ++numSkies;
     return true;
@@ -649,7 +848,7 @@ namespace
       if (kDefaultSkyLightId == static_cast<int>(i->getUInt(LightDB::ID)))
       {
         Sky s(i, context);
-        s.global = true;
+        apply_as_origin_global(s);
         skies.push_back(s);
         ++numSkies;
         return true;
@@ -666,6 +865,16 @@ namespace
     if (prefer_modern && add_default_light_from_modern(skies, numSkies, context))
       return true;
     return add_default_light_from_dbc(skies, numSkies, context);
+  }
+
+  bool skies_already_have_light(std::vector<Sky> const& skies, int light_id)
+  {
+    for (Sky const& sky : skies)
+    {
+      if (sky.Id == light_id)
+        return true;
+    }
+    return false;
   }
 }
 
@@ -889,7 +1098,7 @@ Skies::Skies(unsigned int mapid, Noggit::NoggitRenderContext context)
       Sky s(rec, _context);
       skies.push_back(s);
       ++numSkies;
-      if (s.pos == glm::vec3(0, 0, 0))
+      if (s.global)
         has_global = true;
     }
   }
@@ -903,28 +1112,32 @@ Skies::Skies(unsigned int mapid, Noggit::NoggitRenderContext context)
         skies.push_back(s);
         numSkies++;
 
-        if (s.pos == glm::vec3(0, 0, 0))
+        if (s.global)
           has_global = true;
       }
     }
   }
 
+  if (skies_already_have_light(skies, kDefaultSkyLightId))
+    has_global = true;
+
   if (skies.empty() || !has_global)
   {
     if (skies.empty())
     {
-      LogDebug << "No light data found for map " << mapid << "; using default light id "
-               << kDefaultSkyLightId << std::endl;
+      LogDebug << "No light data found for map " << mapid
+               << "; using client default light id " << kDefaultSkyLightId << std::endl;
     }
     else
     {
-      LogDebug << "No global light for map " << mapid << "; using default light id "
-               << kDefaultSkyLightId << std::endl;
+      LogDebug << "No (0,0,0) global light for map " << mapid
+               << "; using client default light id " << kDefaultSkyLightId << std::endl;
     }
 
     if (add_default_light(skies, numSkies, _context, use_modern_lights))
     {
       using_fallback_global = true;
+      log_default_light(skies.back(), mapid);
     }
     else
     {
@@ -971,31 +1184,29 @@ Sky* Skies::createNewSky(Sky*  old_sky, unsigned int new_id, glm::vec3& pos)
 // returns the global light, not the highest weight
 Sky* Skies::findSkyWeights(glm::vec3 pos)
 {
-  Sky* default_sky = nullptr;
-
-  for (auto& sky : skies)
-  {
-    if (sky.global || sky.pos == glm::vec3(0, 0, 0))
-    {
-      default_sky = &sky;
-      break;
-    }
-  }
-
-  std::sort(skies.begin(), skies.end(), [=](Sky& a, Sky& b)
+  // Farthest-first so later mixes (weight 1) let nearer lights win. Re-find
+  // global after the sort: swapping would otherwise leave a stale pointer.
+  std::sort(skies.begin(), skies.end(), [&](Sky const& a, Sky const& b)
   {
     return glm::distance(pos, a.pos) > glm::distance(pos, b.pos);
   });
 
+  Sky* default_sky = nullptr;
   for (auto& sky : skies)
   {
-    float distance_to_light = glm::distance(pos, sky.pos);
+    sky.weight = 0.f;
+    if (!default_sky && (sky.global || sky.pos == glm::vec3(0, 0, 0)))
+      default_sky = &sky;
+  }
 
-    if (default_sky == &sky || distance_to_light > sky.r2)
-    {
-      sky.weight = 0.f;
+  for (auto& sky : skies)
+  {
+    if (&sky == default_sky)
       continue;
-    }
+
+    float const distance_to_light = glm::distance(pos, sky.pos);
+    if (distance_to_light > sky.r2)
+      continue;
 
     float const length_of_falloff = sky.r2 - sky.r1;
     if (length_of_falloff > 1e-6f)
@@ -1005,26 +1216,26 @@ Sky* Skies::findSkyWeights(glm::vec3 pos)
         sky.weight = 1.0f;
     }
     else
-    {
-      sky.weight = (distance_to_light <= sky.r2) ? 1.0f : 0.0f;
-    }
+      sky.weight = 1.0f;
   }
 
-  // Light zones
-  glm::vec2 const pos_2d = glm::vec2(pos.x, pos.z);
-  for (auto& lightzone : zoneLightsWotlk)
+  // ZoneLight polygons were pinning Light 7759 (param 3535, apricot fog) from 2 km
+  // away. The client shot is the nearest Light.db2 spheres — not that zone.
+  bool any_local = false;
+  for (auto const& sky : skies)
   {
-    if (math::is_inside_of_aabb_2d(pos_2d, lightzone._extents[0], lightzone._extents[1]))
+    if (&sky == default_sky)
+      continue;
+    if (sky.weight > 0.f)
     {
-      bool inside = math::is_inside_of_polygon(pos_2d, lightzone.points);
-
-      if (inside)
-      {
-        Sky* sky = findSkyById(lightzone.lightId);
-        if (sky)
-          sky->weight = 1.0f;
-      }
+      any_local = true;
+      break;
     }
+  }
+  if (!any_local)
+  {
+    if (Sky* nearest = closest_local_sky(skies, pos))
+      nearest->weight = 1.f;
   }
 
   return default_sky;
@@ -1050,16 +1261,18 @@ Sky* Skies::findClosestSkyByWeight()
 
 Sky* Skies::findClosestSkyByDistance(glm::vec3 pos)
 {
-    if (skies.size() == 0)
+    if (skies.empty())
         return nullptr;
 
+    if (Sky* local = closest_local_sky(skies, pos))
+      return local;
+
     Sky* closest = &skies[0];
-    float distance = 1000000.f;
+    float distance = glm::distance(pos, closest->pos);
     for (auto& sky : skies)
     {
-        float distanceToCenter = glm::distance(pos, sky.pos);
-
-        if (distanceToCenter <= sky.r2 && distanceToCenter < distance)
+        float const distanceToCenter = glm::distance(pos, sky.pos);
+        if (distanceToCenter < distance)
         {
             distance = distanceToCenter;
             closest = &sky;
@@ -1082,27 +1295,39 @@ void Skies::setCurrentParam(int param_id)
 
 void Skies::apply_light_data_fog(LightDataKeyframe const& kf)
 {
-  // Modern LightData often leaves FogEnd at 0 and drives atmosphere via height/density.
-  // Inventing FogEnd=6500 and then applying a tiny FogScaler (e.g. 0.005 on Exile's Reach)
-  // made FogStart ~32 yd and the world vanish into distance fog inside local light zones.
-  if (kf.fog_end == 0.f)
-  {
-    _fog_distance = 6500.f;
-    _fog_multiplier = 0.92f;
-  }
-  else
-  {
-    _fog_distance = kf.fog_end;
-    _fog_multiplier = kf.fog_scaler == 0.f ? 0.1f : kf.fog_scaler;
-  }
-  _fog_density = kf.fog_density;
+  // Modern LightData often leaves FogEnd at 0. wowdev CalcColors still replaces
+  // FogEnd with the camera far clip once it is past ~28 yards; FogStart =
+  // clip * FogScaler + FogStartOffset. Skipping that left mountain peaks
+  // unfogged (height fog only affects the slab below FogHeight). FogScaler 0
+  // is treated as the Boralus outdoor 0.2 ramp in shading_fog_range().
+  constexpr float kCullFogEndYards = 6500.f;
+  constexpr float kMinDistanceFogEndYards = 10.f;
+  // Client clamps FogScaler to [-1,1] before FogStart = FogEnd * FogScaler
+  // (wowdev Day_night_cycle). LightData ships values up to 1000, which inverts the range.
+  float const scaler_clamped = std::clamp(kf.fog_scaler, -1.f, 1.f);
+  _light_fog_scaler = scaler_clamped;
+  _main_fog_start = kf.main_fog_start;
+  _main_fog_end = kf.main_fog_end;
+  _fog_start_offset = kf.fog_start_offset;
+
+  float distance_end = kf.fog_end;
+  if (distance_end < kMinDistanceFogEndYards)
+    distance_end = kf.main_fog_end;
+
+  _has_distance_fog = true;
+  _fog_distance = (distance_end < kMinDistanceFogEndYards) ? kCullFogEndYards : distance_end;
+  _fog_multiplier = std::max(0.f, scaler_clamped);
+  _fog_density = std::max(kf.fog_density, 0.f);
   _cloud_density = kf.cloud_density;
   _end_fog_color = kf.end_fog_color;
   _end_fog_color_distance = kf.end_fog_color_distance;
+  _sun_fog_color = kf.sun_fog_color;
+  _sun_fog_strength = kf.sun_fog_strength;
   _fog_height_color = kf.fog_height_color;
   _fog_height = kf.fog_height;
   _fog_height_scaler = kf.fog_height_scaler;
   _fog_height_density = kf.fog_height_density;
+  _fog_z_scalar = kf.fog_z_scalar;
   for (int i = 0; i < 4; ++i)
   {
     _fog_height_coeff[i] = kf.fog_height_coeff[i];
@@ -1112,52 +1337,400 @@ void Skies::apply_light_data_fog(LightDataKeyframe const& kf)
 
 void Skies::blend_light_data_fog(LightDataKeyframe const& kf, float weight, float weight_remain)
 {
-  // Only blend classic distance fog when this keyframe actually defines FogEnd.
-  // FogScaler alone (with FogEnd==0) must not pull FogStart down to a few dozen yards.
-  if (kf.fog_end != 0.f)
+  float const scaler = std::clamp(kf.fog_scaler, -1.f, 1.f);
+  _light_fog_scaler = _light_fog_scaler * weight_remain + scaler * weight;
+
+  constexpr float kCullFogEndYards = 6500.f;
+  float src_end = kf.fog_end;
+  if (src_end < 10.f)
+    src_end = kf.main_fog_end;
+  if (src_end < 10.f)
+    src_end = kCullFogEndYards;
+  float const src_mult = std::max(0.f, scaler);
+  if (!_has_distance_fog)
   {
-    _fog_distance = _fog_distance * weight_remain + kf.fog_end * weight;
-    float const scaler = kf.fog_scaler == 0.f ? 0.1f : kf.fog_scaler;
-    _fog_multiplier = _fog_multiplier * weight_remain + scaler * weight;
+    _has_distance_fog = true;
+    _fog_distance = src_end;
+    _fog_multiplier = src_mult;
   }
-  if (kf.fog_density != 0.f)
+  else
+  {
+    _fog_distance = _fog_distance * weight_remain + src_end * weight;
+    _fog_multiplier = _fog_multiplier * weight_remain + src_mult * weight;
+  }
+  _main_fog_start = _main_fog_start * weight_remain + kf.main_fog_start * weight;
+  _main_fog_end = _main_fog_end * weight_remain + kf.main_fog_end * weight;
+  _fog_start_offset = _fog_start_offset * weight_remain + kf.fog_start_offset * weight;
+  if (kf.fog_density > 0.f)
     _fog_density = _fog_density * weight_remain + kf.fog_density * weight;
   _cloud_density = _cloud_density * weight_remain + kf.cloud_density * weight;
-  _end_fog_color = glm::mix(_end_fog_color, kf.end_fog_color, weight);
+  // Unset LightData colors are 0. Mixing them in turns ochre fog black, then
+  // density/height ease to 0 and the fog looks like it "disables itself".
+  if (usable_fog_rgb(kf.end_fog_color))
+    _end_fog_color = glm::mix(_end_fog_color, kf.end_fog_color, weight);
   if (kf.end_fog_color_distance != 0.f)
     _end_fog_color_distance = _end_fog_color_distance * weight_remain + kf.end_fog_color_distance * weight;
-  _fog_height_color = glm::mix(_fog_height_color, kf.fog_height_color, weight);
-  _fog_height = _fog_height * weight_remain + kf.fog_height * weight;
-  _fog_height_scaler = _fog_height_scaler * weight_remain + kf.fog_height_scaler * weight;
-  _fog_height_density = _fog_height_density * weight_remain + kf.fog_height_density * weight;
-  for (int i = 0; i < 4; ++i)
+  if (usable_fog_rgb(kf.sun_fog_color))
+    _sun_fog_color = glm::mix(_sun_fog_color, kf.sun_fog_color, weight);
+  _sun_fog_strength = _sun_fog_strength * weight_remain + kf.sun_fog_strength * weight;
+  bool const src_height_fog = kf.fog_height_density > 0.05f || kf.fog_height > 10.f;
+  if (src_height_fog)
   {
-    _fog_height_coeff[i] = _fog_height_coeff[i] * weight_remain + kf.fog_height_coeff[i] * weight;
-    _main_fog_coeff[i] = _main_fog_coeff[i] * weight_remain + kf.main_fog_coeff[i] * weight;
+    if (usable_fog_rgb(kf.fog_height_color))
+      _fog_height_color = glm::mix(_fog_height_color, kf.fog_height_color, weight);
+    _fog_height = _fog_height * weight_remain + kf.fog_height * weight;
+    _fog_height_scaler = _fog_height_scaler * weight_remain + kf.fog_height_scaler * weight;
+    _fog_height_density = _fog_height_density * weight_remain + kf.fog_height_density * weight;
+    _fog_z_scalar = _fog_z_scalar * weight_remain + kf.fog_z_scalar * weight;
+    for (int i = 0; i < 4; ++i)
+    {
+      _fog_height_coeff[i] = _fog_height_coeff[i] * weight_remain + kf.fog_height_coeff[i] * weight;
+      _main_fog_coeff[i] = _main_fog_coeff[i] * weight_remain + kf.main_fog_coeff[i] * weight;
+    }
   }
 }
 
-bool Skies::update_sky_colors(glm::vec3 pos, int time, bool global_only)
+void Skies::capture_atmos_state(AtmosState& out) const
+{
+  out.color_set = color_set;
+  out.river_shallow_alpha = _river_shallow_alpha;
+  out.river_deep_alpha = _river_deep_alpha;
+  out.ocean_shallow_alpha = _ocean_shallow_alpha;
+  out.ocean_deep_alpha = _ocean_deep_alpha;
+  out.glow = _glow;
+  out.fog_distance = _fog_distance;
+  out.fog_multiplier = _fog_multiplier;
+  out.light_fog_scaler = _light_fog_scaler;
+  out.has_distance_fog = _has_distance_fog;
+  out.celestial_glow = _celestial_glow;
+  out.cloud_density = _cloud_density;
+  out.unknown_float_param4 = _unknown_float_param4;
+  out.unknown_float_param5 = _unknown_float_param5;
+  out.fog_density = _fog_density;
+  out.end_fog_color = _end_fog_color;
+  out.end_fog_color_distance = _end_fog_color_distance;
+  out.sun_fog_color = _sun_fog_color;
+  out.sun_fog_strength = _sun_fog_strength;
+  out.disable_sun_fog = _disable_sun_fog;
+  out.fog_height_color = _fog_height_color;
+  out.fog_height = _fog_height;
+  out.fog_height_scaler = _fog_height_scaler;
+  out.fog_height_density = _fog_height_density;
+  out.fog_z_scalar = _fog_z_scalar;
+  out.main_fog_start = _main_fog_start;
+  out.main_fog_end = _main_fog_end;
+  out.fog_start_offset = _fog_start_offset;
+  for (int i = 0; i < 4; ++i)
+  {
+    out.fog_height_coeff[i] = _fog_height_coeff[i];
+    out.main_fog_coeff[i] = _main_fog_coeff[i];
+  }
+  out.fog_rate = _fog_rate;
+}
+
+void Skies::apply_atmos_state(AtmosState const& s)
+{
+  color_set = s.color_set;
+  _river_shallow_alpha = s.river_shallow_alpha;
+  _river_deep_alpha = s.river_deep_alpha;
+  _ocean_shallow_alpha = s.ocean_shallow_alpha;
+  _ocean_deep_alpha = s.ocean_deep_alpha;
+  _glow = s.glow;
+  _fog_distance = s.fog_distance;
+  _fog_multiplier = s.fog_multiplier;
+  _light_fog_scaler = s.light_fog_scaler;
+  _has_distance_fog = s.has_distance_fog;
+  _celestial_glow = s.celestial_glow;
+  _cloud_density = s.cloud_density;
+  _unknown_float_param4 = s.unknown_float_param4;
+  _unknown_float_param5 = s.unknown_float_param5;
+  _fog_density = s.fog_density;
+  _end_fog_color = s.end_fog_color;
+  _end_fog_color_distance = s.end_fog_color_distance;
+  _sun_fog_color = s.sun_fog_color;
+  _sun_fog_strength = s.sun_fog_strength;
+  _disable_sun_fog = s.disable_sun_fog;
+  _fog_height_color = s.fog_height_color;
+  _fog_height = s.fog_height;
+  _fog_height_scaler = s.fog_height_scaler;
+  _fog_height_density = s.fog_height_density;
+  _fog_z_scalar = s.fog_z_scalar;
+  _main_fog_start = s.main_fog_start;
+  _main_fog_end = s.main_fog_end;
+  _fog_start_offset = s.fog_start_offset;
+  for (int i = 0; i < 4; ++i)
+  {
+    _fog_height_coeff[i] = s.fog_height_coeff[i];
+    _main_fog_coeff[i] = s.main_fog_coeff[i];
+  }
+  _fog_rate = s.fog_rate;
+}
+
+void Skies::mix_atmos_state(AtmosState& io, AtmosState const& target, float t)
+{
+  t = std::clamp(t, 0.f, 1.f);
+  for (int i = 0; i < NUM_SkyColorNames; ++i)
+  {
+    if (i == SKY_FOG_COLOR && !usable_fog_rgb(target.color_set[i]))
+      continue;
+    io.color_set[i] = glm::mix(io.color_set[i], target.color_set[i], t);
+  }
+
+  io.river_shallow_alpha = glm::mix(io.river_shallow_alpha, target.river_shallow_alpha, t);
+  io.river_deep_alpha = glm::mix(io.river_deep_alpha, target.river_deep_alpha, t);
+  io.ocean_shallow_alpha = glm::mix(io.ocean_shallow_alpha, target.ocean_shallow_alpha, t);
+  io.ocean_deep_alpha = glm::mix(io.ocean_deep_alpha, target.ocean_deep_alpha, t);
+  io.glow = glm::mix(io.glow, target.glow, t);
+  io.fog_distance = glm::mix(io.fog_distance, target.fog_distance, t);
+  io.fog_multiplier = glm::mix(io.fog_multiplier, target.fog_multiplier, t);
+  io.light_fog_scaler = glm::mix(io.light_fog_scaler, target.light_fog_scaler, t);
+  io.celestial_glow = glm::mix(io.celestial_glow, target.celestial_glow, t);
+  io.cloud_density = glm::mix(io.cloud_density, target.cloud_density, t);
+  io.unknown_float_param4 = glm::mix(io.unknown_float_param4, target.unknown_float_param4, t);
+  io.unknown_float_param5 = glm::mix(io.unknown_float_param5, target.unknown_float_param5, t);
+  bool const target_has_fog = target.fog_density > 1e-3f
+    || target.fog_height_density > 0.05f
+    || target.fog_height > 10.f;
+  if (target.fog_density > 1e-3f)
+    io.fog_density = glm::mix(io.fog_density, target.fog_density, t);
+  else if (!target_has_fog)
+    io.fog_density = glm::mix(io.fog_density, 0.f, t);
+  if (usable_fog_rgb(target.end_fog_color))
+    io.end_fog_color = glm::mix(io.end_fog_color, target.end_fog_color, t);
+  if (target.end_fog_color_distance > 1e-3f)
+    io.end_fog_color_distance = glm::mix(io.end_fog_color_distance, target.end_fog_color_distance, t);
+  if (usable_fog_rgb(target.sun_fog_color))
+    io.sun_fog_color = glm::mix(io.sun_fog_color, target.sun_fog_color, t);
+  io.sun_fog_strength = glm::mix(io.sun_fog_strength, target.sun_fog_strength, t);
+  if (usable_fog_rgb(target.fog_height_color))
+    io.fog_height_color = glm::mix(io.fog_height_color, target.fog_height_color, t);
+  if (target.fog_height_density > 0.05f || target.fog_height > 10.f)
+  {
+    io.fog_height = glm::mix(io.fog_height, target.fog_height, t);
+    io.fog_height_scaler = glm::mix(io.fog_height_scaler, target.fog_height_scaler, t);
+    io.fog_height_density = glm::mix(io.fog_height_density, target.fog_height_density, t);
+    io.fog_z_scalar = glm::mix(io.fog_z_scalar, target.fog_z_scalar, t);
+  }
+  else if (!target_has_fog)
+    io.fog_height_density = glm::mix(io.fog_height_density, 0.f, t);
+  io.main_fog_start = glm::mix(io.main_fog_start, target.main_fog_start, t);
+  io.main_fog_end = glm::mix(io.main_fog_end, target.main_fog_end, t);
+  io.fog_start_offset = glm::mix(io.fog_start_offset, target.fog_start_offset, t);
+  float target_hcoeff = 0.f;
+  for (int i = 0; i < 4; ++i)
+    target_hcoeff += std::abs(target.fog_height_coeff[i]);
+  if (target_hcoeff > 1e-5f)
+  {
+    for (int i = 0; i < 4; ++i)
+    {
+      io.fog_height_coeff[i] = glm::mix(io.fog_height_coeff[i], target.fog_height_coeff[i], t);
+      io.main_fog_coeff[i] = glm::mix(io.main_fog_coeff[i], target.main_fog_coeff[i], t);
+    }
+  }
+  io.fog_rate = glm::mix(io.fog_rate, target.fog_rate, t);
+
+  // Flags snap mid-transition so distance/density fog mode matches the destination zone.
+  if (t >= 0.35f)
+  {
+    io.has_distance_fog = target.has_distance_fog;
+    io.disable_sun_fog = target.disable_sun_fog;
+  }
+}
+
+bool Skies::atmos_state_near(AtmosState const& a, AtmosState const& b)
+{
+  auto nearf = [](float x, float y) { return std::abs(x - y) < 1e-3f; };
+  auto nearv = [&](glm::vec3 const& x, glm::vec3 const& y) {
+    return glm::length(x - y) < 2e-3f;
+  };
+
+  if (a.has_distance_fog != b.has_distance_fog || a.disable_sun_fog != b.disable_sun_fog)
+    return false;
+  if (!nearf(a.fog_distance, b.fog_distance) || !nearf(a.fog_multiplier, b.fog_multiplier))
+    return false;
+  if (!nearf(a.light_fog_scaler, b.light_fog_scaler))
+    return false;
+  if (!nearf(a.fog_density, b.fog_density) || !nearf(a.fog_height, b.fog_height))
+    return false;
+  if (!nearf(a.fog_height_density, b.fog_height_density) || !nearf(a.fog_height_scaler, b.fog_height_scaler))
+    return false;
+  if (!nearf(a.fog_z_scalar, b.fog_z_scalar))
+    return false;
+  if (!nearv(a.fog_height_color, b.fog_height_color) || !nearv(a.sun_fog_color, b.sun_fog_color))
+    return false;
+  if (!nearv(a.end_fog_color, b.end_fog_color) || !nearf(a.sun_fog_strength, b.sun_fog_strength))
+    return false;
+  if (!nearv(a.color_set[LIGHT_GLOBAL_DIFFUSE], b.color_set[LIGHT_GLOBAL_DIFFUSE]))
+    return false;
+  if (!nearv(a.color_set[SKY_FOG_COLOR], b.color_set[SKY_FOG_COLOR]))
+    return false;
+  return true;
+}
+
+//! Diagnostic: one line per sky recalc, so it is visible at a glance which fog values
+//! track the clock and which are frozen. Writes next to the executable.
+void Skies::dump_fog_state(int time, glm::vec3 const& pos) const
+{
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> const lock(mutex);
+
+  static int remaining = 2000;
+  if (remaining-- <= 0)
+  {
+    return;
+  }
+
+  static std::ofstream file(
+      (QCoreApplication::applicationDirPath() + "/noggit_fog_dump.txt").toStdString()
+      , std::ios::out | std::ios::trunc);
+
+  if (!file.is_open())
+  {
+    return;
+  }
+
+  glm::vec3 const fog = color_set[SKY_FOG_COLOR];
+  glm::vec3 const atmos = atmosphere_fog_color();
+
+  float start = 0.f;
+  float end = 0.f;
+  shading_fog_range(true, kModernViewDistanceYards, start, end);
+
+  file << "t=" << time
+       << " pos=(" << int(pos.x) << "," << int(pos.y) << "," << int(pos.z) << ")"
+       << " skies=" << numSkies
+       << " closest_id=" << _closest_light_id
+       << " speed=" << _camera_speed_yds
+       << " blend=" << _atmos_blend_elapsed << "/" << _atmos_blend_duration
+       << " SKY_FOG_COLOR=(" << fog.x << "," << fog.y << "," << fog.z << ")"
+       << " atmos_color=(" << atmos.x << "," << atmos.y << "," << atmos.z << ")"
+       << " atmos_amount=" << atmosphere_sky_amount()
+       << " has_distance_fog=" << (_has_distance_fog ? 1 : 0)
+       << " fog_end=" << fog_distance_end()
+       << " fog_start=" << fog_distance_start()
+       << " main_fog_end=" << _main_fog_end
+       << " density=" << _fog_density
+       << " height=" << _fog_height
+       << " height_scaler=" << _fog_height_scaler
+       << " height_density=" << _fog_height_density
+       << " z_scalar=" << _fog_z_scalar
+       << " scaler=" << _light_fog_scaler
+       << " start_offset=" << _fog_start_offset
+       << " fog_rate=" << _fog_rate
+       << " shading_start=" << start
+       << " shading_end=" << end
+       << " zones=" << zoneLightsWotlk.size();
+  if (Sky const* box = find_skybox_source(skies, zoneLightsWotlk, pos))
+  {
+    auto param_opt = box->getCurrentParam();
+    file << " skybox_light=" << box->getId()
+         << " skybox_param=" << (param_opt.has_value() ? param_opt.value()->Id : 0)
+         << " skybox_zone=" << (box->zone_light ? 1 : 0);
+  }
+  file << "\n";
+
+  std::vector<Sky const*> ordered;
+  ordered.reserve(skies.size());
+  for (Sky const& sky : skies)
+    ordered.push_back(&sky);
+  std::sort(ordered.begin(), ordered.end(), [](Sky const* a, Sky const* b)
+  {
+    if (a->weight != b->weight)
+      return a->weight > b->weight;
+    return a->getId() < b->getId();
+  });
+
+  int listed = 0;
+  constexpr int k_list = 8;
+  for (Sky const* sky : ordered)
+  {
+    if (sky->weight <= 0.f && listed >= 1)
+    {
+      file << "    (" << (skies.size() - listed) << " more weight=0)\n";
+      break;
+    }
+    if (listed++ >= k_list)
+    {
+      file << "    (" << (skies.size() - k_list) << " more)\n";
+      break;
+    }
+
+    float const dist = glm::distance(pos, sky->pos);
+
+    file << "    light id=" << sky->getId()
+         << " global=" << (sky->global ? 1 : 0)
+         << " zone=" << (sky->zone_light ? 1 : 0)
+         << " pos=(" << int(sky->pos.x) << "," << int(sky->pos.y) << "," << int(sky->pos.z) << ")"
+         << " r1=" << sky->r1
+         << " r2=" << sky->r2
+         << " dist=" << dist
+         << " weight=" << sky->weight
+         << " has_param=" << (sky->getCurrentParam().has_value() ? 1 : 0)
+         << " has_skybox=" << (sky_has_skybox(*sky) ? 1 : 0)
+         << "\n";
+  }
+
+  file.flush();
+}
+
+bool Skies::update_sky_colors(glm::vec3 pos, int time, bool global_only, float animtime_ms)
 {
   if (numSkies == 0)
   {
     return false;
   }
 
-  // Zone weights barely change for small camera moves; avoid sorting all skies every frame while flying.
-  constexpr float k_min_sky_recalc_dist_sq = 80.f * 80.f;
+  float dt_sec = 0.f;
+  if (_last_animtime_ms >= 0.f)
+  {
+    // animtime can wrap or jump when the map reloads; clamp to a sane frame.
+    float const raw = (animtime_ms - _last_animtime_ms) * 0.001f;
+    dt_sec = (raw > 0.f && raw < 0.25f) ? raw : 0.f;
+  }
+  _last_animtime_ms = animtime_ms;
+
+  // Recalc spatial blend often while moving so falloff rings feed the temporal ease.
+  constexpr float k_min_sky_recalc_dist_sq = 2.f * 2.f;
   glm::vec3 const delta = pos - _last_pos;
   float const dist_sq = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
 
-  if (_last_time == time && !_force_update && dist_sq < k_min_sky_recalc_dist_sq)
+  bool const force = _force_update;
+  bool const need_recalc = force || _last_time != time || dist_sq >= k_min_sky_recalc_dist_sq
+                           || !_atmos_initialized;
+
+  if (!need_recalc && !_atmos_blending)
   {
     return false;
   }
+
+  AtmosState display_before{};
+  if (need_recalc && _atmos_initialized && !force)
+    capture_atmos_state(display_before);
+
+  if (need_recalc)
+  {
   _force_update = false;
+
+  if (_last_recalc_animtime_ms >= 0.f && dist_sq > 0.f)
+  {
+    float const move_dt = (animtime_ms - _last_recalc_animtime_ms) * 0.001f;
+    if (move_dt > 1e-4f && move_dt < 5.f)
+    {
+      float const speed = std::sqrt(dist_sq) / move_dt;
+      _camera_speed_yds = glm::mix(_camera_speed_yds, speed, 0.35f);
+    }
+  }
+  _last_recalc_animtime_ms = animtime_ms;
 
   bool const modern = noggit_use_modern_sky_lights();
 
   Sky* default_sky = findSkyWeights(pos);
+
+  Sky* const primary = findClosestSkyByWeight();
+  int const new_closest_id = primary
+    ? primary->getId()
+    : (default_sky ? default_sky->getId() : 0);
+  bool const closest_changed = _closest_light_id != -1 && new_closest_id != _closest_light_id;
 
   // initialize lightning with default(global) light
   if (default_sky && default_sky->getCurrentParam().has_value())
@@ -1174,17 +1747,24 @@ bool Skies::update_sky_colors(glm::vec3 pos, int time, bool global_only)
         apply_light_data_fog(kf);
       else
       {
+        _has_distance_fog = true;
         _fog_distance = 6500.0f;
         _fog_multiplier = 0.92f;
+        _light_fog_scaler = 0.1f;
+        _fog_density = 0.f;
+        _sun_fog_color = glm::vec3(0.f);
+        _sun_fog_strength = 1.f;
       }
     }
     else
     {
+      _has_distance_fog = true;
       float fog_distance = default_sky->floatParamFor(SKY_FOG_DISTANCE, time);
       _fog_distance = fog_distance == 0.0f ? 6500.0f : fog_distance;
 
       float fog_multiplier = default_sky->floatParamFor(SKY_FOG_MULTIPLIER, time);
       _fog_multiplier = fog_multiplier == 0.0f ? 0.1f : fog_multiplier;
+      _light_fog_scaler = _fog_multiplier;
     }
 
     _celestial_glow = default_sky->floatParamFor(SKY_CELESTIAL_GLOW, time);
@@ -1224,10 +1804,15 @@ bool Skies::update_sky_colors(glm::vec3 pos, int time, bool global_only)
     }
 
     _fog_multiplier = 0.1f;
+    _light_fog_scaler = 0.1f;
+    _has_distance_fog = true;
     _fog_distance = 6500.0f;
     _fog_density = 0.f;
     _end_fog_color = glm::vec3(0.f);
     _end_fog_color_distance = 0.f;
+    _sun_fog_color = glm::vec3(0.f);
+    _sun_fog_strength = 1.f;
+    _disable_sun_fog = false;
     _celestial_glow = 1.0f;
     _cloud_density = 1.0f;
     _unknown_float_param4 = 1.0f;
@@ -1259,6 +1844,8 @@ bool Skies::update_sky_colors(glm::vec3 pos, int time, bool global_only)
             continue;
           }
           auto timed_color = sky.colorFor(i, time);
+          if (i == SKY_FOG_COLOR && !usable_fog_rgb(timed_color))
+            continue;
           color_set[i] = glm::mix(color_set[i], timed_color, sky.weight);
         }
 
@@ -1283,7 +1870,10 @@ bool Skies::update_sky_colors(glm::vec3 pos, int time, bool global_only)
 
             float fog_multiplier = sky.floatParamFor(SKY_FOG_MULTIPLIER, time);
             if (fog_multiplier != 0.0f)
+            {
               _fog_multiplier = (_fog_multiplier * sky_weight_remain) + (fog_multiplier * sky.weight);
+              _light_fog_scaler = _fog_multiplier;
+            }
           }
 
           _celestial_glow = (_celestial_glow * sky_weight_remain) + (sky.floatParamFor(SKY_CELESTIAL_GLOW, time) * sky.weight);
@@ -1308,26 +1898,107 @@ bool Skies::update_sky_colors(glm::vec3 pos, int time, bool global_only)
     }
   }
 
-  // fog_distance_end()/start() already convert classic ×36 storage; reuse for fogRate.
-  const float fogEnd = fog_distance_end();
-  const float fogStart = fog_distance_start();
-  const float fogRange = fogEnd - fogStart;
-
-  constexpr float fogFarClip = 1583.333374f;
-
-  if (fogRange <= fogFarClip)
+  // Highest-weight skybox flags (sun-fog disable, etc.).
+  _disable_sun_fog = false;
   {
-    _fog_rate = ((1.0f - (fogRange / fogFarClip)) * 5.5f) + 1.5f;
+    float best_weight = -1.f;
+    for (Sky const& sky : skies)
+    {
+      if (sky.weight <= best_weight)
+        continue;
+      auto param_opt = sky.getCurrentParam();
+      if (!param_opt.has_value())
+        continue;
+      best_weight = sky.weight;
+      _disable_sun_fog = (param_opt.value()->skyboxFlags & LIGHT_SKYBOX_DISABLE_SUN_FOG) != 0;
+    }
+  }
+
+  // Classic WotLK uses an exponent > 1 so fog piles up in a short range.
+  // Modern: quadratic-style rate over the visual-horizon FogStart/FogEnd.
+  if (noggit_use_modern_sky_lights())
+  {
+    _fog_rate = 2.0f;
+  }
+  else if (_has_distance_fog)
+  {
+    const float fogEnd = fog_distance_end();
+    const float fogStart = fog_distance_start();
+    const float fogRange = fogEnd - fogStart;
+
+    constexpr float fogFarClip = 1583.333374f;
+
+    if (fogRange <= fogFarClip)
+    {
+      _fog_rate = ((1.0f - (fogRange / fogFarClip)) * 5.5f) + 1.5f;
+    }
+    else
+    {
+      _fog_rate = 1.5f;
+    }
   }
   else
   {
+    // Density/height atmosphere: keep a mild classic exponent if distance fog is re-enabled mid-blend.
     _fog_rate = 1.5f;
   }
 
   _last_pos = pos;
   _last_time = time;
 
+  capture_atmos_state(_atmos_target);
+
+  if (!_atmos_initialized || force)
+  {
+    _atmos_initialized = true;
+    _atmos_blending = false;
+    _atmos_blend_elapsed = 0.f;
+    _closest_light_id = new_closest_id;
+  }
+  else if (closest_changed)
+  {
+    _atmos_from = display_before;
+    _atmos_blend_elapsed = 0.f;
+    _atmos_blend_duration = closest_light_blend_duration(_camera_speed_yds);
+    _atmos_blending = true;
+    _closest_light_id = new_closest_id;
+  }
+  else if (!_atmos_blending)
+  {
+    apply_atmos_state(_atmos_target);
+    _closest_light_id = new_closest_id;
+  }
+  else
+  {
+    _closest_light_id = new_closest_id;
+  }
+  } // need_recalc
+
+  if (_atmos_blending)
+  {
+    float blend_dt = dt_sec;
+    if (blend_dt <= 0.f)
+      blend_dt = 1.f / 60.f;
+
+    _atmos_blend_elapsed += blend_dt;
+    float const duration = std::max(_atmos_blend_duration, 0.001f);
+    float const u = std::clamp(_atmos_blend_elapsed / duration, 0.f, 1.f);
+    float const s = glm::smoothstep(0.f, 1.f, u);
+
+    AtmosState cur = _atmos_from;
+    mix_atmos_state(cur, _atmos_target, s);
+    apply_atmos_state(cur);
+
+    if (u >= 1.f || atmos_state_near(cur, _atmos_target))
+    {
+      apply_atmos_state(_atmos_target);
+      _atmos_blending = false;
+      _atmos_blend_elapsed = duration;
+    }
+  }
+
   _need_color_buffer_update = true;
+  dump_fog_state(time, pos);
   return true;
 }
 
@@ -1342,8 +2013,12 @@ bool Skies::draw(glm::mat4x4 const& model_view
                 /*, bool draw_particles*/
                 , bool draw_skybox
                 , OutdoorLightStats const& light_stats
+                , bool draw_fog
+                , OpenGL::program* particles_program
+                , OpenGL::program* ribbons_program
                 )
 {
+  (void)draw_fog;
   if (numSkies == 0)
   {
     return false;
@@ -1372,6 +2047,8 @@ bool Skies::draw(glm::mat4x4 const& model_view
        
       shader.uniform("model_view_projection", projection * model_view);
       shader.uniform("camera_pos", glm::vec3(camera_pos.x, camera_pos.y, camera_pos.z));
+      shader.uniform("atmos_fog_color", atmosphere_fog_color());
+      shader.uniform("atmos_fog_amount", atmosphere_sky_amount());
 
       gl.drawElements(GL_TRIANGLES, _indices_count, GL_UNSIGNED_SHORT, nullptr);
     }
@@ -1382,48 +2059,50 @@ bool Skies::draw(glm::mat4x4 const& model_view
     bool combine_flag = false;
     bool has_skybox = false;
 
-    // Prefer the highest-weight sky that actually has a skybox model.
-    Sky* best_sky = nullptr;
-    float best_weight = 0.f;
-    for (Sky& sky : skies)
-    {
-      auto param_opt = sky.getCurrentParam();
-      if (sky.weight > best_weight && param_opt.has_value() && param_opt.value()->skybox)
-      {
-        best_weight = sky.weight;
-        best_sky = &sky;
-      }
-    }
+    Sky* best_sky = find_skybox_source(skies, zoneLightsWotlk, camera_pos);
 
-    auto const draw_sky_model = [&](ModelInstance& model, SkyParam* curr_param, float weight, bool full_day)
+    auto const draw_sky_model = [&](ModelInstance& model, float weight, int skybox_flags)
     {
       model.model->trans = weight;
       model.pos = camera_pos;
-      model.scale = 0.1f;
+
+      // The dome is centred on the camera, so its scale does not change how much sky it
+      // covers — but it does decide whether the frustum eats it. A fixed 0.1 pulled the
+      // cloud sheets inside the 1.0 near plane, and clipping a sheet against the near
+      // plane cuts it along a straight line, which is what showed up as hard edges
+      // slicing across the sky. Size it off the model's own bounds so any skybox lands
+      // well clear of the near plane and still inside the far plane.
+      float const radius = std::max(model.model->bounding_box_radius, 1e-3f);
+      float const target = std::max(200.f, cull_distance * 0.5f);
+      model.scale = target / radius;
       model.recalcExtents();
 
       OpenGL::M2RenderState model_render_state;
       model_render_state.tex_arrays = {0, 0};
       model_render_state.tex_indices = {0, 0};
       model_render_state.tex_unit_lookups = {-1, -1};
-      gl.blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-      gl.disable(GL_BLEND);
-      gl.depthMask(GL_TRUE);
+      // Unlit like the client. The dome is camera-centered but scaled to hundreds of
+      // yards so the near plane does not slice it — world fog would otherwise replace
+      // the whole skybox. Keep unfogged locked across every M2 batch.
+      model_render_state.unlit = true;
+      model_render_state.unfogged = true;
+      model_render_state.force_unfogged = true;
       m2_shader.uniform("blend_mode", 0);
-      m2_shader.uniform("unfogged", static_cast<int>(model_render_state.unfogged));
-      m2_shader.uniform("unlit",  static_cast<int>(model_render_state.unlit));
+      m2_shader.uniform("unfogged", 1);
+      m2_shader.uniform("unlit", 1);
       m2_shader.uniform("tex_unit_lookup_1", 0);
       m2_shader.uniform("tex_unit_lookup_2", 0);
       m2_shader.uniform("terrain_uv_mask", 0);
       m2_shader.uniform("pixel_shader", 0);
+      m2_shader.uniform("sky_atmos_amount", atmosphere_sky_amount());
+      m2_shader.uniform("sky_atmos_color", atmosphere_fog_color());
 
-      int skyboxtime = animtime;
-      if (full_day && curr_param && (curr_param->skyboxFlags & LIGHT_SKYBOX_FULL_DAY))
-      {
-        unsigned int anim_lenght = model.model->get_anim_lenght(0);
-        float day_fraction = static_cast<float>(time % DAY_DURATION) / DAY_DURATION;
-        skyboxtime = static_cast<int>(day_fraction * anim_lenght);
-      }
+      // FULL_DAY skyboxes follow Time: HH:MM. Everything else loops on World::animtime
+      // (scrolling clouds, particles). Sky models are not in models_to_draw, so
+      // WorldRender never clears anim_calculated for them — do that here or the
+      // first pose is reused forever.
+      int const skyboxtime = skybox_playback_animtime(animtime, time, model.model->get_anim_lenght(0), skybox_flags);
+      model.model->anim_calculated = false;
 
       model.model->renderer()->draw(model_view
                                    , model
@@ -1436,6 +2115,12 @@ bool Skies::draw(glm::mat4x4 const& model_view
                                    , display_mode::in_3D
                                    , true
                                    , true);
+
+      model.model->renderer()->drawPlacementEffects(model_view
+                                                   , model.transformMatrix()
+                                                   , projection * model_view
+                                                   , particles_program
+                                                   , ribbons_program);
     };
 
     if (best_sky)
@@ -1445,10 +2130,11 @@ bool Skies::draw(glm::mat4x4 const& model_view
       if ((curr_param->skyboxFlags & LIGHT_SKYBOX_COMBINE))
         combine_flag = true;
 
-      draw_sky_model(curr_param->skybox.value(), curr_param, best_sky->weight, true);
+      float const box_weight = std::max(best_sky->weight, 1.f);
+      draw_sky_model(curr_param->skybox.value(), box_weight, curr_param->skyboxFlags);
 
       if (curr_param->celestial_skybox.has_value())
-        draw_sky_model(curr_param->celestial_skybox.value(), curr_param, best_sky->weight, true);
+        draw_sky_model(curr_param->celestial_skybox.value(), box_weight, curr_param->skyboxFlags);
     }
     // if it's night, draw the stars
     if (light_stats.nightIntensity > 0 && (combine_flag || !has_skybox))
@@ -1462,16 +2148,20 @@ bool Skies::draw(glm::mat4x4 const& model_view
       model_render_state.tex_arrays = {0, 0};
       model_render_state.tex_indices = {0, 0};
       model_render_state.tex_unit_lookups = {-1, -1};
-      gl.blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-      gl.disable(GL_BLEND);
-      gl.depthMask(GL_TRUE);
+      model_render_state.unlit = true;
+      model_render_state.unfogged = true;
+      model_render_state.force_unfogged = true;
       m2_shader.uniform("blend_mode", 0);
-      m2_shader.uniform("unfogged", static_cast<int>(model_render_state.unfogged));
-      m2_shader.uniform("unlit",  static_cast<int>(model_render_state.unlit));
+      m2_shader.uniform("unfogged", 1);
+      m2_shader.uniform("unlit", 1);
       m2_shader.uniform("tex_unit_lookup_1", 0);
       m2_shader.uniform("tex_unit_lookup_2", 0);
       m2_shader.uniform("terrain_uv_mask", 0);
       m2_shader.uniform("pixel_shader", 0);
+      m2_shader.uniform("sky_atmos_amount", atmosphere_sky_amount());
+      m2_shader.uniform("sky_atmos_color", atmosphere_fog_color());
+
+      stars.model->anim_calculated = false;
     
       stars.model->renderer()->draw(model_view
                                    , stars
@@ -1484,9 +2174,16 @@ bool Skies::draw(glm::mat4x4 const& model_view
                                    , display_mode::in_3D
                                    , true
                                    , true);
+
+      stars.model->renderer()->drawPlacementEffects(model_view
+                                                   , stars.transformMatrix()
+                                                   , projection * model_view
+                                                   , particles_program
+                                                   , ribbons_program);
     }
   }
 
+  m2_shader.uniform("sky_atmos_amount", 0.f);
 
   return true;
 }
@@ -1566,6 +2263,7 @@ float Skies::ocean_deep_alpha() const
 float Skies::fog_distance_end() const
 {
   // Classic Light.dbc FogEnd is stored ×36; modern LightData FogEnd is already yards.
+  // When modern FogEnd==0, `_fog_distance` is a cull/horizon fallback only.
   if (noggit_use_modern_sky_lights())
     return _fog_distance;
   return _fog_distance / 36.f;
@@ -1579,6 +2277,50 @@ float Skies::fog_distance_start() const
 float Skies::fog_distance_multiplier() const
 {
   return _fog_multiplier;
+}
+
+bool Skies::has_distance_fog() const
+{
+  return _has_distance_fog;
+}
+
+void Skies::shading_fog_range(bool draw_fog, float view_distance, float& start, float& end) const
+{
+  start = 0.f;
+  end = 0.f;
+  if (!draw_fog)
+    return;
+
+  // wowdev CalcColors replaces FogEnd with the camera far clip once FogEnd is
+  // past ~28 yards. Noggit's editor far plane is 10000 yards; using that as
+  // FogEnd stretched the ramp so harbor mountains (2–4k yards) stayed sharp.
+  // Complete the fade at the visual horizon; stay fully fogged to far clip.
+  float const clip = std::max(view_distance, 1.f);
+  end = noggit_use_modern_sky_lights()
+    ? std::min(clip, kModernDistanceFogEndYards)
+    : clip;
+
+  // wowdev: FogScaler is clamped to [-1,1], then max(0) before
+  // FogStart = FogEnd * FogScaler + FogStartOffset.
+  float scaler = std::max(0.f, std::clamp(_light_fog_scaler, -1.f, 1.f));
+  // Most Kul Tiras params store FogEnd=0 and FogScaler=0 (height fog only).
+  // Boralus outdoor LightData 1629 uses FogScaler 0.2 — a slow ramp to far clip.
+  constexpr float kSlowDistanceFogScaler = 0.2f;
+  if (scaler < 1e-4f)
+    scaler = kSlowDistanceFogScaler;
+
+  start = end * scaler + _fog_start_offset;
+  if (_main_fog_start > 0.f)
+    start = std::max(start, _main_fog_start);
+
+  if (start >= end)
+    start = end * kSlowDistanceFogScaler;
+  start = std::clamp(start, 0.f, end - 1.f);
+}
+
+float Skies::light_fog_scaler() const
+{
+  return _light_fog_scaler;
 }
 
 float Skies::celestial_glow() const
@@ -1611,6 +2353,21 @@ float Skies::fogRate() const
   return _fog_rate;
 }
 
+glm::vec3 Skies::atmosphere_fog_color() const
+{
+  glm::vec3 c = color_set[SKY_FOG_COLOR];
+  if (!usable_fog_rgb(c))
+    c = color_set[SKY_COLOR_SMOG];
+  if (!usable_fog_rgb(c))
+    c = color_set[SKY_COLOR_BAND2];
+  return c;
+}
+
+float Skies::atmosphere_sky_amount() const
+{
+  return 0.12f;
+}
+
 float Skies::fog_density() const
 {
   return _fog_density;
@@ -1624,6 +2381,21 @@ glm::vec3 Skies::end_fog_color() const
 float Skies::end_fog_color_distance() const
 {
   return _end_fog_color_distance;
+}
+
+glm::vec3 Skies::sun_fog_color() const
+{
+  return _sun_fog_color;
+}
+
+float Skies::sun_fog_strength() const
+{
+  return _sun_fog_strength;
+}
+
+bool Skies::sun_fog_enabled() const
+{
+  return !_disable_sun_fog;
 }
 
 glm::vec3 Skies::fog_height_color() const
@@ -1644,6 +2416,11 @@ float Skies::fog_height_scaler() const
 float Skies::fog_height_density() const
 {
   return _fog_height_density;
+}
+
+float Skies::fog_z_scalar() const
+{
+  return _fog_z_scalar;
 }
 
 std::array<float, 4> Skies::fog_height_coeff() const
@@ -1700,11 +2477,14 @@ void main()
 
 in vec3 f_color;
 
+uniform vec3 atmos_fog_color;
+uniform float atmos_fog_amount;
+
 out vec4 out_color;
 
 void main()
 {
-  out_color = vec4(f_color, 1.);
+  out_color = vec4(mix(f_color, atmos_fog_color, clamp(atmos_fog_amount, 0.0, 1.0)), 1.0);
 }
 )code" }
     }

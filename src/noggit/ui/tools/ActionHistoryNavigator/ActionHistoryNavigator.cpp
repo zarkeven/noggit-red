@@ -80,8 +80,13 @@ ActionHistoryNavigator::ActionHistoryNavigator(QWidget* parent)
           , [=](int index)
           {
             QSignalBlocker const blocker(action_mgr);
-            emit currentActionChanged((_action_stack->count() - (_action_stack->count() - index)) - 1);
-            action_mgr->setCurrentAction((_action_stack->count() - index) - 1);
+            if (_action_stack->count() <= 0)
+              return;
+            int const target = (_action_stack->count() - index) - 1;
+            if (target < 0)
+              return;
+            emit currentActionChanged(static_cast<unsigned>(target));
+            action_mgr->setCurrentAction(static_cast<unsigned>(target));
           });
 
   updateStackSizeLabel();

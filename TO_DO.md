@@ -36,7 +36,7 @@ These were never committed to git and were not fully captured in agent transcrip
 ### Point / spot lights — re-apply fixes (lost with file deletion)
 
 - [ ] Load `_lgt.wdt` via `MPHD.lgtFileDataID` when path lookup fails (retail Midnight maps)
-- [ ] MPL/MSLT positions: ADT-local → world on load; world → ADT-local on save
+- [x] MPL/MSLT positions: server/GPS ↔ client on load/save (retail + MapUpconverter); legacy client/ADT-local still accepted on load
 - [ ] Auto-enable `_draw_point_lights` + `_draw_point_light_spheres` when entering point light tool (mirror sound emitters)
 - [ ] Confirm View toolbar toggles and editor list populate after map reload
 
@@ -74,7 +74,6 @@ These were never committed to git and were not fully captured in agent transcrip
 - Auto size,tile and rotation works now also if you have copy model size and rotation activated.
 - In Holes mode you can now alos edit the full chunk if you hold down the ALT key during edit.
 - Water save
-- Water fix for custom added water
 - better Vertics Rendering ( Hanfer )
 - After you have saved the selection works not. Fixed.
 
@@ -110,3 +109,14 @@ These were never committed to git and were not fully captured in agent transcrip
 - If DBC save Light/skybox editor. Icon is already in. Shold show then light centers with a model and perhaps sice as circle on ground if possible.
 - Add texture set function. You must select 4 textures and the full adt get cleard with this. Should replace clear texture assist
 - Only one selection for all. In the moment holes and all other use different selection types. THe old selection also produce holse somewhere on the map
+
+### Later — Light.db2 authoring (Shadowlands)
+
+Not in the split-ADT / Map.db2 create pass. When we come back to it, use the WDC3 writer so users can create and edit modern light tables (parity with the WotLK Light.dbc editor / wizard default row):
+
+- `Light.db2` continent lights / light points (`ContinentID`, `GameCoords`, falloffs, `LightParamsID[8]`)
+- `LightParams.db2` / `LightData.db2` (and skybox rows if the editor needs them)
+- Skip `gLightDB` on SL; wire the existing light UI (`Sky.cpp` / Light editor) at `ClientDatabase` instead of DBC
+- Optionally seed a default global light when creating a new map (today’s Eastern Kingdoms clone)
+
+New SL maps may have no continent light until this exists. Do not write `Light.dbc` on SL.

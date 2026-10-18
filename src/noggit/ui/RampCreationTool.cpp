@@ -3,6 +3,8 @@
 #include <noggit/ui/RampCreationTool.hpp>
 #include <noggit/MapView.h>
 
+#include <algorithm>
+#include <QtGui/QHideEvent>
 #include <QtWidgets/QGridLayout>
 #include <QtWidgets/QHBoxLayout>
 #include <QtWidgets/QLabel>
@@ -23,14 +25,24 @@ namespace Noggit::Ui
     auto* main_layout = new QVBoxLayout(this);
     main_layout->setSpacing(8);
 
+    auto* hint = new QLabel(
+      tr("Terrain updates live. Drag the gizmo to move a point, or click a colored handle to select it. "
+         "Create Ramp commits an undo step. Closing discards uncommitted changes."),
+      this);
+    hint->setWordWrap(true);
+    main_layout->addWidget(hint);
+
     auto* row_pick = new QHBoxLayout();
     _pick_first = new QPushButton(tr("Pick First Location"), this);
     _pick_second = new QPushButton(tr("Pick Second Location"), this);
+    _pick_first->setCheckable(true);
+    _pick_second->setCheckable(true);
     row_pick->addWidget(_pick_first);
     row_pick->addWidget(_pick_second);
     main_layout->addLayout(row_pick);
 
     _create = new QPushButton(tr("Create Ramp"), this);
+    _create->setToolTip(tr("Commit the live ramp to the terrain as an undoable action."));
     main_layout->addWidget(_create);
 
     _first_label = new QLabel(tr("First: (not set)"), this);
@@ -82,16 +94,14 @@ namespace Noggit::Ui
       emit createRampRequested();
     });
 
-    connect(_radius_slider, &QSlider::valueChanged, this, [this](int)
+    auto live_update = [this](int)
     {
       if (_map_view)
-        _map_view->invalidate();
-    });
-    connect(_cap_slider, &QSlider::valueChanged, this, [this](int)
-    {
-      if (_map_view)
-        _map_view->invalidate();
-    });
+        _map_view->updateLiveRampPreview();
+    };
+    connect(_radius_slider, &QSlider::valueChanged, this, live_update);
+    connect(_cap_slider, &QSlider::valueChanged, this, live_update);
+    connect(_blend_slider, &QSlider::valueChanged, this, live_update);
 
     setMinimumWidth(320);
     updatePickButtonHighlight();
@@ -142,6 +152,16 @@ namespace Noggit::Ui
     else
       _second_label->setText(tr("Second: (not set)"));
     updateCreateEnabled();
+    updatePickButtonHighlight();
+  }
+
+  void RampCreationTool::hideEvent(QHideEvent* event)
+  {
+    QWidget::hideEvent(event);
+    if (isMinimized())
+      return;
+    if (_map_view)
+      _map_view->onRampToolWindowHidden();
   }
 
   void RampCreationTool::updatePickButtonHighlight()

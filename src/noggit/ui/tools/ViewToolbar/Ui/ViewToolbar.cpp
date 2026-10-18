@@ -286,11 +286,13 @@ ViewToolbar::ViewToolbar(MapView* mapView)
               mapView->getWorld()->renderer()->markTerrainParamsUniformBlockDirty();
           });
 
-  SliderAction* climb_value = new SliderAction(tr("Climb maximum value"), 0, 1570, 856, tr("degrees"),
+  // Milliradians. 820/1000 rad = 46.98 degrees, the closest slider step to 47.
+  constexpr int kDefaultClimbMilliRadians = 820;
+  SliderAction* climb_value = new SliderAction(tr("Climb maximum value"), 0, 1570, kDefaultClimbMilliRadians, tr("degrees"),
       std::function<int(int v)>() = [&](int v) {
           float radian = float(v) / 1000.f;
           float degrees = radian * (180.0 / 3.141592653589793238463);
-          return int(degrees);
+          return static_cast<int>(degrees + 0.5f);
       });
 
   connect(climb_value->slider(), &QSlider::valueChanged, [mapView](int value)
@@ -303,7 +305,7 @@ ViewToolbar::ViewToolbar(MapView* mapView)
   PushButtonAction* climb_reset_slider = new PushButtonAction(tr("Reset"));
   connect(climb_reset_slider->pushbutton(), &QPushButton::clicked, [climb_value]()
           {
-              climb_value->slider()->setValue(856);
+              climb_value->slider()->setValue(kDefaultClimbMilliRadians);
           });
 
   _climb_secondary_tool.push_back(climb_icon);

@@ -4,6 +4,7 @@
 #include <noggit/MapHeaders.h>
 #include <noggit/rendering/RealtimeGpuShadowMap.hpp>
 #include <noggit/rendering/RealtimeSunDirection.hpp>
+#include <noggit/rendering/LightCookieAtlas.hpp>
 #include <noggit/errorHandling.h>
 #include <noggit/Log.h>
 #include <noggit/rendering/PointLightFlicker.hpp>
@@ -14,9 +15,12 @@
 #include <noggit/application/NoggitApplication.hpp>
 #include <noggit/ModernLightTables.hpp>
 #include <noggit/DBC.h>
+#include <noggit/ChunkWater.hpp>
 #include <noggit/MapChunk.h>
 #include <noggit/MapTile.h>
 #include <noggit/TileIndex.hpp>
+#include <noggit/liquid_layer.hpp>
+#include <noggit/rendering/LiquidRender.hpp>
 #include <noggit/MinimapRenderSettings.hpp>
 #include <noggit/Misc.h>
 #include <noggit/Model.h>
@@ -24,6 +28,7 @@
 #include <noggit/ModelManager.h>
 #include <noggit/project/CurrentProject.hpp>
 #include <noggit/WMOInstance.h>
+#include <noggit/WmoTerrainCut.hpp>
 #include <noggit/World.h>
 #include <noggit/ui/tools/ChunkManipulator/ChunkClipboard.hpp>
 
@@ -61,7 +66,9 @@
 
 #include <glm/gtc/constants.hpp>
 #include <glm/gtx/euler_angles.hpp>
+#include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 namespace
 {
@@ -79,69 +86,251 @@ namespace
 
   static constexpr std::size_t kMaxTexLayerBillboardInstances = 24576u;
 
-  struct saved_shadow_pass_gl_state
+  //! Where in the day cycle the crossfade combiners sit, for models that carry
+  //! day/dusk/night variants of a texture as consecutive layers. 0 is the day layer,
+  //! 1/3 dusk, 2/3 night, wrapping back to day.
+  //!
+  //! World::time counts half-minutes, so 2880 is a full day: 0 midnight, 1440 noon. The
+  //! client's own fade curve is not documented anywhere, so this spaces the three evenly
+  //! and anchors the day layer at noon — putting dusk near 8pm and night near 4am.
+  static float day_night_blend_from_time(float world_time)
   {
-    GLint viewport[4] {};
-    GLboolean color_mask[4] {};
-    GLboolean cull_face_enabled = GL_FALSE;
-    GLboolean polygon_offset_fill_enabled = GL_FALSE;
-    GLboolean depth_mask = GL_TRUE;
-    GLint depth_func = GL_LEQUAL;
-    GLint framebuffer = 0;
+    constexpr float day_length = 2880.f;
+    constexpr float noon = 1440.f;
 
-    saved_shadow_pass_gl_state()
-    {
-      gl.getIntegerv (GL_VIEWPORT, viewport);
-      gl.getBooleanv (GL_COLOR_WRITEMASK, color_mask);
-      cull_face_enabled = gl.isEnabled (GL_CULL_FACE);
-      polygon_offset_fill_enabled = gl.isEnabled (GL_POLYGON_OFFSET_FILL);
-      gl.getBooleanv (GL_DEPTH_WRITEMASK, &depth_mask);
-      gl.getIntegerv (GL_DEPTH_FUNC, &depth_func);
-      gl.getIntegerv (GL_FRAMEBUFFER_BINDING, &framebuffer);
-    }
-
-    ~saved_shadow_pass_gl_state()
-    {
-      gl.bindFramebuffer (GL_FRAMEBUFFER, static_cast<GLuint> (framebuffer));
-      gl.viewport (viewport[0], viewport[1], viewport[2], viewport[3]);
-      gl.colorMask (color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
-      gl.depthMask (depth_mask);
-
-      if (cull_face_enabled)
-      {
-        gl.enable (GL_CULL_FACE);
-      }
-      else
-      {
-        gl.disable (GL_CULL_FACE);
-      }
-
-      if (polygon_offset_fill_enabled)
-      {
-        gl.enable (GL_POLYGON_OFFSET_FILL);
-      }
-      else
-      {
-        gl.disable (GL_POLYGON_OFFSET_FILL);
-      }
-
-      gl.depthFunc (depth_func);
-      gl.activeTexture (GL_TEXTURE0);
-    }
-
-    saved_shadow_pass_gl_state (saved_shadow_pass_gl_state const&) = delete;
-    saved_shadow_pass_gl_state& operator= (saved_shadow_pass_gl_state const&) = delete;
-  };
+    float const t = std::fmod(std::fmod(world_time - noon, day_length) + day_length, day_length);
+    return t / day_length;
+  }
 
   static void restore_main_render_gl_state()
   {
-    gl.bindFramebuffer (GL_FRAMEBUFFER, 0);
     gl.disable (GL_CULL_FACE);
     gl.disable (GL_POLYGON_OFFSET_FILL);
     gl.depthFunc (GL_LEQUAL);
     gl.colorMask (GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     gl.depthMask (GL_TRUE);
     gl.activeTexture (GL_TEXTURE0);
+  }
+
+  void configure_liquid_depth_tex()
+  {
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+  }
+
+  void configure_liquid_color_tex()
+  {
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+  }
+
+  void bind_terrain_cut(OpenGL::Scoped::use_program& shader, Noggit::TerrainCutGpuPack const& pack)
+  {
+    shader.uniform("terrain_cut_enabled", pack.enabled);
+    shader.uniform("terrain_cut_volume_count", pack.volume_count);
+    shader.uniform("terrain_cut_volume_start", pack.volume_start);
+    shader.uniform("terrain_cut_volume_nplanes", pack.volume_nplanes);
+    shader.uniform("terrain_cut_planes", pack.planes);
+  }
+
+  void draw_terrain_cut_debug(Noggit::Rendering::Primitives::Line& line_render
+                            , glm::mat4x4 const& mvp
+                            , Noggit::TerrainCutGpuPack const& pack)
+  {
+    if (pack.volumes.empty())
+    {
+      return;
+    }
+
+    glm::vec4 const plane_color(0.15f, 0.85f, 1.0f, 0.95f);
+    glm::vec4 const normal_color(1.0f, 0.55f, 0.1f, 1.0f);
+
+    for (Noggit::TerrainCutVolume const& volume : pack.volumes)
+    {
+      glm::vec3 const diag = volume.aabb_max - volume.aabb_min;
+      float const half = 0.35f * std::max(glm::length(diag), 8.f);
+
+      for (glm::vec4 const& pl : volume.planes)
+      {
+        glm::vec3 n(pl.x, pl.y, pl.z);
+        float const nlen = glm::length(n);
+        if (nlen < 1e-5f)
+        {
+          continue;
+        }
+        n /= nlen;
+        float const d = pl.w / nlen;
+
+        glm::vec3 center = volume.center - n * (glm::dot(n, volume.center) + d);
+        glm::vec3 tangent = (std::abs(n.y) < 0.9f) ? glm::vec3(0.f, 1.f, 0.f) : glm::vec3(1.f, 0.f, 0.f);
+        glm::vec3 b1 = glm::normalize(glm::cross(n, tangent));
+        glm::vec3 b2 = glm::cross(n, b1);
+
+        glm::vec3 const c0 = center + (b1 + b2) * half;
+        glm::vec3 const c1 = center + (b1 - b2) * half;
+        glm::vec3 const c2 = center + (-b1 - b2) * half;
+        glm::vec3 const c3 = center + (-b1 + b2) * half;
+
+        std::vector<glm::vec3> quad{ c0, c1, c2, c3, c0 };
+        line_render.draw(mvp, quad, plane_color, false);
+        std::vector<glm::vec3> nrm{ center, center + n * (half * 0.35f) };
+        line_render.draw(mvp, nrm, normal_color, false);
+      }
+    }
+  }
+
+  // Sample MH2O / MCLQ height at XZ. Returns false when that column has no liquid.
+  bool sample_liquid_surface_y(World* world, float x, float z, float& out_y)
+  {
+    if (!world)
+    {
+      return false;
+    }
+
+    TileIndex const tile_index(glm::vec3(x, 0.f, z));
+    if (!world->mapIndex.tileLoaded(tile_index))
+    {
+      return false;
+    }
+
+    MapTile* tile = world->mapIndex.getTile(tile_index);
+    if (!tile || tile->loading_failed())
+    {
+      return false;
+    }
+
+    int const cx = static_cast<int>(std::floor((x - tile->xbase) / CHUNKSIZE));
+    int const cz = static_cast<int>(std::floor((z - tile->zbase) / CHUNKSIZE));
+    if (cx < 0 || cx > 15 || cz < 0 || cz > 15)
+    {
+      return false;
+    }
+
+    ChunkWater* chunk_water = tile->Water.getChunk(cx, cz);
+    if (!chunk_water)
+    {
+      return false;
+    }
+
+    auto* layers = chunk_water->getLayers();
+    if (!layers || layers->empty())
+    {
+      return false;
+    }
+
+    float const local_x = x - chunk_water->xbase;
+    float const local_z = z - chunk_water->zbase;
+    int ix = static_cast<int>(std::floor(local_x / UNITSIZE));
+    int iz = static_cast<int>(std::floor(local_z / UNITSIZE));
+    ix = std::clamp(ix, 0, 7);
+    iz = std::clamp(iz, 0, 7);
+    float const fx = std::clamp(local_x / UNITSIZE - static_cast<float>(ix), 0.f, 1.f);
+    float const fz = std::clamp(local_z / UNITSIZE - static_cast<float>(iz), 0.f, 1.f);
+
+    bool any = false;
+    float best = std::numeric_limits<float>::lowest();
+
+    for (liquid_layer& layer : *layers)
+    {
+      if (layer.empty() || !layer.hasSubchunk(ix, iz))
+      {
+        continue;
+      }
+
+      auto const& verts = layer.getVertices();
+      float const h00 = verts[static_cast<std::size_t>(iz) * 9 + static_cast<std::size_t>(ix)].position.y;
+      float const h10 = verts[static_cast<std::size_t>(iz) * 9 + static_cast<std::size_t>(ix) + 1].position.y;
+      float const h01 = verts[static_cast<std::size_t>(iz + 1) * 9 + static_cast<std::size_t>(ix)].position.y;
+      float const h11 = verts[static_cast<std::size_t>(iz + 1) * 9 + static_cast<std::size_t>(ix) + 1].position.y;
+      float const h0 = h00 + (h10 - h00) * fx;
+      float const h1 = h01 + (h11 - h01) * fx;
+      best = std::max(best, h0 + (h1 - h0) * fz);
+      any = true;
+    }
+
+    if (!any)
+    {
+      return false;
+    }
+
+    out_y = best;
+    return true;
+  }
+
+  // Lily pads / foam sit on the plane (draw after water). Hanging kelp / pond
+  // grass intersect it (draw before water with depth write so water covers the
+  // submerged part and the rest pokes through). Pivot-only tests fail for
+  // models whose origin is above the surface (7xp_hangingseaweedlong_*).
+  bool m2_instance_on_or_above_liquid(World* world, Model* model, glm::mat4x4 const& xform)
+  {
+    if (!model)
+    {
+      return false;
+    }
+
+    glm::vec3 const origin(xform[3]);
+    float water_y = 0.f;
+    if (!sample_liquid_surface_y(world, origin.x, origin.z, water_y))
+    {
+      return false;
+    }
+
+    glm::vec3 const mn = model->bounding_box_min;
+    glm::vec3 const mx = model->bounding_box_max;
+    float min_y = std::numeric_limits<float>::max();
+    for (int i = 0; i < 8; ++i)
+    {
+      glm::vec3 const corner(
+        (i & 1) ? mx.x : mn.x
+      , (i & 2) ? mx.y : mn.y
+      , (i & 4) ? mx.z : mn.z
+      );
+      min_y = std::min(min_y, (xform * glm::vec4(corner, 1.f)).y);
+    }
+
+    constexpr float kSurfaceSlack = 4.0f;
+    return min_y >= water_y - kSurfaceSlack;
+  }
+
+  void split_m2s_by_liquid(
+    World* world
+  , tsl::robin_map<Model*, std::vector<glm::mat4x4>> const& models_to_draw
+  , tsl::robin_map<Model*, std::vector<glm::mat4x4>>& through_water
+  , tsl::robin_map<Model*, std::vector<glm::mat4x4>>& above_water
+  )
+  {
+    through_water.clear();
+    above_water.clear();
+
+    for (auto const& pair : models_to_draw)
+    {
+      if (!pair.first)
+      {
+        continue;
+      }
+
+      bool const fx_over_water = pair.first->renderer()
+        && pair.first->renderer()->compositesOverWater();
+
+      for (glm::mat4x4 const& xform : pair.second)
+      {
+        if (fx_over_water || m2_instance_on_or_above_liquid(world, pair.first, xform))
+        {
+          above_water[pair.first].push_back(xform);
+        }
+        else
+        {
+          through_water[pair.first].push_back(xform);
+        }
+      }
+    }
   }
 
   static float distance_sq (glm::vec3 const& a, glm::vec3 const& b)
@@ -251,6 +440,7 @@ namespace
     shader.uniform("shadow_darkness", 1.f);
     shader.uniform("sun_shadow_matrix", glm::mat4(1.f));
     shader.uniform("sun_shadow_light_dir", glm::vec3(0.f, -1.f, 0.f));
+    shader.uniform("sun_shadow_texel_size", 1.f / static_cast<float>(std::max(shadow_map.map_size(), 1)));
     shader.uniform("sun_shadow_depth", k_shadow_tex_unit);
 
     gl.activeTexture(GL_TEXTURE0 + k_shadow_tex_unit);
@@ -269,6 +459,11 @@ namespace
     gl.activeTexture(GL_TEXTURE0 + k_shadow_tex_unit);
     gl.bindTexture(GL_TEXTURE_2D, shadow_map.depth_texture());
     gl.activeTexture(GL_TEXTURE0);
+  }
+
+  static void bind_point_light_cookies(Noggit::Rendering::LightCookieAtlas const& atlas)
+  {
+    atlas.bind(Noggit::Rendering::LightCookieAtlas::kTextureUnit);
   }
 
   static glm::vec4 tex_layer_digit_color(int n)
@@ -369,7 +564,6 @@ namespace
   }
 
   static constexpr std::size_t kMaxMccvVizInstances = 12288u;
-  static constexpr float kMccvVizBallScale = 6.f;
 
   // Saves/restores GL_COLOR_WRITEMASK for a depth-only prepass.
   struct scoped_color_mask
@@ -403,6 +597,34 @@ namespace
   {
     float const mx = std::max ({ light.spot_gizmo_scale.x, light.spot_gizmo_scale.y, light.spot_gizmo_scale.z });
     return std::max (light.spotlight_radius * mx, 0.5f);
+  }
+
+  float point_light_shade_radius (World::PointLight const& light)
+  {
+    float radius = std::max(0.0f, light.attenuation_end);
+    if (light.light_type == World::MapLightType::Spot)
+      radius = std::max(radius, spot_effective_cone_length(light));
+    return radius;
+  }
+
+  //! Lower is better. Lights on the look ray beat lights beside/behind the camera
+  //! so a torch-lined street keeps shading as you look down it.
+  float point_light_view_score (World::PointLight const& light
+                               , glm::vec3 const& camera_pos
+                               , glm::vec3 const& camera_forward)
+  {
+    float const radius = point_light_shade_radius(light);
+    if (light.intensity <= 1e-5f || radius <= 1e-5f)
+      return 1.e8f;
+
+    glm::vec3 const to_light = light.position - camera_pos;
+    float const along = glm::dot(to_light, camera_forward);
+    if (along + radius < 0.f)
+      return 1.e7f + glm::length(to_light);
+
+    float const along_clamped = std::max(along, 0.f);
+    glm::vec3 const on_ray = camera_pos + camera_forward * along_clamped;
+    return glm::length(light.position - on_ray) + 0.25f * along_clamped;
   }
 
   void append_light_cone_lines (std::vector<glm::vec3>& out
@@ -443,15 +665,39 @@ namespace
       out.push_back (p);
     }
   }
+
+  void draw_rgb_axis_marker ( Noggit::Rendering::Primitives::Line& line_render
+                            , glm::mat4x4 const& mvp
+                            , glm::vec3 const& origin
+                            , glm::vec3 const& axis_x
+                            , glm::vec3 const& axis_y
+                            , glm::vec3 const& axis_z
+                            , float length)
+  {
+    if (length < 1e-4f)
+      return;
+
+    auto const draw_arm = [&](glm::vec3 const& dir, glm::vec4 const& color)
+    {
+      glm::vec3 const d = glm::normalize(dir);
+      std::vector<glm::vec3> const seg { origin, origin + d * length };
+      line_render.draw(mvp, seg, color, false);
+    };
+
+    draw_arm(axis_x, { 1.f, 0.15f, 0.15f, 1.f });
+    draw_arm(axis_y, { 0.2f, 1.f, 0.2f, 1.f });
+    draw_arm(axis_z, { 0.25f, 0.45f, 1.f, 1.f });
+  }
 }
 
 using namespace Noggit::Rendering;
 
 namespace
 {
-  //! Shader fog still uses Skies::fog_distance_end(); this only relaxes ADT/M2/WMO culling when fog is on.
+  //! Shader fog still uses Skies fog params; this only relaxes ADT/M2/WMO culling when fog is on.
   float draw_cull_distance_with_fog(float view_distance, Skies const& skies)
   {
+    // Density-only atmospheres keep a large cull fallback via fog_distance_end().
     float const fog_end = skies.fog_distance_end();
     constexpr float kFogCullLift = 1.2f;
     constexpr float kMinViewFractionWhenFog = 0.88f;
@@ -464,7 +710,7 @@ WorldRender::WorldRender(World* world)
 : BaseRender()
 , _world(world)
 , _liquid_texture_manager(world->_context)
-, _view_distance(world->_settings->value("view_distance", 2000.f).toFloat() + TILE_RADIUS) // add adt radius to make sure tiles aren't culled too soon, todo: improve adt culling to prevent that from happening
+, _view_distance(world->_settings->value("view_distance", kModernViewDistanceYards).toFloat() + TILE_RADIUS) // add adt radius to make sure tiles aren't culled too soon, todo: improve adt culling to prevent that from happening
 , _cull_distance(0.f)
 , directional_lightning(world->_settings->value("directional_lightning", true).toBool())
 , local_lightning(world->_settings->value("local_lightning", true).toBool())
@@ -484,6 +730,8 @@ void WorldRender::upload()
   {
     _horizon_render = std::make_unique<Noggit::map_horizon::render>(_world->horizon);
   }
+
+  _lod_adt_renderer.upload();
 
   _skies = std::make_unique<Skies>(_world->mapIndex._map_id, _world->_context);
   _outdoor_lighting = std::make_unique<OutdoorLighting>();
@@ -543,6 +791,10 @@ void WorldRender::upload()
 
     std::vector<int> samplers {5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     mcnk_shader.uniform("textures", samplers);
+    mcnk_shader.uniform("point_light_cookies", Noggit::Rendering::LightCookieAtlas::kTextureUnit);
+
+    bind_terrain_cut(mcnk_shader, Noggit::collect_wmo_terrain_cut_volumes(
+      *_world, glm::vec3(0.f), false, false, false));
   }
 
   _m2_program.reset(
@@ -587,11 +839,20 @@ void WorldRender::upload()
       { GL_FRAGMENT_SHADER, OpenGL::shader::src_from_qrc("wmo_fs") },
     });
 
-  _liquid_program.reset(
-    new OpenGL::program{
-      { GL_VERTEX_SHADER, OpenGL::shader::src_from_qrc("liquid_vs") },
-      { GL_FRAGMENT_SHADER, OpenGL::shader::src_from_qrc("liquid_fs") },
-    });
+  _liquid_program.reset();
+  try
+  {
+    _liquid_program.reset(
+      new OpenGL::program{
+        { GL_VERTEX_SHADER, OpenGL::shader::src_from_qrc("liquid_vs") },
+        { GL_FRAGMENT_SHADER, OpenGL::shader::src_from_qrc("liquid_fs") },
+      });
+  }
+  catch (std::exception const& e)
+  {
+    LogError << "WorldRender: liquid shader failed to compile: " << e.what() << std::endl;
+    _liquid_program.reset();
+  }
 
   _sea_level_clip_program.reset(
     new OpenGL::program{
@@ -625,10 +886,14 @@ void WorldRender::upload()
     m2_shader.uniform("bone_matrices", 0);
     m2_shader.uniform("tex1", 1);
     m2_shader.uniform("tex2", 2);
+    m2_shader.uniform("tex3", 3);
+    m2_shader.uniform("tex4", 4);
     m2_shader.uniform("terrain_uv_mask", 0);
     m2_shader.bind_uniform_block("lighting", 1);
     m2_shader.bind_uniform_block("point_lights", 5);
     m2_shader.bind_uniform_block("modern_fog", 6);
+    m2_shader.uniform("sky_atmos_amount", 0.f);
+    m2_shader.uniform("point_light_cookies", Noggit::Rendering::LightCookieAtlas::kTextureUnit);
   }
 
   {
@@ -639,6 +904,7 @@ void WorldRender::upload()
     wmo_program.bind_uniform_block("lighting", 1);
     wmo_program.bind_uniform_block("point_lights", 5);
     wmo_program.bind_uniform_block("modern_fog", 6);
+    wmo_program.uniform("point_light_cookies", Noggit::Rendering::LightCookieAtlas::kTextureUnit);
   }
 
   {
@@ -649,27 +915,39 @@ void WorldRender::upload()
     m2_shader_instanced.uniform("bone_matrices", 0);
     m2_shader_instanced.uniform("tex1", 1);
     m2_shader_instanced.uniform("tex2", 2);
+    m2_shader_instanced.uniform("tex3", 3);
+    m2_shader_instanced.uniform("tex4", 4);
     m2_shader_instanced.uniform("terrain_uv_mask", 0);
+    m2_shader_instanced.uniform("sky_atmos_amount", 0.f);
+    m2_shader_instanced.uniform("point_light_cookies", Noggit::Rendering::LightCookieAtlas::kTextureUnit);
   }
 
+  if (_liquid_program)
   {
     OpenGL::Scoped::use_program liquid_render {*_liquid_program.get()};
 
     setupLiquidChunkBuffers();
     setupLiquidChunkVAO(liquid_render);
 
-    static std::vector<int> liquid_samplers {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    static std::vector<int> liquid_samplers {2, 3, 4, 5, 6, 7};
 
     liquid_render.bind_uniform_block("matrices", 0);
     liquid_render.bind_uniform_block("lighting", 1);
     liquid_render.bind_uniform_block("liquid_layers_params", 4);
+    liquid_render.bind_uniform_block("modern_fog", 6);
     liquid_render.uniform("vertex_data", 0);
+    liquid_render.uniform("scene_depth", 1);
+    liquid_render.uniform("scene_color", 8);
     liquid_render.uniform("texture_samplers", liquid_samplers);
+    liquid_render.uniform("use_scene_depth", 0);
+    liquid_render.uniform("use_scene_color", 0);
   }
 
   setupMccvVizBuffers();
   setupTextureLayerBillboardResources();
   setupSoundEmitterBillboardResources();
+  _light_cookie_atlas.upload();
+  _point_light_sphere_batch.setup();
 
   _sun_shadow_m2_program.reset(
     new OpenGL::program{
@@ -688,6 +966,8 @@ void WorldRender::upload()
     m2_shadow_shader.uniform("bone_matrices", 0);
     m2_shadow_shader.uniform("tex1", 1);
     m2_shadow_shader.uniform("tex2", 2);
+    m2_shadow_shader.uniform("tex3", 3);
+    m2_shadow_shader.uniform("tex4", 4);
     m2_shadow_shader.uniform("terrain_uv_mask", 0);
   }
 
@@ -699,6 +979,11 @@ void WorldRender::upload()
 void WorldRender::invalidateRealtimeShadows()
 {
   _gpu_sun_shadow.invalidate();
+}
+
+void WorldRender::invalidateLodTile(TileIndex const& tile)
+{
+  _lod_adt_renderer.invalidate_tile(tile);
 }
 
 void WorldRender::drawSunShadowDepthPass ( glm::vec3 const& camera_pos
@@ -717,9 +1002,6 @@ void WorldRender::drawSunShadowDepthPass ( glm::vec3 const& camera_pos
     return;
   }
 
-  saved_shadow_pass_gl_state gl_state_guard;
-  (void) gl_state_guard;
-
   Noggit::Rendering::RealtimeGpuShadowMap::ScopedDepthPass const depth_pass { _gpu_sun_shadow };
 
   glm::mat4x4 const& light_view = _gpu_sun_shadow.matrices().view;
@@ -734,9 +1016,19 @@ void WorldRender::drawSunShadowDepthPass ( glm::vec3 const& camera_pos
     wmo_shader.uniform ("model_view", light_view);
     wmo_shader.uniform ("projection", light_projection);
 
+    float const max_wmo_dist = shadow_distance + 256.f;
+    float const max_wmo_dist_sq = max_wmo_dist * max_wmo_dist;
+
     for (WMOInstance* instance : wmos_to_draw)
     {
       if (!instance)
+      {
+        continue;
+      }
+
+      float const dx = instance->pos.x - camera_pos.x;
+      float const dz = instance->pos.z - camera_pos.z;
+      if (dx * dx + dz * dz > max_wmo_dist_sq)
       {
         continue;
       }
@@ -784,8 +1076,9 @@ void WorldRender::drawSunShadowDepthPass ( glm::vec3 const& camera_pos
     m2_shader.uniform ("tex_unit_lookup_1", 0);
     m2_shader.uniform ("tex_unit_lookup_2", 0);
     m2_shader.uniform ("terrain_uv_mask", 0);
-
     std::unordered_map<Model*, std::size_t> empty_boxes;
+    std::vector<glm::mat4x4> shadow_instances;
+    float const max_caster_dist_sq = shadow_distance * shadow_distance;
 
     for (auto const& pair : models_to_draw)
     {
@@ -795,11 +1088,29 @@ void WorldRender::drawSunShadowDepthPass ( glm::vec3 const& camera_pos
         continue;
       }
 
+      shadow_instances.clear();
+      shadow_instances.reserve(pair.second.size());
+      for (glm::mat4x4 const& xform : pair.second)
+      {
+        glm::vec3 const p(xform[3]);
+        float const dx = p.x - camera_pos.x;
+        float const dz = p.z - camera_pos.z;
+        if (dx * dx + dz * dz <= max_caster_dist_sq)
+        {
+          shadow_instances.push_back(xform);
+        }
+      }
+
+      if (shadow_instances.empty())
+      {
+        continue;
+      }
+
       try
       {
         model->renderer()->draw (
           light_view
-        , pair.second
+        , shadow_instances
         , m2_shader
         , model_render_state
         , frustum
@@ -810,12 +1121,13 @@ void WorldRender::drawSunShadowDepthPass ( glm::vec3 const& camera_pos
         , empty_boxes
         , render_settings.display_mode
         , false
-        , true
+        , false
         , false
         , false
         , nullptr
         , false
         , true
+        , M2PassFilter::Opaque
         );
       }
       catch (...)
@@ -843,6 +1155,10 @@ void WorldRender::draw (glm::mat4x4 const& model_view
 
   Noggit::register_crash_render_stage("WorldRender::draw:enter");
 
+  GLint main_fbo = 0;
+  gl.getIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &main_fbo);
+  _main_draw_fbo = static_cast<GLuint>(main_fbo);
+
   glm::mat4x4 const mvp(projection * model_view);
   math::frustum const frustum (mvp);
 
@@ -860,13 +1176,21 @@ void WorldRender::draw (glm::mat4x4 const& model_view
     bool render_local_lightning = render_settings.editing_mode == editing_mode::light
       || local_lightning
       || render_settings.draw_fog;
-    _skies->update_sky_colors(camera_pos, daytime, !render_local_lightning);
+    _skies->update_sky_colors(camera_pos, daytime, !render_local_lightning
+                            , _world->animtime);
     // Refresh every frame so the fog toggle and camera-zone fog params apply immediately
     // (sky recalc can early-out for small camera moves).
     updateLightingUniformBlock(render_settings.draw_fog, camera_pos);
     updateModernFogUniformBlock(render_settings.draw_fog, render_settings.draw_volumetric_fog
                               , camera_pos, render_settings.camera_moved);
-    updatePointLightsUniformBlock(render_settings.draw_point_lights, camera_pos, render_settings.camera_moved);
+    glm::vec3 camera_forward(-model_view[0][2], -model_view[1][2], -model_view[2][2]);
+    if (glm::dot(camera_forward, camera_forward) > 1e-10f)
+      camera_forward = glm::normalize(camera_forward);
+    else
+      camera_forward = glm::vec3(0.f, 0.f, -1.f);
+    updatePointLightsUniformBlock(render_settings.draw_point_lights, camera_pos, camera_forward
+                                , render_settings.camera_moved);
+    bind_point_light_cookies(_light_cookie_atlas);
   }
   else
   {
@@ -1079,8 +1403,13 @@ void WorldRender::draw (glm::mat4x4 const& model_view
     OpenGL::Scoped::use_program m2_shader {*_m2_program.get()};
     m2_shader.uniform("model_view", model_view);
     m2_shader.uniform("projection", projection);
+    m2_shader.uniform("camera", glm::vec3(camera_pos.x, camera_pos.y, camera_pos.z));
+    m2_shader.uniform("day_night_blend", day_night_blend_from_time(_world->time));
     bind_gpu_sun_shadow(m2_shader, render_settings, _gpu_sun_shadow);
+    bind_point_light_cookies(_light_cookie_atlas);
     m2_shader.uniform("realtime_shadows_enabled", 0);
+    m2_shader.uniform("sky_atmos_amount", _skies->atmosphere_sky_amount());
+    m2_shader.uniform("sky_atmos_color", _skies->atmosphere_fog_color());
 
     bool hadSky = false;
 
@@ -1103,10 +1432,14 @@ void WorldRender::draw (glm::mat4x4 const& model_view
                       , frustum
                       , _cull_distance
                       , _world->animtime
+                      , static_cast<int>(_world->time)
                       , render_settings.draw_model_animations
                       , wmo.getExtents()[0]
                       , wmo.getExtents()[1]
                       , wmo.getGroupExtents()
+                      , render_settings.draw_model_animations ? _m2_particles_program.get() : nullptr
+                      , render_settings.draw_model_animations ? _m2_ribbons_program.get() : nullptr
+                      , &mvp
                   );
                 }
 
@@ -1127,7 +1460,14 @@ void WorldRender::draw (glm::mat4x4 const& model_view
           , _world->time
           , render_settings.draw_skybox
           , _outdoor_light_stats
+          , render_settings.draw_fog
+          , render_settings.draw_model_animations ? _m2_particles_program.get() : nullptr
+          , render_settings.draw_model_animations ? _m2_ribbons_program.get() : nullptr
       );
+    }
+    else
+    {
+      m2_shader.uniform("sky_atmos_amount", 0.f);
     }
   }
 
@@ -1137,18 +1477,6 @@ void WorldRender::draw (glm::mat4x4 const& model_view
   _cull_distance = render_settings.draw_fog && _skies
     ? draw_cull_distance_with_fog(_view_distance, *_skies)
     : _view_distance;
-
-  // Draw verylowres heightmap
-  if (!_world->mapIndex.hasAGlobalWMO() && render_settings.draw_fog && render_settings.draw_terrain)
-  {
-    ZoneScopedN("World::draw() : Draw horizon");
-    _horizon_render->draw (model_view, projection, 
-      &_world->mapIndex, _skies->color_set[SKY_FOG_COLOR],
-      _cull_distance,
-      frustum,
-      camera_pos,
-      render_settings.display_mode);
-  }
 
   if (modern_features && render_settings.draw_volumetric_fog && !render_settings.minimap_render
       && (render_settings.editing_mode == editing_mode::light
@@ -1191,6 +1519,15 @@ void WorldRender::draw (glm::mat4x4 const& model_view
   , wmos_to_draw
   );
 
+  if (render_settings.draw_water)
+  {
+    // Must run every frame: models_to_draw holds this frame's instance
+    // matrices. Caching the split on camera_moved left meshes frozen while
+    // rotating/moving objects with a still camera.
+    split_m2s_by_liquid(_world, models_to_draw, _m2_through_water, _m2_above_water);
+    _m2_liquid_split_model_count = models_to_draw.size();
+  }
+
   glm::vec3 const sun_dir = directional_lightning
     ? wow_directional_light_toward_sun (glm::vec3 (
         _lighting_ubo_data.LightDir_FogRate.x
@@ -1202,35 +1539,47 @@ void WorldRender::draw (glm::mat4x4 const& model_view
   if (render_settings.draw_realtime_shadows && can_draw_gpu_sun_shadows (render_settings))
   {
     float const max_shadow_dist = std::min (
-      std::max (700.f, _view_distance * 0.5f)
-    , 1100.f
+      std::max (350.f, _view_distance * 0.25f)
+    , 450.f
     );
-    float const base_ortho_extent = std::min (std::max (max_shadow_dist * 0.5f, 320.f), 800.f);
-    float const ortho_extent = expand_shadow_ortho_for_casters (
-      camera_pos
-    , base_ortho_extent
-    , models_to_draw
-    , wmos_to_draw
-    );
-    _gpu_sun_shadow.prepare_frame (
+    float const ortho_extent = std::min (std::max (max_shadow_dist * 0.45f, 220.f), 360.f);
+    bool const rebake_shadows = _gpu_sun_shadow.prepare_frame (
       camera_pos
     , sun_dir
     , ortho_extent
     , max_shadow_dist * 1.15f
     );
 
-    // Rebake every frame: casters (M2/WMO) move independently of the camera texel snap heuristic.
-    drawSunShadowDepthPass (
-      camera_pos
-    , sun_dir
-    , max_shadow_dist
-    , frustum
-    , render_settings
-    , models_to_draw
-    , wmos_to_draw
-    );
+    if (rebake_shadows)
+    {
+      drawSunShadowDepthPass (
+        camera_pos
+      , sun_dir
+      , max_shadow_dist
+      , frustum
+      , render_settings
+      , models_to_draw
+      , wmos_to_draw
+      );
+      restore_main_render_gl_state();
+      bind_point_light_cookies(_light_cookie_atlas);
+    }
+  }
 
-    restore_main_render_gl_state();
+  bool const want_terrain_cut = render_settings.wmo_terrain_cut
+    && render_settings.draw_wmo
+    && !render_settings.minimap_render;
+  bool const want_terrain_cut_debug = render_settings.draw_wmo_terrain_cut_planes
+    && !render_settings.minimap_render;
+  Noggit::TerrainCutGpuPack terrain_cut_pack = Noggit::collect_wmo_terrain_cut_volumes(
+    *_world
+  , camera_pos
+  , want_terrain_cut || want_terrain_cut_debug
+  , render_settings.draw_hidden_models
+  , render_settings.wmo_terrain_cut_flip);
+  if (!want_terrain_cut)
+  {
+    terrain_cut_pack.enabled = 0;
   }
 
   if (render_settings.draw_terrain && _mcnk_program)
@@ -1246,11 +1595,13 @@ void WorldRender::draw (glm::mat4x4 const& model_view
 
       mcnk_shader.uniform("enable_mists_heightmapping", modern_features);
       bind_gpu_sun_shadow(mcnk_shader, render_settings, _gpu_sun_shadow);
+      bind_point_light_cookies(_light_cookie_atlas);
       mcnk_shader.uniform("albedo_only", 0);
       mcnk_shader.uniform("preview_pass", 0);
       mcnk_shader.uniform("preview_alpha", 1.0f);
       mcnk_shader.uniform("camera", glm::vec3(camera_pos.x, camera_pos.y, camera_pos.z));
       mcnk_shader.uniform("animtime", static_cast<int>(_world->animtime));
+      bind_terrain_cut(mcnk_shader, terrain_cut_pack);
 
       if (render_settings.cursor_type != CursorType::NONE)
       {
@@ -1388,7 +1739,48 @@ void WorldRender::draw (glm::mat4x4 const& model_view
     drawBrushCursorOverlay(mvp, cursor_pos, cursor_color, render_settings);
     drawMccvVertexAltViz(model_view, projection, mvp, camera_pos, cursor_color, render_settings);
     drawTextureLayerCountBillboards(model_view, projection, camera_pos, frustum, render_settings);
-    drawRampPreview(mvp, render_settings);
+    drawRampPreview(mvp, camera_pos, render_settings);
+  }
+
+  if (render_settings.draw_terrain && !render_settings.minimap_render
+      && !_world->mapIndex.hasAGlobalWMO())
+  {
+    if (_world->horizon.take_gpu_dirty())
+    {
+      _horizon_render = std::make_unique<Noggit::map_horizon::render>(_world->horizon);
+    }
+
+    float const user_view_distance = std::max(0.f, _view_distance - static_cast<float>(TILE_RADIUS));
+
+    if (render_settings.draw_lod_adt)
+    {
+      ZoneScopedN("World::draw() : Draw lod adt");
+      _lod_adt_renderer.draw(_world
+                           , model_view
+                           , projection
+                           , camera_pos
+                           , frustum
+                           , user_view_distance
+                           , render_settings.display_mode);
+    }
+
+    if (_horizon_render)
+    {
+      ZoneScopedN("World::draw() : Draw horizon");
+      glm::vec3 horizon_color(0.22f, 0.32f, 0.18f);
+      if (render_settings.draw_fog && _skies)
+      {
+        horizon_color = _skies->atmosphere_fog_color();
+      }
+      _horizon_render->draw(model_view
+                          , projection
+                          , &_world->mapIndex
+                          , horizon_color
+                          , frustum
+                          , camera_pos
+                          , render_settings.display_mode
+                          , render_settings.draw_lod_adt ? &_lod_adt_renderer : nullptr);
+    }
   }
 
   // Sea level as soon as terrain (and terrain-adjacent overlays) have written the depth buffer.
@@ -1413,8 +1805,7 @@ void WorldRender::draw (glm::mat4x4 const& model_view
   // Terrain base-color lookup texture for WMO shader-16 blending (modern clients).
   // Render top-down albedo into an FBO around the camera, then sample it in the WMO shader.
   {
-    QSettings settings;
-    bool const wmo_terrain_blend = settings.value("wmo_terrain_blend", false).toBool();
+    bool const wmo_terrain_blend = render_settings.wmo_terrain_blend;
 
     if (wmo_terrain_blend && modern_features && render_settings.draw_terrain && render_settings.draw_wmo && _mcnk_program)
     {
@@ -1479,6 +1870,7 @@ void WorldRender::draw (glm::mat4x4 const& model_view
         mcnk_shader.uniform("draw_cursor_circle", 0);
         mcnk_shader.uniform("camera", glm::vec3(eye.x, eye.y, eye.z));
         mcnk_shader.uniform("animtime", static_cast<int>(_world->animtime));
+        bind_terrain_cut(mcnk_shader, terrain_cut_pack);
 
         gl.bindVertexArray(_mapchunk_vao);
         gl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, _mapchunk_index);
@@ -1507,6 +1899,7 @@ void WorldRender::draw (glm::mat4x4 const& model_view
         gl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
         _terrain_blend_fbo->release();
+        gl.bindFramebuffer(GL_FRAMEBUFFER, _main_draw_fbo);
         gl.viewport(prev_viewport[0], prev_viewport[1], prev_viewport[2], prev_viewport[3]);
       }
     }
@@ -1556,15 +1949,16 @@ void WorldRender::draw (glm::mat4x4 const& model_view
   if ((render_settings.draw_wmo || _world->mapIndex.hasAGlobalWMO()) && _wmo_program)
   {
     ZoneScopedN("World::draw() : Draw WMOs");
+    try
     {
       OpenGL::Scoped::use_program wmo_program{*_wmo_program.get()};
       wmo_program.uniform("model_view", model_view);
       wmo_program.uniform("projection", projection);
 
       wmo_program.uniform("camera", glm::vec3(camera_pos.x, camera_pos.y, camera_pos.z));
+      wmo_program.uniform("animtime", static_cast<float>(_world->animtime));
 
-      QSettings settings;
-      bool const wmo_terrain_blend = settings.value("wmo_terrain_blend", false).toBool();
+      bool const wmo_terrain_blend = render_settings.wmo_terrain_blend;
       wmo_program.uniform("wmo_terrain_blend_enabled", static_cast<int>(wmo_terrain_blend && _terrain_blend_color_tex != 0));
       wmo_program.uniform("terrain_blend_origin_xz", _terrain_blend_origin_xz);
       wmo_program.uniform("terrain_blend_inv_size", _terrain_blend_inv_size);
@@ -1574,6 +1968,7 @@ void WorldRender::draw (glm::mat4x4 const& model_view
       gl.bindTexture(GL_TEXTURE_2D, wmo_terrain_blend ? _terrain_blend_color_tex : 0);
 
       bind_gpu_sun_shadow(wmo_program, render_settings, _gpu_sun_shadow);
+      bind_point_light_cookies(_light_cookie_atlas);
 
       // make this check per WMO or global WMO with tiles may not work
       bool disable_cull = false;
@@ -1658,6 +2053,8 @@ void WorldRender::draw (glm::mat4x4 const& model_view
                 , render_settings.draw_wmo_exterior
                 , render_settings.render_select_wmo_aabb
                 , render_settings.render_select_wmo_groups_bounds
+                , false
+                , !render_settings.minimap_render
 
             );
           }
@@ -1673,9 +2070,27 @@ void WorldRender::draw (glm::mat4x4 const& model_view
             {
             }
           }
+          catch (...)
+          {
+            LogError << "WMO draw failed for uid " << instance->uid << std::endl;
+          }
         }
       }
     }
+    catch (std::exception const& e)
+    {
+      LogError << "WMO pass failed: " << e.what() << std::endl;
+    }
+    catch (...)
+    {
+      LogError << "WMO pass failed with a non-std exception" << std::endl;
+    }
+
+    gl.activeTexture(GL_TEXTURE0);
+    gl.bindTexture(GL_TEXTURE_BUFFER, 0);
+    gl.bindVertexArray(0);
+    gl.enable(GL_CULL_FACE);
+    gl.depthMask(GL_TRUE);
   }
 
 
@@ -1750,6 +2165,12 @@ void WorldRender::draw (glm::mat4x4 const& model_view
     }
   }
 
+  if (want_terrain_cut_debug)
+  {
+    ZoneScopedN("World::draw() : Draw WMO terrain cut planes");
+    draw_terrain_cut_debug(_line_render, mvp, terrain_cut_pack);
+  }
+
   bool draw_doodads_wmo = render_settings.draw_wmo && render_settings.draw_wmo_doodads;
   // M2s / models (requires instanced program)
   if ((render_settings.draw_models || draw_doodads_wmo || (render_settings.minimap_render && minimap_render_settings->use_filters))
@@ -1759,7 +2180,13 @@ void WorldRender::draw (glm::mat4x4 const& model_view
 
     if (render_settings.draw_model_animations)
     {
-      ModelManager::resetAnim();
+      for (auto const& pair : models_to_draw)
+      {
+        if (pair.first)
+        {
+          pair.first->anim_calculated = false;
+        }
+      }
     }
     /*
     if (_world->need_model_updates)
@@ -1772,121 +2199,165 @@ void WorldRender::draw (glm::mat4x4 const& model_view
       {
         OpenGL::Scoped::use_program m2_shader {*_m2_instanced_program.get()};
 
-        OpenGL::M2RenderState model_render_state;
-        model_render_state.tex_arrays = {0, 0};
-        model_render_state.tex_indices = {0, 0};
-        model_render_state.tex_unit_lookups = {0, 0};
         m2_shader.uniform("model_view", model_view);
         m2_shader.uniform("projection", projection);
-        gl.blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        gl.disable(GL_BLEND);
-        gl.depthMask(GL_TRUE);
-        gl.enable(GL_CULL_FACE);
-        m2_shader.uniform("blend_mode", 0);
-        m2_shader.uniform("unfogged", static_cast<int>(model_render_state.unfogged));
-        m2_shader.uniform("unlit",  static_cast<int>(model_render_state.unlit));
+        m2_shader.uniform("camera", glm::vec3(camera_pos.x, camera_pos.y, camera_pos.z));
+        m2_shader.uniform("day_night_blend", day_night_blend_from_time(_world->time));
         m2_shader.uniform("tex_unit_lookup_1", 0);
         m2_shader.uniform("tex_unit_lookup_2", 0);
         m2_shader.uniform("terrain_uv_mask", 0);
         m2_shader.uniform("pixel_shader", 0);
         bind_gpu_sun_shadow(m2_shader, render_settings, _gpu_sun_shadow);
+        bind_point_light_cookies(_light_cookie_atlas);
 
-        for (auto const& pair : models_to_draw)
+        // Opaque/Alpha_Key first (depth write), then Alpha+ (depth test, no write).
+        // Otherwise later opaque M2s overwrite blended sand/fire that never wrote depth.
+        auto draw_m2_pass = [&](M2PassFilter pass_filter
+          , tsl::robin_map<Model*, std::vector<glm::mat4x4>> const& instance_map
+          , bool force_alpha_depth_write = false)
         {
-          bool is_inclusion_filtered = false;
+          OpenGL::M2RenderState model_render_state;
+          model_render_state.tex_arrays = {0, 0};
+          model_render_state.tex_indices = {0, 0};
+          model_render_state.tex_unit_lookups = {0, 0};
+          model_render_state.force_alpha_depth_write = force_alpha_depth_write;
+          gl.blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+          gl.disable(GL_BLEND);
+          gl.enable(GL_DEPTH_TEST);
+          gl.depthMask(GL_TRUE);
+          gl.enable(GL_CULL_FACE);
+          m2_shader.uniform("blend_mode", 0);
+          m2_shader.uniform("unfogged", static_cast<int>(model_render_state.unfogged));
+          m2_shader.uniform("unlit",  static_cast<int>(model_render_state.unlit));
 
-          // minimap render inclusion filters
-          // per-model
-          if (render_settings.minimap_render && minimap_render_settings->use_filters)
+          for (auto const& pair : instance_map)
           {
-            if (pair.first->file_key().hasFilepath())
-            {
-              for(int i = 0; i < minimap_render_settings->m2_model_filter_include->count(); ++i)
-              {
-                auto item = reinterpret_cast<Ui::MinimapM2ModelFilterEntry*>(
-                    minimap_render_settings->m2_model_filter_include->itemWidget(
-                    minimap_render_settings->m2_model_filter_include->item(i)));
+            bool is_inclusion_filtered = false;
 
-                if (item->getFileName().toStdString() == pair.first->file_key().filepath())
+            // minimap render inclusion filters
+            // per-model
+            if (render_settings.minimap_render && minimap_render_settings->use_filters)
+            {
+              if (pair.first->file_key().hasFilepath())
+              {
+                for(int i = 0; i < minimap_render_settings->m2_model_filter_include->count(); ++i)
                 {
-                  is_inclusion_filtered = true;
-                  break;
+                  auto item = reinterpret_cast<Ui::MinimapM2ModelFilterEntry*>(
+                      minimap_render_settings->m2_model_filter_include->itemWidget(
+                      minimap_render_settings->m2_model_filter_include->item(i)));
+
+                  if (item->getFileName().toStdString() == pair.first->file_key().filepath())
+                  {
+                    is_inclusion_filtered = true;
+                    break;
+                  }
                 }
+              }
+
+              // skip model rendering if excluded by filter
+              if (!is_inclusion_filtered)
+                continue;
+            }
+
+            bool draw_animated_boxes = true;
+
+            /*if (draw_hidden_models || !pair.first->is_hidden())*/ // now done when building models_to_draw
+            {
+              if ((pass_filter == M2PassFilter::Transparent
+                    || pass_filter == M2PassFilter::Projected)
+                  && !pair.first->renderer()->hasTransparentPasses())
+              {
+                continue;
+              }
+
+              try
+              {
+                pair.first->renderer()->draw( model_view
+                    , pair.second
+                    , m2_shader
+                    , model_render_state
+                    , frustum
+                    , _cull_distance
+                    , camera_pos
+                    , _world->animtime
+                    , render_settings.draw_models_with_box
+                    , model_boxes_to_draw
+                    , render_settings.display_mode
+                    , false
+                    , render_settings.draw_model_animations
+                    , render_settings.editing_mode == editing_mode::object
+                    , draw_animated_boxes
+                    , _world
+                    , !render_settings.minimap_render
+                    , false
+                    , pass_filter
+                    , &projection
+                );
+                if (pass_filter != M2PassFilter::Transparent)
+                {
+                  _world->_n_rendered_objects += pair.second.size();
+                }
+              }
+              catch (std::exception const& e)
+              {
+                std::string const id = pair.first->file_key().hasFilepath()
+                  ? pair.first->file_key().filepath()
+                  : std::to_string(pair.first->file_key().fileDataID());
+                LogError << "WorldRender: model draw exception for '" << id << "': " << e.what() << std::endl;
+                LogMissingAsset(id, std::string("draw exception: ") + e.what());
+                pair.first->error_on_loading();
+                continue;
+              }
+              catch (...)
+              {
+                std::string const id = pair.first->file_key().hasFilepath()
+                  ? pair.first->file_key().filepath()
+                  : std::to_string(pair.first->file_key().fileDataID());
+                LogError << "WorldRender: model draw unknown exception for '" << id << "'" << std::endl;
+                LogMissingAsset(id, "draw unknown exception");
+                pair.first->error_on_loading();
+                continue;
               }
             }
 
-            // skip model rendering if excluded by filter
-            if (!is_inclusion_filtered)
-              continue;
+            // Draw animated bounding boxes for small animated models that move
+            if (pass_filter != M2PassFilter::Transparent
+              && (render_settings.draw_models_with_box || pair.first->is_hidden()) // same condition to draw bounding box in draw()
+              && pair.first->animated_mesh()  && pair.first->mesh_bounds_ratio < 0.5f)
+            {
+              auto animated_bb = pair.first->getAnimatedBoundingBox();
+              for (auto const& instance_matrix : pair.second)
+              {
+                Noggit::Rendering::Primitives::WireBox::getInstance(_world->_context).draw(model_view
+                  , projection
+                  , instance_matrix
+                  , { 0.6f, 0.6f, 0.6f, 1.0f } // grey
+                  , animated_bb[0]
+                  , animated_bb[1]
+                );
+              }
+            }
+
           }
+        };
 
-          bool draw_animated_boxes = true;
-
-          /*if (draw_hidden_models || !pair.first->is_hidden())*/ // now done when building models_to_draw
-          {
-            try
-            {
-              pair.first->renderer()->draw( model_view
-                  , pair.second
-                  , m2_shader
-                  , model_render_state
-                  , frustum
-                  , _cull_distance
-                  , camera_pos
-                  , _world->animtime
-                  , render_settings.draw_models_with_box
-                  , model_boxes_to_draw
-                  , render_settings.display_mode
-                  , false
-                  , render_settings.draw_model_animations
-                  , render_settings.editing_mode == editing_mode::object
-                  , draw_animated_boxes
-                  , _world
-                  , !render_settings.minimap_render
-              );
-              _world->_n_rendered_objects += pair.second.size();
-            }
-            catch (std::exception const& e)
-            {
-              std::string const id = pair.first->file_key().hasFilepath()
-                ? pair.first->file_key().filepath()
-                : std::to_string(pair.first->file_key().fileDataID());
-              LogError << "WorldRender: model draw exception for '" << id << "': " << e.what() << std::endl;
-              LogMissingAsset(id, std::string("draw exception: ") + e.what());
-              pair.first->error_on_loading();
-              continue;
-            }
-            catch (...)
-            {
-              std::string const id = pair.first->file_key().hasFilepath()
-                ? pair.first->file_key().filepath()
-                : std::to_string(pair.first->file_key().fileDataID());
-              LogError << "WorldRender: model draw unknown exception for '" << id << "'" << std::endl;
-              LogMissingAsset(id, "draw unknown exception");
-              pair.first->error_on_loading();
-              continue;
-            }
-          }
-
-          // Draw animated bounding boxes for small animated models that move
-          if (/*render_settings.editing_mode == editing_mode::object*/
-            (render_settings.draw_models_with_box || pair.first->is_hidden()) // same condition to draw bounding box in draw()
-            /*&& render_settings.draw_model_animations*/
-            && pair.first->animated_mesh()  && pair.first->mesh_bounds_ratio < 0.5f)
-          {
-            auto animated_bb = pair.first->getAnimatedBoundingBox();
-            for (auto const& instance_matrix : pair.second)
-            {
-              Noggit::Rendering::Primitives::WireBox::getInstance(_world->_context).draw(model_view
-                , projection
-                , instance_matrix
-                , { 0.6f, 0.6f, 0.6f, 1.0f } // grey
-                , animated_bb[0]
-                , animated_bb[1]
-              );
-            }
-          }
-
+        // Opaque + Alpha_Key write depth so water can occlude submerged
+        // fragments while blades above the surface poke through.
+        draw_m2_pass(M2PassFilter::Opaque
+          , render_settings.draw_water ? _m2_through_water : models_to_draw);
+        if (render_settings.draw_water)
+        {
+          // Models sitting in the shallows (skeleton, rocks, logs) are
+          // classified as above_water because of surface slack. They still
+          // have to write depth before liquid so foam can wrap them.
+          draw_m2_pass(M2PassFilter::Opaque, _m2_above_water);
+          // Dry-ground fire/lava decals land in through_water when the tile
+          // has no liquid (sample_liquid_surface_y fails). Draw them here or
+          // they never appear — post-water only walks _m2_above_water.
+          draw_m2_pass(M2PassFilter::Projected, _m2_through_water);
+          // Do not draw transparent/FX here. They write holes in the water
+          // plane (or get covered by it). All Alpha+ / unlit cards go after
+          // liquid so the waterfall stays in the color buffer behind them.
         }
 
         /*
@@ -1931,14 +2402,12 @@ void WorldRender::draw (glm::mat4x4 const& model_view
     gl.disable(GL_BLEND);
     gl.enable(GL_CULL_FACE);
     gl.depthMask(GL_TRUE);
+    gl.disable(GL_POLYGON_OFFSET_FILL);
 
 
     // unsigned int wmos_todraw_count = wmos_to_draw.size();
     // unsigned int models_todraw_count = models_to_draw.size();
     _world->_n_rendered_objects += wmos_to_draw.size();
-
-    models_to_draw.clear();
-    wmos_to_draw.clear();
 
     // draw model boxes with m2 box shader
     // if(draw_models_with_box || (draw_hidden_models && !model_boxes_to_draw.empty()))
@@ -1951,7 +2420,9 @@ void WorldRender::draw (glm::mat4x4 const& model_view
 
       for (auto const& it : model_boxes_to_draw)
       {
-        glm::vec4 color = it.first->is_hidden()
+        glm::vec4 color = it.first->loading_failed()
+                          ? glm::vec4(1.f, 0.f, 1.f, 1.f)
+                          : it.first->is_hidden()
                           ? glm::vec4(0.f, 0.f, 1.f, 1.f)
                           : ( it.first->use_fake_geometry()
                               ? glm::vec4(1.f, 0.f, 0.f, 1.f)
@@ -2015,43 +2486,22 @@ void WorldRender::draw (glm::mat4x4 const& model_view
     }
   }
 
-  /*
-  // model particles
-  if (draw_model_animations && !model_with_particles.empty())
+  // Snapshot depth after terrain / WMO / intersecting M2s, before the
+  // flatten overlay writes its own plane into the depth buffer.
+  if (render_settings.draw_water && _liquid_program)
   {
-    OpenGL::Scoped::bool_setter<GL_CULL_FACE, GL_FALSE> const cull;
-    OpenGL::Scoped::depth_mask_setter<GL_FALSE> const depth_mask;
-
-    OpenGL::Scoped::use_program particles_shader {*_m2_particles_program.get()};
-
-    particles_shader.uniform("model_view_projection", mvp);
-    OpenGL::texture::set_active_texture(0);
-
-    for (auto& it : model_with_particles)
+    Noggit::register_crash_render_stage("WorldRender::draw:liquid_depth");
+    try
     {
-      it.first->draw_particles(model_view, particles_shader, it.second);
+      captureLiquidSceneDepth();
+    }
+    catch (std::exception const& e)
+    {
+      LogError << "WorldRender: liquid scene depth copy failed: " << e.what() << std::endl;
+      _liquid_scene_depth_valid = false;
+      _liquid_scene_depth_copy_failed = true;
     }
   }
-
-
-  if (draw_model_animations && !model_with_particles.empty())
-  {
-    OpenGL::Scoped::bool_setter<GL_CULL_FACE, GL_FALSE> const cull;
-    OpenGL::Scoped::depth_mask_setter<GL_FALSE> const depth_mask;
-
-    OpenGL::Scoped::use_program ribbon_shader {*_m2_ribbons_program.get()};
-
-    ribbon_shader.uniform("model_view_projection", mvp);
-
-    gl.blendFunc(GL_SRC_ALPHA, GL_ONE);
-
-    for (auto& it : model_with_particles)
-    {
-      it.first->draw_ribbons(ribbon_shader, it.second);
-    }
-  }
-
-   */
 
   // set anim time only once per frame
   if (_liquid_program)
@@ -2128,19 +2578,49 @@ void WorldRender::draw (glm::mat4x4 const& model_view
     }
   }
 
-  if (render_settings.draw_water)
+  if (render_settings.draw_water && _liquid_program)
   {
     ZoneScopedN("World::draw() : Draw water");
     Noggit::register_crash_render_stage("WorldRender::draw:water");
 
     // draw the water on both sides
     OpenGL::Scoped::bool_setter<GL_CULL_FACE, GL_FALSE> const cull;
+    OpenGL::Scoped::bool_setter<GL_POLYGON_OFFSET_FILL, GL_TRUE> const water_zbias;
+    OpenGL::Scoped::depth_mask_setter<GL_FALSE> const water_no_depth_write;
+    gl.polygonOffset(-2.f, -2.f);
 
     OpenGL::Scoped::use_program water_shader{ *_liquid_program.get()};
 
     gl.bindVertexArray(_liquid_chunk_vao);
 
     water_shader.uniform("use_transform", 0);
+    water_shader.uniform("scene_depth", 1);
+    water_shader.uniform("scene_color", 8);
+    water_shader.uniform("use_scene_depth", _liquid_scene_depth_valid ? 1 : 0);
+    water_shader.uniform("use_scene_color", _liquid_scene_color_valid ? 1 : 0);
+    water_shader.uniform("depth_viewport", _liquid_scene_depth_viewport);
+    water_shader.uniform("inv_view_proj", glm::inverse(projection * model_view));
+
+    gl.activeTexture(GL_TEXTURE1);
+    if (_liquid_scene_depth_valid && _liquid_scene_depth_tex)
+    {
+      gl.bindTexture(GL_TEXTURE_2D, _liquid_scene_depth_tex);
+      gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+    }
+    else
+    {
+      gl.bindTexture(GL_TEXTURE_2D, 0);
+    }
+    gl.activeTexture(GL_TEXTURE8);
+    if (_liquid_scene_color_valid && _liquid_scene_color_tex)
+    {
+      gl.bindTexture(GL_TEXTURE_2D, _liquid_scene_color_tex);
+    }
+    else
+    {
+      gl.bindTexture(GL_TEXTURE_2D, 0);
+    }
+    gl.activeTexture(GL_TEXTURE0);
 
     for (auto& pair : _world->_loaded_tiles_buffer)
     {
@@ -2170,10 +2650,187 @@ void WorldRender::draw (glm::mat4x4 const& model_view
     }
 
     gl.bindVertexArray(0);
+    gl.polygonOffset(0.f, 0.f);
     Noggit::register_crash_render_stage("WorldRender::draw:water_done");
   }
 
+  wmos_to_draw.clear();
+
+  // After water: doodads that sit on/above the surface (lily pads, foam) plus
+  // Alpha+ batches. Intersecting grass already wrote depth in the first pass.
+  if ((render_settings.draw_models || draw_doodads_wmo || (render_settings.minimap_render && minimap_render_settings->use_filters))
+      && _m2_instanced_program && !models_to_draw.empty())
+  {
+    ZoneScopedN("World::draw() : Draw transparent M2s over water");
+    OpenGL::Scoped::use_program m2_shader {*_m2_instanced_program.get()};
+
+    m2_shader.uniform("model_view", model_view);
+    m2_shader.uniform("projection", projection);
+    m2_shader.uniform("camera", glm::vec3(camera_pos.x, camera_pos.y, camera_pos.z));
+    m2_shader.uniform("day_night_blend", day_night_blend_from_time(_world->time));
+    m2_shader.uniform("tex_unit_lookup_1", 0);
+    m2_shader.uniform("tex_unit_lookup_2", 0);
+    m2_shader.uniform("terrain_uv_mask", 0);
+    m2_shader.uniform("pixel_shader", 0);
+    bind_gpu_sun_shadow(m2_shader, render_settings, _gpu_sun_shadow);
+    bind_point_light_cookies(_light_cookie_atlas);
+
+    auto draw_post_water = [&](M2PassFilter pass_filter
+      , tsl::robin_map<Model*, std::vector<glm::mat4x4>> const& instance_map)
+    {
+      OpenGL::M2RenderState model_render_state;
+      model_render_state.tex_arrays = {0, 0};
+      model_render_state.tex_indices = {0, 0};
+      model_render_state.tex_unit_lookups = {0, 0};
+      gl.blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+      gl.disable(GL_BLEND);
+      gl.enable(GL_DEPTH_TEST);
+      gl.depthMask(GL_TRUE);
+      gl.enable(GL_CULL_FACE);
+      m2_shader.uniform("blend_mode", 0);
+      m2_shader.uniform("unfogged", static_cast<int>(model_render_state.unfogged));
+      m2_shader.uniform("unlit", static_cast<int>(model_render_state.unlit));
+
+      for (auto const& pair : instance_map)
+      {
+        if (!pair.first)
+        {
+          continue;
+        }
+
+        if ((pass_filter == M2PassFilter::Transparent
+              || pass_filter == M2PassFilter::Projected)
+            && !pair.first->renderer()->hasTransparentPasses())
+        {
+          continue;
+        }
+
+        try
+        {
+          pair.first->renderer()->draw( model_view
+              , pair.second
+              , m2_shader
+              , model_render_state
+              , frustum
+              , _cull_distance
+              , camera_pos
+              , _world->animtime
+              , render_settings.draw_models_with_box
+              , model_boxes_to_draw
+              , render_settings.display_mode
+              , false
+              , render_settings.draw_model_animations
+              , render_settings.editing_mode == editing_mode::object
+              , false
+              , _world
+              , !render_settings.minimap_render
+              , false
+              , pass_filter
+              , &projection
+          );
+        }
+        catch (std::exception const& e)
+        {
+          std::string const id = pair.first->file_key().hasFilepath()
+            ? pair.first->file_key().filepath()
+            : std::to_string(pair.first->file_key().fileDataID());
+          LogError << "WorldRender: model draw exception for '" << id << "': " << e.what() << std::endl;
+          pair.first->error_on_loading();
+        }
+        catch (...)
+        {
+          std::string const id = pair.first->file_key().hasFilepath()
+            ? pair.first->file_key().filepath()
+            : std::to_string(pair.first->file_key().fileDataID());
+          LogError << "WorldRender: model draw unknown exception for '" << id << "'" << std::endl;
+          pair.first->error_on_loading();
+        }
+      }
+    };
+
+    if (render_settings.draw_water)
+    {
+      draw_post_water(M2PassFilter::Opaque, _m2_above_water);
+      // Surface/lily-pad projected decals, then every transparent/FX card
+      // (including ones whose AABB dips into the pool).
+      draw_post_water(M2PassFilter::Projected, _m2_above_water);
+      draw_post_water(M2PassFilter::Transparent, models_to_draw);
+    }
+    else
+    {
+      draw_post_water(M2PassFilter::Projected, models_to_draw);
+      draw_post_water(M2PassFilter::Transparent, models_to_draw);
+    }
+
+    gl.disable(GL_BLEND);
+    gl.enable(GL_CULL_FACE);
+    gl.depthMask(GL_TRUE);
+    gl.disable(GL_POLYGON_OFFSET_FILL);
+  }
+
+  if (render_settings.draw_model_animations && !models_to_draw.empty() && _m2_particles_program)
+  {
+    OpenGL::Scoped::bool_setter<GL_CULL_FACE, GL_FALSE> const cull;
+    OpenGL::Scoped::bool_setter<GL_DEPTH_TEST, GL_TRUE> const depth_test;
+    OpenGL::Scoped::depth_mask_setter<GL_FALSE> const depth_mask;
+    gl.enable(GL_POLYGON_OFFSET_FILL);
+    gl.polygonOffset(-4.f, -4.f);
+
+    OpenGL::Scoped::use_program particles_shader {*_m2_particles_program.get()};
+
+    particles_shader.uniform("model_view_projection", mvp);
+    particles_shader.uniform("tex", 0);
+    particles_shader.uniform("tex1", 1);
+    particles_shader.uniform("tex2", 2);
+    OpenGL::texture::set_active_texture(0);
+
+    for (int pass = 0; pass < 2; ++pass)
+    {
+      bool const want_projected = (pass == 0);
+      for (auto const& pair : models_to_draw)
+      {
+        if (!pair.first->finishedLoading() || pair.first->loading_failed()
+            || !pair.first->renderer()->hasParticles())
+        {
+          continue;
+        }
+        if (pair.first->renderer()->hasTerrainGroundProjectionPasses() != want_projected)
+        {
+          continue;
+        }
+        pair.first->renderer()->drawParticles(model_view, particles_shader, pair.second);
+      }
+    }
+    gl.disable(GL_POLYGON_OFFSET_FILL);
+  }
+
+  if (render_settings.draw_model_animations && !models_to_draw.empty() && _m2_ribbons_program)
+  {
+    OpenGL::Scoped::bool_setter<GL_CULL_FACE, GL_FALSE> const cull;
+    OpenGL::Scoped::bool_setter<GL_DEPTH_TEST, GL_TRUE> const depth_test;
+    OpenGL::Scoped::depth_mask_setter<GL_FALSE> const depth_mask;
+
+    OpenGL::Scoped::use_program ribbon_shader {*_m2_ribbons_program.get()};
+
+    ribbon_shader.uniform("model_view_projection", mvp);
+    ribbon_shader.uniform("tex", 0);
+    OpenGL::texture::set_active_texture(0);
+
+    gl.blendFunc(GL_SRC_ALPHA, GL_ONE);
+
+    for (auto const& pair : models_to_draw)
+    {
+      if (!pair.first->finishedLoading() || pair.first->loading_failed()
+          || !pair.first->renderer()->hasRibbons())
+        continue;
+      pair.first->renderer()->drawRibbons(ribbon_shader, pair.second);
+    }
+  }
+
+  models_to_draw.clear();
+
   gl.enable(GL_BLEND);
+  gl.blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
   // draw last because of the transparency
   if (render_settings.draw_mfbo && _mfbo_program)
@@ -2322,9 +2979,8 @@ void WorldRender::draw (glm::mat4x4 const& model_view
   }
 
   // Draw point light visualization spheres after scene geometry so opaque draws do not
-  // stomp them. Use a depth prepass (color mask off, depth write on) then blended color
-  // (depth write off) so transparent fragments still participate in depth testing against
-  // the scene correctly (avoids "seeing through" opaque geometry).
+  // stomp them. Instanced icospheres (one depth prepass + one color pass) replace the
+  // previous 2 draws per light. Selected attenuation is wireframe only (fill-rate).
   if (render_settings.draw_point_light_spheres)
   {
     ZoneScopedN("World::draw() : Draw point light spheres");
@@ -2334,8 +2990,13 @@ void WorldRender::draw (glm::mat4x4 const& model_view
     gl.depthFunc (GL_LEQUAL);
 
     std::optional<std::size_t> const sel = _world->selectedPointLightIndex();
+    std::vector<Noggit::Rendering::PointLightSphereInstance> markers;
+    markers.reserve(_world->_point_lights.size());
     std::vector<glm::vec3> cone_lines;
-    cone_lines.reserve(128);
+    cone_lines.reserve(512);
+    std::optional<World::PointLight const*> selected_light;
+
+    float const opacity = std::clamp(render_settings.point_light_sphere_opacity, 0.05f, 1.f);
 
     for (std::size_t li = 0; li < _world->_point_lights.size(); ++li)
     {
@@ -2352,46 +3013,14 @@ void WorldRender::draw (glm::mat4x4 const& model_view
         continue;
       }
 
-      float const sphere_alpha = (sel && *sel == li) ? 1.f : 0.5f;
-      float constexpr cone_alpha = 0.5f;
+      bool const is_sel = sel && *sel == li;
+      float const sphere_alpha = is_sel ? 1.f : opacity;
 
-      glm::vec4 const color = { light.color, 1.f };
+      Noggit::Rendering::PointLightSphereInstance inst{};
+      inst.pos_radius = { light.position, k_point_light_sphere_radius };
+      inst.color = { light.color, sphere_alpha };
+      markers.push_back(inst);
 
-      {
-        OpenGL::Scoped::bool_setter<GL_BLEND, GL_FALSE> const disable_blend_prepass;
-        scoped_color_mask const no_color_write (GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-        OpenGL::Scoped::depth_mask_setter<GL_TRUE> const write_depth_prepass;
-
-        _sphere_render.draw(
-            mvp,
-            light.position,
-            color,
-            k_point_light_sphere_radius,
-            32,
-            18,
-            1.f,
-            render_settings.draw_wireframe_light_sphere
-        );
-      }
-
-      {
-        OpenGL::Scoped::depth_mask_setter<GL_FALSE> const no_depth_write;
-        OpenGL::Scoped::bool_setter<GL_BLEND, GL_TRUE> const enable_blend;
-        gl.blendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-        _sphere_render.draw(
-            mvp,
-            light.position,
-            color,
-            k_point_light_sphere_radius,
-            32,
-            18,
-            sphere_alpha,
-            render_settings.draw_wireframe_light_sphere
-        );
-      }
-
-      cone_lines.clear();
       if (light.light_type == World::MapLightType::Spot)
       {
         glm::vec3 const fwd = map_light_forward (light);
@@ -2403,60 +3032,135 @@ void WorldRender::draw (glm::mat4x4 const& model_view
                                 , 24);
       }
 
-      if (!cone_lines.empty())
+      if (is_sel)
+      {
+        selected_light = &light;
+      }
+    }
+
+    if (!markers.empty())
+    {
+      {
+        OpenGL::Scoped::bool_setter<GL_BLEND, GL_FALSE> const disable_blend_prepass;
+        scoped_color_mask const no_color_write (GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        OpenGL::Scoped::depth_mask_setter<GL_TRUE> const write_depth_prepass;
+        _point_light_sphere_batch.draw(mvp, markers, render_settings.draw_wireframe_light_sphere);
+      }
+
       {
         OpenGL::Scoped::depth_mask_setter<GL_FALSE> const no_depth_write;
         OpenGL::Scoped::bool_setter<GL_BLEND, GL_TRUE> const enable_blend;
         gl.blendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        _point_light_sphere_batch.draw(mvp, markers, render_settings.draw_wireframe_light_sphere);
+      }
+    }
 
-        glm::vec4 const line_color { light.color, cone_alpha };
-        // One batched GL_LINES draw (append_light_cone_lines stores independent segment pairs).
-        // GL_LINES = 0x0001 — avoids dozens of Line::draw calls per light (each used to recompile shaders).
-        _line_render.draw (mvp, cone_lines, line_color, false, 0x0001);
+    if (!cone_lines.empty())
+    {
+      OpenGL::Scoped::depth_mask_setter<GL_FALSE> const no_depth_write;
+      OpenGL::Scoped::bool_setter<GL_BLEND, GL_TRUE> const enable_blend;
+      gl.blendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+      _line_render.draw (mvp, cone_lines, glm::vec4(1.f, 1.f, 1.f, 0.5f), false, 0x0001);
+    }
+
+    if (selected_light)
+    {
+      auto const& light = **selected_light;
+      float const atten_end = std::max(0.5f, light.attenuation_end);
+      glm::vec4 const teal { 0.2f, 0.75f, 0.75f, 1.f };
+      glm::vec4 const white { 1.f, 1.f, 1.f, 1.f };
+
+      Noggit::Rendering::PointLightSphereInstance atten{};
+      atten.pos_radius = { light.position, atten_end };
+      atten.color = teal;
+
+      {
+        OpenGL::Scoped::depth_mask_setter<GL_FALSE> const no_depth_write;
+        OpenGL::Scoped::bool_setter<GL_BLEND, GL_FALSE> const no_blend;
+        _point_light_sphere_batch.draw(mvp, { atten }, true);
       }
 
-      if (sel && *sel == li)
+      Noggit::Rendering::PointLightSphereInstance core{};
+      core.pos_radius = { light.position, 0.15f };
+      core.color = white;
       {
-        float const atten_end = std::max(0.5f, light.attenuation_end);
-        glm::vec4 const teal { 0.2f, 0.75f, 0.75f, 0.35f };
-        glm::vec4 const white { 1.f, 1.f, 1.f, 1.f };
+        OpenGL::Scoped::depth_mask_setter<GL_FALSE> const no_depth_write;
+        OpenGL::Scoped::bool_setter<GL_BLEND, GL_FALSE> const no_blend;
+        _point_light_sphere_batch.draw(mvp, { core }, false);
+      }
 
+      glm::vec3 const half { atten_end, atten_end, atten_end };
+      glm::vec3 const min_extent = light.position - half;
+      glm::vec3 const max_extent = light.position + half;
+      _wirebox_render.draw(
+          model_view,
+          projection,
+          glm::mat4x4{ 1.f },
+          white,
+          min_extent,
+          max_extent);
+
+      if (render_settings.draw_selection_axis_marker)
+      {
+        float const axis_len = std::clamp(glm::distance(camera_pos, light.position) * 0.04f, 1.5f, 8.f);
+        OpenGL::Scoped::depth_mask_setter<GL_FALSE> const no_depth_write;
+        OpenGL::Scoped::bool_setter<GL_BLEND, GL_FALSE> const no_blend;
+        draw_rgb_axis_marker(_line_render
+                            , mvp
+                            , light.position
+                            , { 1.f, 0.f, 0.f }
+                            , { 0.f, 1.f, 0.f }
+                            , { 0.f, 0.f, 1.f }
+                            , axis_len);
+      }
+    }
+  }
+
+  // Object selection: RGB axis triad when the ImGuizmo transform gizmo is hidden.
+  if (!render_settings.minimap_render && render_settings.draw_selection_axis_marker
+      && !_world->selectedPointLightIndex().has_value()
+      && !_world->selectedSoundEmitter().has_value())
+  {
+    ZoneScopedN("World::draw() : Selection axis marker");
+
+    auto const objs = _world->get_selected_objects();
+    if (!objs.empty())
+    {
+      OpenGL::Scoped::depth_mask_setter<GL_FALSE> const no_depth_write;
+      OpenGL::Scoped::bool_setter<GL_BLEND, GL_FALSE> const no_blend;
+
+      auto const draw_at = [&](glm::vec3 const& origin, glm::vec3 ax, glm::vec3 ay, glm::vec3 az, float radius_hint)
+      {
+        float const dist = glm::distance(camera_pos, origin);
+        float const axis_len = std::clamp(std::max(radius_hint * 0.35f, dist * 0.035f), 1.25f, 12.f);
+        if (glm::length(ax) < 1e-5f) ax = { 1.f, 0.f, 0.f };
+        if (glm::length(ay) < 1e-5f) ay = { 0.f, 1.f, 0.f };
+        if (glm::length(az) < 1e-5f) az = { 0.f, 0.f, 1.f };
+        draw_rgb_axis_marker(_line_render, mvp, origin, ax, ay, az, axis_len);
+      };
+
+      if (objs.size() > 1 && _world->multi_select_pivot().has_value())
+      {
+        draw_at(_world->multi_select_pivot().value()
+               , { 1.f, 0.f, 0.f }, { 0.f, 1.f, 0.f }, { 0.f, 0.f, 1.f }
+               , 2.f);
+      }
+      else
+      {
+        for (auto const& obj : objs)
         {
-          OpenGL::Scoped::depth_mask_setter<GL_FALSE> const no_depth_write;
-          OpenGL::Scoped::bool_setter<GL_BLEND, GL_TRUE> const enable_blend;
-          gl.blendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-          _sphere_render.draw(
-              mvp,
-              light.position,
-              teal,
-              atten_end,
-              32,
-              18,
-              teal.a,
-              false);
-
-          _sphere_render.draw(
-              mvp,
-              light.position,
-              white,
-              0.15f,
-              16,
-              12,
-              1.f,
-              false);
+          glm::vec3 ax { 1.f, 0.f, 0.f };
+          glm::vec3 ay { 0.f, 1.f, 0.f };
+          glm::vec3 az { 0.f, 0.f, 1.f };
+          if (render_settings.selection_axis_local)
+          {
+            glm::mat4 const& M = obj->transformMatrix();
+            ax = glm::vec3(M[0]);
+            ay = glm::vec3(M[1]);
+            az = glm::vec3(M[2]);
+          }
+          draw_at(obj->pos, ax, ay, az, obj->getBoundingRadius());
         }
-
-        glm::vec3 const half { atten_end, atten_end, atten_end };
-        glm::vec3 const min_extent = light.position - half;
-        glm::vec3 const max_extent = light.position + half;
-        _wirebox_render.draw(
-            model_view,
-            projection,
-            glm::mat4x4{ 1.f },
-            white,
-            min_extent,
-            max_extent);
       }
     }
   }
@@ -2643,7 +3347,7 @@ void WorldRender::drawTextureLayerCountBillboards ( glm::mat4x4 const& model_vie
           continue;
         }
 
-        int const layers = static_cast<int>(chunk->texture_set->num());
+        int const layers = chunk->texture_set ? static_cast<int>(chunk->texture_set->num()) : 0;
         int const n = std::clamp(layers, 0, 4);
 
         instances.push_back({ glm::vec4(center, static_cast<float>(n)), tex_layer_digit_color(n) });
@@ -2929,16 +3633,21 @@ void WorldRender::drawMccvVertexAltViz ( glm::mat4x4 const& model_view
   float const r = std::max(0.01f, render_settings.mccv_viz_radius);
   float const r2 = r * r;
 
-  float const point_radius =
-    kMccvVizBallScale
-    * glm::clamp(0.22f * glm::distance(camera_pos, hub) / 120.f, 0.12f, 1.6f);
-  // Camera-facing quads extend ~point_radius laterally; a tiny normal bump leaves half the disk
-  // below the surface. Lift along normal + toward the eye scales with disk size.
-  float const n_lift = glm::max(0.18f, 0.42f * point_radius);
-  float const v_lift = 0.52f * point_radius;
+  glm::vec4 const view_hub = model_view * glm::vec4(hub, 1.f);
+  float const view_z = std::max(1.f, std::abs(view_hub.z));
+  float const proj_y = std::max(1e-4f, std::abs(projection[1][1]));
+  // NDC half-extent: keep disks smaller than projected vertex spacing so they shrink
+  // with the mesh when the camera is far, instead of filling the viewport.
+  float const spacing_ndc_half = (UNITSIZE * 0.22f * proj_y) / view_z;
+  float const point_size_ndc = glm::clamp(spacing_ndc_half, 0.0035f, 0.012f);
+
+  float const n_lift = 0.18f;
+  float const v_lift = 0.22f;
 
   std::vector<MccvVizInstance> instances;
   instances.reserve(4096);
+  std::size_t nearest_index = 0;
+  float nearest_dist2 = std::numeric_limits<float>::max();
 
   for (MapTile* tile : _world->mapIndex.loaded_tiles())
   {
@@ -3020,6 +3729,13 @@ void WorldRender::drawMccvVertexAltViz ( glm::mat4x4 const& model_view
           }
 
           instances.push_back({ glm::vec4(p, 1.f), glm::vec4(c, 0.95f) });
+        glm::vec3 const to_hub = hub - v;
+        float const hub_dist2 = glm::dot(to_hub, to_hub);
+        if (hub_dist2 < nearest_dist2)
+        {
+          nearest_dist2 = hub_dist2;
+          nearest_index = instances.size() - 1;
+        }
         if (instances.size() >= kMaxMccvVizInstances)
         {
           goto mccv_gather_done;
@@ -3028,6 +3744,12 @@ void WorldRender::drawMccvVertexAltViz ( glm::mat4x4 const& model_view
     }
   }
 mccv_gather_done:
+
+  if (!instances.empty())
+  {
+    instances[nearest_index].pos.w = 1.45f;
+    instances[nearest_index].color.a = 1.f;
+  }
 
   gl.enable(GL_BLEND);
   gl.blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -3051,9 +3773,6 @@ mccv_gather_done:
     gl.getIntegerv(GL_VIEWPORT, viewport);
     float const aspect = static_cast<float>(std::max(viewport[2], 1))
                        / static_cast<float>(std::max(viewport[3], 1));
-    // Stable on-screen disk size (shader offsets in NDC after perspective divide).
-    float const point_size_ndc =
-      glm::clamp(0.010f + 0.010f * (point_radius / 1.6f), 0.006f, 0.028f);
     viz.uniform("point_size_ndc", point_size_ndc);
     viz.uniform("aspect", aspect);
 
@@ -3067,16 +3786,13 @@ mccv_gather_done:
     glm::vec3 hub_mark = hub;
     if (d > 1e-4f)
     {
-      hub_mark += (to_cam / d) * glm::max(0.1f, 0.45f * point_radius);
+      hub_mark += (to_cam / d) * 0.25f;
     }
     else
     {
-      hub_mark.y += glm::max(0.12f, 0.4f * point_radius);
+      hub_mark.y += 0.2f;
     }
-    float const s =
-      kMccvVizBallScale
-      * glm::clamp(0.24f * glm::distance(camera_pos, hub) / 100.f, 0.12f, 1.4f);
-    _sphere_render.draw(mvp, hub_mark, cursor_color, s);
+    _sphere_render.draw(mvp, hub_mark, cursor_color, UNITSIZE * 0.22f);
   }
 
   {
@@ -3106,7 +3822,7 @@ mccv_gather_done:
   gl.disable(GL_BLEND);
 }
 
-void WorldRender::drawRampPreview(glm::mat4x4 const& mvp, WorldRenderParams const& render_settings)
+void WorldRender::drawRampPreview(glm::mat4x4 const& mvp, glm::vec3 const& camera_pos, WorldRenderParams const& render_settings)
 {
   if (!render_settings.draw_ramp_preview || render_settings.minimap_render)
   {
@@ -3121,49 +3837,71 @@ void WorldRender::drawRampPreview(glm::mat4x4 const& mvp, WorldRenderParams cons
   glm::vec3 const& B = render_settings.ramp_preview_b;
   glm::vec2 const ab(B.x - A.x, B.z - A.z);
   float const L = glm::length(ab);
-  if (L < 1e-3f || render_settings.ramp_preview_radius <= 0.f)
+
+  if (render_settings.ramp_preview_has_a && render_settings.ramp_preview_has_b
+      && L > 1e-3f && render_settings.ramp_preview_radius > 0.f)
   {
-    return;
+    glm::vec2 const f2 = ab / L;
+    glm::vec3 const forward(f2.x, 0.f, f2.y);
+    glm::vec3 const r(-forward.z * render_settings.ramp_preview_radius, 0.f, forward.x * render_settings.ramp_preview_radius);
+
+    auto point_at = [&](float tAlong) -> glm::vec3
+    {
+      glm::vec3 p = A + forward * tAlong;
+      p.y = glm::mix(A.y, B.y, tAlong / L);
+      return p;
+    };
+
+    float const cap = std::min(render_settings.ramp_preview_cap_len, L * 0.45f);
+    float const t1 = cap;
+    float const t2 = L - cap;
+
+    glm::vec3 const cA0 = point_at(0.f) + r;
+    glm::vec3 const cB0 = point_at(L) + r;
+    glm::vec3 const cB1 = point_at(L) - r;
+    glm::vec3 const cA1 = point_at(0.f) - r;
+
+    glm::vec3 const C1 = point_at(t1);
+    glm::vec3 const i1a = C1 + r;
+    glm::vec3 const i1b = C1 - r;
+    glm::vec3 const C2 = point_at(t2);
+    glm::vec3 const i2a = C2 + r;
+    glm::vec3 const i2b = C2 - r;
+
+    glm::vec4 const col(1.f, 1.f, 1.f, 0.95f);
+    OpenGL::Scoped::bool_setter<GL_LINE_SMOOTH, GL_TRUE> const line_smooth;
+    gl.hint(GL_LINE_SMOOTH_HINT, GL_NICEST);
+    gl.lineWidth(2.f);
+
+    std::vector<glm::vec3> const outer{ cA0, cB0, cB1, cA1, cA0 };
+    _line_render.draw(mvp, outer, col, false);
+    std::vector<glm::vec3> const cut1{ i1a, i1b };
+    _line_render.draw(mvp, cut1, col, false);
+    std::vector<glm::vec3> const cut2{ i2a, i2b };
+    _line_render.draw(mvp, cut2, col, false);
   }
 
-  glm::vec2 const f2 = ab / L;
-  glm::vec3 const forward(f2.x, 0.f, f2.y);
-  glm::vec3 const r(-forward.z * render_settings.ramp_preview_radius, 0.f, forward.x * render_settings.ramp_preview_radius);
-
-  auto point_at = [&](float tAlong) -> glm::vec3
+  auto draw_handle = [&](glm::vec3 const& pos, glm::vec4 color, bool selected)
   {
-    glm::vec3 p = A + forward * tAlong;
-    p.y = glm::mix(A.y, B.y, tAlong / L);
-    return p;
+    float dist = glm::distance(camera_pos, pos);
+    float radius = std::min(4.f, std::max(1.15f, dist * 0.022f));
+    if (selected)
+    {
+      radius *= 1.35f;
+      color.a = 1.f;
+    }
+    _sphere_render.draw(mvp, pos, color, radius);
   };
 
-  float const cap = std::min(render_settings.ramp_preview_cap_len, L * 0.45f);
-  float const t1 = cap;
-  float const t2 = L - cap;
-
-  glm::vec3 const cA0 = point_at(0.f) + r;
-  glm::vec3 const cB0 = point_at(L) + r;
-  glm::vec3 const cB1 = point_at(L) - r;
-  glm::vec3 const cA1 = point_at(0.f) - r;
-
-  glm::vec3 const C1 = point_at(t1);
-  glm::vec3 const i1a = C1 + r;
-  glm::vec3 const i1b = C1 - r;
-  glm::vec3 const C2 = point_at(t2);
-  glm::vec3 const i2a = C2 + r;
-  glm::vec3 const i2b = C2 - r;
-
-  glm::vec4 const col(1.f, 1.f, 1.f, 0.95f);
-  OpenGL::Scoped::bool_setter<GL_LINE_SMOOTH, GL_TRUE> const line_smooth;
-  gl.hint(GL_LINE_SMOOTH_HINT, GL_NICEST);
-  gl.lineWidth(2.f);
-
-  std::vector<glm::vec3> const outer{ cA0, cB0, cB1, cA1, cA0 };
-  _line_render.draw(mvp, outer, col, false);
-  std::vector<glm::vec3> const cut1{ i1a, i1b };
-  _line_render.draw(mvp, cut1, col, false);
-  std::vector<glm::vec3> const cut2{ i2a, i2b };
-  _line_render.draw(mvp, cut2, col, false);
+  OpenGL::Scoped::bool_setter<GL_DEPTH_TEST, GL_FALSE> const handles_on_top;
+  if (render_settings.ramp_preview_has_a)
+  {
+    draw_handle(A, glm::vec4(0.2f, 0.95f, 0.35f, 0.92f), render_settings.ramp_preview_selected == 1);
+  }
+  if (render_settings.ramp_preview_has_b)
+  {
+    draw_handle(B, glm::vec4(1.f, 0.55f, 0.12f, 0.92f), render_settings.ramp_preview_selected == 2);
+  }
 }
 
 void WorldRender::drawSeaLevelPlane ( glm::mat4x4 const& model_view
@@ -3287,10 +4025,34 @@ void WorldRender::unload()
   _square_render.unload();
   _line_render.unload();
   _wirebox_render.unload();
+  _light_cookie_atlas.unload();
+  _point_light_sphere_batch.unload();
 
   _horizon_render.reset();
+  _lod_adt_renderer.unload();
 
   _liquid_texture_manager.unload();
+  if (_liquid_scene_depth_fbo)
+  {
+    gl.deleteFramebuffers(1, &_liquid_scene_depth_fbo);
+    _liquid_scene_depth_fbo = 0;
+  }
+  if (_liquid_scene_depth_tex)
+  {
+    gl.deleteTextures(1, &_liquid_scene_depth_tex);
+    _liquid_scene_depth_tex = 0;
+  }
+  if (_liquid_scene_color_tex)
+  {
+    gl.deleteTextures(1, &_liquid_scene_color_tex);
+    _liquid_scene_color_tex = 0;
+  }
+  _liquid_scene_depth_w = 0;
+  _liquid_scene_depth_h = 0;
+  _liquid_scene_depth_valid = false;
+  _liquid_scene_color_valid = false;
+  _liquid_scene_depth_copy_failed = false;
+  _liquid_scene_color_copy_failed = false;
 
   _skies->unload();
 
@@ -3318,7 +4080,10 @@ void WorldRender::updateModernFogUniformBlock(bool draw_fog, bool draw_volumetri
   ZoneScoped;
 
   bool const modern_features = noggit_modern_features_enabled();
-  bool const want_atmos = modern_features && draw_fog && _skies;
+  // The fragment shaders gate fog on `FogColor_FogOn.w != 0 || mf_meta.x != 0`, so
+  // leaving the atmospheric coefficients live kept fog on after the toggle cleared the
+  // classic flag. Volumetric fog keeps its own toggle and still works with fog off.
+  bool const want_atmos = modern_features && _skies && draw_fog;
   bool const want_vfog = modern_features && draw_volumetric_fog;
   if ((!want_atmos && !want_vfog) || !_skies)
   {
@@ -3336,13 +4101,17 @@ void WorldRender::updateModernFogUniformBlock(bool draw_fog, bool draw_volumetri
     || _last_draw_volumetric_fog != draw_volumetric_fog;
   _last_draw_volumetric_fog = draw_volumetric_fog;
 
-  // meta.x: modern atmospheric fog coeffs active; meta.y: VFOG count (filled below).
+  // meta.x: modern atmospheric fog coeffs active; meta.y: VFOG count (filled below);
+  // meta.z: classic distance fog; meta.w: sun fog enabled.
   _modern_fog_ubo_data.meta.x = want_atmos ? 1 : 0;
+  _modern_fog_ubo_data.meta.z = 0;
+  _modern_fog_ubo_data.meta.w = 0;
   if (want_atmos)
   {
-    // FogDensity is retail height/atmospheric density — not the classic distance-fog
-    // power exponent. Leave .x at 0 so shaders keep using LightDir_FogRate.w (fogRate).
-    _modern_fog_ubo_data.fog_density_end_height.x = 0.f;
+    _modern_fog_ubo_data.meta.z = _skies->has_distance_fog() ? 1 : 0;
+    _modern_fog_ubo_data.meta.w = _skies->sun_fog_enabled() ? 1 : 0;
+
+    _modern_fog_ubo_data.fog_density_end_height.x = _skies->fog_density();
     _modern_fog_ubo_data.fog_density_end_height.y = _skies->end_fog_color_distance();
     _modern_fog_ubo_data.fog_density_end_height.z = _skies->fog_height();
     _modern_fog_ubo_data.fog_density_end_height.w = _skies->fog_height_scaler();
@@ -3359,6 +4128,12 @@ void WorldRender::updateModernFogUniformBlock(bool draw_fog, bool draw_volumetri
     _modern_fog_ubo_data.height_coeff_01 = { hc[0], hc[1], hc[2], hc[3] };
     auto const mc = _skies->main_fog_coeff();
     _modern_fog_ubo_data.height_coeff_23 = { mc[0], mc[1], mc[2], mc[3] };
+
+    glm::vec3 const sf = _skies->sun_fog_color();
+    _modern_fog_ubo_data.sun_fog_color_strength = {
+      sf.x, sf.y, sf.z, _skies->sun_fog_strength()
+    };
+    _modern_fog_ubo_data.glow_pad = { _skies->light_fog_scaler(), _skies->fog_z_scalar(), 0.f, 0.f };
   }
   else
   {
@@ -3367,6 +4142,8 @@ void WorldRender::updateModernFogUniformBlock(bool draw_fog, bool draw_volumetri
     _modern_fog_ubo_data.fog_height_color_density = {};
     _modern_fog_ubo_data.height_coeff_01 = {};
     _modern_fog_ubo_data.height_coeff_23 = {};
+    _modern_fog_ubo_data.sun_fog_color_strength = {};
+    _modern_fog_ubo_data.glow_pad = {};
   }
 
   if (rebuild_vfog)
@@ -3378,6 +4155,7 @@ void WorldRender::updateModernFogUniformBlock(bool draw_fog, bool draw_volumetri
       _modern_fog_ubo_data.vfog_pos_radius[i] = {};
       _modern_fog_ubo_data.vfog_color_intensity[i] = {};
       _modern_fog_ubo_data.vfog_radius_xyz[i] = {};
+      _modern_fog_ubo_data.vfog_rotation[i] = { 0.f, 0.f, 0.f, 1.f };
     }
 
     int vfog_count = 0;
@@ -3416,16 +4194,29 @@ void WorldRender::updateModernFogUniformBlock(bool draw_fog, bool draw_volumetri
         _modern_fog_ubo_data.vfog_color_intensity[vfog_count] = {
           v.color.x, v.color.y, v.color.z, intensity
         };
-        // On-disk radius[2] is a thin vertical slab (~0.3–22). Keep XZ accurate but
-        // give a small minimum thickness so ground fog is visible on terrain.
-        constexpr float k_min_xz = 1.f;
-        constexpr float k_min_y = 12.f;
+        // Keep on-disk server-axis radii (wowlib). Client uses an M2 mesh scaled by these;
+        // for the editor ellipsoid approx we test in server space with the stored quaternion.
         _modern_fog_ubo_data.vfog_radius_xyz[vfog_count] = {
-          std::max(v.radius[0], k_min_xz)
-        , std::max(v.radius[1], k_min_y)
-        , std::max(v.radius[2], k_min_xz)
+          std::max(v.radius[0], 0.05f)
+        , std::max(v.radius[1], 0.05f)
+        , std::max(v.radius[2], 0.05f)
         , 0.f
         };
+        float qw = v.rotation[3];
+        float qx = v.rotation[0];
+        float qy = v.rotation[1];
+        float qz = v.rotation[2];
+        float const qlen = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+        if (qlen > 1e-6f)
+        {
+          qx /= qlen; qy /= qlen; qz /= qlen; qw /= qlen;
+        }
+        else
+        {
+          qx = qy = qz = 0.f;
+          qw = 1.f;
+        }
+        _modern_fog_ubo_data.vfog_rotation[vfog_count] = { qx, qy, qz, qw };
         ++vfog_count;
       }
 
@@ -3456,21 +4247,33 @@ void WorldRender::updateLightingUniformBlock(bool draw_fog, glm::vec3 const& cam
 
   glm::vec3 diffuse = _skies->color_set[LIGHT_GLOBAL_DIFFUSE];
   glm::vec3 ambient = _skies->color_set[LIGHT_GLOBAL_AMBIENT];
-  glm::vec3 fog_color = _skies->color_set[SKY_FOG_COLOR];
+  glm::vec3 fog_color = noggit_use_modern_sky_lights()
+    ? _skies->atmosphere_fog_color()
+    : _skies->color_set[SKY_FOG_COLOR];
   glm::vec3 ocean_color_light = _skies->color_set[OCEAN_COLOR_LIGHT];
   glm::vec3 ocean_color_dark = _skies->color_set[OCEAN_COLOR_DARK];
   glm::vec3 river_color_light = _skies->color_set[RIVER_COLOR_LIGHT];
   glm::vec3 river_color_dark = _skies->color_set[RIVER_COLOR_DARK];
 
+  float fog_start = 0.f;
+  float fog_end = 0.f;
+  float const fog_clip = noggit_use_modern_sky_lights()
+    ? kModernViewDistanceYards
+    : std::max(1.f, _view_distance - static_cast<float>(TILE_RADIUS));
+  _skies->shading_fog_range(draw_fog, fog_clip, fog_start, fog_end);
 
-  _lighting_ubo_data.DiffuseColor_FogStart = {diffuse.x,diffuse.y,diffuse.z, _skies->fog_distance_start()};
-  _lighting_ubo_data.AmbientColor_FogEnd = {ambient.x,ambient.y,ambient.z, _skies->fog_distance_end()};
+  _lighting_ubo_data.DiffuseColor_FogStart = {diffuse.x,diffuse.y,diffuse.z, fog_start};
+  _lighting_ubo_data.AmbientColor_FogEnd = {ambient.x,ambient.y,ambient.z, fog_end};
   _lighting_ubo_data.FogColor_FogOn = {fog_color.x,fog_color.y,fog_color.z, static_cast<float>(draw_fog)};
 
+  float fog_rate = _skies->fogRate();
+  if (noggit_use_modern_sky_lights())
+    fog_rate = 2.f;
+
   if (directional_lightning)
-    _lighting_ubo_data.LightDir_FogRate = { _outdoor_light_stats.dayDir.x, _outdoor_light_stats.dayDir.y, _outdoor_light_stats.dayDir.z, _skies->fogRate() };
+    _lighting_ubo_data.LightDir_FogRate = { _outdoor_light_stats.dayDir.x, _outdoor_light_stats.dayDir.y, _outdoor_light_stats.dayDir.z, fog_rate };
   else
-    _lighting_ubo_data.LightDir_FogRate = {0.0f, -1.0f, 0.0f, _skies->fogRate()};
+    _lighting_ubo_data.LightDir_FogRate = {0.0f, -1.0f, 0.0f, fog_rate};
 
   _lighting_ubo_data.OceanColorLight = { ocean_color_light.x,ocean_color_light.y,ocean_color_light.z, _skies->ocean_shallow_alpha()};
   _lighting_ubo_data.OceanColorDark = { ocean_color_dark.x,ocean_color_dark.y,ocean_color_dark.z, _skies->ocean_deep_alpha()};
@@ -3481,13 +4284,15 @@ void WorldRender::updateLightingUniformBlock(bool draw_fog, glm::vec3 const& cam
   gl.bufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(OpenGL::LightingUniformBlock), &_lighting_ubo_data);
 }
 
-void WorldRender::updatePointLightsUniformBlock(bool enabled, glm::vec3 const& camera_pos, bool camera_moved)
+void WorldRender::updatePointLightsUniformBlock(bool enabled, glm::vec3 const& camera_pos
+                                              , glm::vec3 const& camera_forward, bool camera_moved)
 {
   ZoneScoped;
 
-  (void) camera_moved;
-
   _point_lights_ubo_data.meta = { 0, enabled ? 1 : 0, 0, 0 };
+
+  std::array<std::uint32_t, OpenGL::kMaxGpuPointLights> cookie_fdids{};
+  int cookie_layers[OpenGL::kMaxGpuPointLights]{};
 
   if (enabled)
   {
@@ -3497,21 +4302,21 @@ void WorldRender::updatePointLightsUniformBlock(bool enabled, glm::vec3 const& c
 
     auto upload_one = [&] (std::size_t li)
     {
-      if (count >= OpenGL::kMaxGpuPointLights)
+      if (count >= OpenGL::kMaxShadedPointLights)
       {
         return;
       }
 
       auto const& light = _world->_point_lights[li];
+      float const radius = point_light_shade_radius(light);
+      if (light.intensity <= 1e-5f || radius <= 1e-5f)
+      {
+        return;
+      }
 
-      float radius = std::max(0.0f, light.attenuation_end);
       float atten_end = light.attenuation_end;
       if (light.light_type == World::MapLightType::Spot)
-      {
-        float const cone_len = spot_effective_cone_length(light);
-        radius = std::max(radius, cone_len);
-        atten_end = std::max(atten_end, cone_len);
-      }
+        atten_end = std::max(atten_end, radius);
 
       float const flicker_mul = point_light_intensity_multiplier(light, flicker_t);
       float const eff_intensity = light.intensity * flicker_mul;
@@ -3519,6 +4324,13 @@ void WorldRender::updatePointLightsUniformBlock(bool enabled, glm::vec3 const& c
       _point_lights_ubo_data.position_radius[count] = { light.position, radius };
       _point_lights_ubo_data.color_intensity[count] = { light.color, eff_intensity };
       _point_lights_ubo_data.attenuation[count] = { light.attenuation_start, atten_end, 0.f, 0.f };
+
+      glm::quat const cookie_q = glm::quat_cast(glm::eulerAngleXYZ(light.rotation_radians.x
+                                                                  , light.rotation_radians.y
+                                                                  , light.rotation_radians.z));
+      _point_lights_ubo_data.cookie_quat[count] = { cookie_q.x, cookie_q.y, cookie_q.z, cookie_q.w };
+      _point_lights_ubo_data.cookie_layer[count] = { 0.f, 0.f, 0.f, 0.f };
+      cookie_fdids[static_cast<std::size_t>(count)] = light.cookie_file_data_id;
 
       if (light.light_type == World::MapLightType::Spot)
       {
@@ -3537,7 +4349,7 @@ void WorldRender::updatePointLightsUniformBlock(bool enabled, glm::vec3 const& c
       ++count;
     };
 
-    if (n <= static_cast<std::size_t>(OpenGL::kMaxGpuPointLights))
+    if (n <= static_cast<std::size_t>(OpenGL::kMaxShadedPointLights))
     {
       for (std::size_t li = 0; li < n; ++li)
       {
@@ -3546,10 +4358,9 @@ void WorldRender::updatePointLightsUniformBlock(bool enabled, glm::vec3 const& c
     }
     else
     {
-      constexpr float k_resort_dist_sq = 128.f * 128.f;
-      bool const need_resort = _point_light_sort_light_count != n
-                            || _point_light_sort_order.size() != n
-                            || distance_sq(camera_pos, _point_light_sort_camera_pos) > k_resort_dist_sq;
+      bool const need_resort = camera_moved
+                            || _point_light_sort_light_count != n
+                            || _point_light_sort_order.size() != n;
 
       if (need_resort)
       {
@@ -3562,8 +4373,8 @@ void WorldRender::updatePointLightsUniformBlock(bool enabled, glm::vec3 const& c
         std::sort(_point_light_sort_order.begin(), _point_light_sort_order.end(),
                   [&] (std::size_t a, std::size_t b)
                   {
-                    return distance_sq(_world->_point_lights[a].position, camera_pos)
-                         < distance_sq(_world->_point_lights[b].position, camera_pos);
+                    return point_light_view_score(_world->_point_lights[a], camera_pos, camera_forward)
+                         < point_light_view_score(_world->_point_lights[b], camera_pos, camera_forward);
                   });
 
         _point_light_sort_camera_pos = camera_pos;
@@ -3579,6 +4390,13 @@ void WorldRender::updatePointLightsUniformBlock(bool enabled, glm::vec3 const& c
     _point_lights_ubo_data.meta.x = count;
   }
 
+  int const uploaded = _point_lights_ubo_data.meta.x;
+  _light_cookie_atlas.sync(cookie_fdids.data(), uploaded, cookie_layers);
+  for (int i = 0; i < uploaded; ++i)
+  {
+    _point_lights_ubo_data.cookie_layer[i] = { static_cast<float>(cookie_layers[i]), 0.f, 0.f, 0.f };
+  }
+
   gl.bindBuffer(GL_UNIFORM_BUFFER, _point_lights_ubo);
   gl.bufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(OpenGL::PointLightsUniformBlock), &_point_lights_ubo_data);
 }
@@ -3590,15 +4408,17 @@ void WorldRender::drawVolumetricFogDebug(glm::mat4x4 const& model_view
 {
   ZoneScoped;
 
+  // Placement guides only (light / point-light tools). Actual VFOG shading is the
+  // camera→surface ray optical-depth pass in terrain/m2/wmo/liquid fragments.
   for (auto const& vfog : _world->volumetricFogs())
   {
     float const max_r = std::max({ vfog.radius[0], vfog.radius[1], vfog.radius[2] });
     if (glm::distance(camera_pos, vfog.position) > cull_distance + max_r)
       continue;
 
-    glm::vec4 const col(vfog.color, 0.35f);
+    glm::vec4 const col(vfog.color, 0.22f);
     _sphere_render.draw(model_view * projection, vfog.position, col, max_r, 24, 16, 1.f
-                        , false, false, true);
+                        , true, false, false);
   }
 }
 
@@ -3838,31 +4658,173 @@ void WorldRender::setupLiquidChunkBuffers()
 {
   ZoneScoped;
 
-  // vertices
-  glm::vec2 vertices[768 / 2];
-  glm::vec2* vt = vertices;
+  using Noggit::Rendering::kLiquidMeshSubdiv;
+  float const step = UNITSIZE * 8.f / static_cast<float>(kLiquidMeshSubdiv);
+  std::vector<glm::vec2> vertices;
+  vertices.reserve(static_cast<std::size_t>(Noggit::Rendering::kLiquidMeshVertexCount));
 
-  for (int z = 0; z < 8; ++z)
+  for (int z = 0; z < kLiquidMeshSubdiv; ++z)
   {
-    for (int x = 0; x < 8; ++x)
+    for (int x = 0; x < kLiquidMeshSubdiv; ++x)
     {
-      // first triangle
-      *vt++ = glm::vec2(UNITSIZE * x, UNITSIZE * z);
-      *vt++ = glm::vec2(UNITSIZE * x, UNITSIZE * (z + 1));
-      *vt++ = glm::vec2(UNITSIZE * (x + 1), UNITSIZE * z);
-
-      // second triangle
-      *vt++ = glm::vec2(UNITSIZE * (x + 1), UNITSIZE * z);
-      *vt++ = glm::vec2(UNITSIZE * x, UNITSIZE * (z + 1));
-      *vt++ = glm::vec2(UNITSIZE * (x + 1), UNITSIZE * (z + 1));
+      float const x0 = step * static_cast<float>(x);
+      float const z0 = step * static_cast<float>(z);
+      float const x1 = step * static_cast<float>(x + 1);
+      float const z1 = step * static_cast<float>(z + 1);
+      vertices.emplace_back(x0, z0);
+      vertices.emplace_back(x0, z1);
+      vertices.emplace_back(x1, z0);
+      vertices.emplace_back(x1, z0);
+      vertices.emplace_back(x0, z1);
+      vertices.emplace_back(x1, z1);
     }
   }
 
-  gl.bufferData<GL_ARRAY_BUFFER> (_liquid_chunk_vertex, sizeof(vertices), vertices, GL_STATIC_DRAW);
-
+  gl.bufferData<GL_ARRAY_BUFFER, glm::vec2>(_liquid_chunk_vertex, vertices, GL_STATIC_DRAW);
 }
 
+void WorldRender::captureLiquidSceneDepth()
+{
+  ZoneScoped;
+  _liquid_scene_depth_valid = false;
+  _liquid_scene_color_valid = false;
 
+  if (_liquid_scene_depth_copy_failed)
+  {
+    return;
+  }
+
+  GLint vp[4] = {0, 0, 0, 0};
+  gl.getIntegerv(GL_VIEWPORT, vp);
+  int const w = vp[2];
+  int const h = vp[3];
+  if (w <= 0 || h <= 0)
+  {
+    return;
+  }
+
+  // MSAA depth cannot be CopyTex'd (INVALID_OPERATION). Blitting it into a
+  // single-sample DEPTH_COMPONENT texture has TDRd NVIDIA when the widget FBO
+  // is packed depth-stencil.
+  GLint samples = 0;
+  gl.getIntegerv(GL_SAMPLES, &samples);
+  if (samples > 0)
+  {
+    return;
+  }
+
+  // Never sample a depth texture that is still an FBO attachment — NVIDIA
+  // treats that as framebuffer feedback and can kill the process.
+  if (_liquid_scene_depth_fbo)
+  {
+    gl.deleteFramebuffers(1, &_liquid_scene_depth_fbo);
+    _liquid_scene_depth_fbo = 0;
+  }
+
+  GLint src_draw = 0;
+  GLint src_read = 0;
+  gl.getIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &src_draw);
+  gl.getIntegerv(GL_READ_FRAMEBUFFER_BINDING, &src_read);
+  GLuint const src_fbo = _main_draw_fbo;
+
+  GLint pack_pbo = 0;
+  GLint unpack_pbo = 0;
+  gl.getIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_pbo);
+  gl.getIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_pbo);
+  if (pack_pbo)
+  {
+    gl.bindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  }
+  if (unpack_pbo)
+  {
+    gl.bindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  }
+
+  GLboolean const scissor = gl.isEnabled(GL_SCISSOR_TEST);
+  if (scissor)
+  {
+    gl.disable(GL_SCISSOR_TEST);
+  }
+
+  GLint prev_tex2d = 0;
+  gl.getIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex2d);
+
+  bool const resize = (_liquid_scene_depth_w != w || _liquid_scene_depth_h != h);
+
+  if (!_liquid_scene_depth_tex)
+  {
+    gl.genTextures(1, &_liquid_scene_depth_tex);
+  }
+
+  gl.bindTexture(GL_TEXTURE_2D, _liquid_scene_depth_tex);
+  if (resize)
+  {
+    _liquid_scene_depth_w = w;
+    _liquid_scene_depth_h = h;
+    gl.texImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0
+      , GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+    configure_liquid_depth_tex();
+  }
+
+  gl.bindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
+  gl.copyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vp[0], vp[1], w, h);
+
+  _liquid_scene_color_valid = false;
+  if (!_liquid_scene_color_copy_failed)
+  {
+    try
+    {
+      bool const color_new = (_liquid_scene_color_tex == 0);
+      if (color_new)
+      {
+        gl.genTextures(1, &_liquid_scene_color_tex);
+      }
+
+      gl.bindTexture(GL_TEXTURE_2D, _liquid_scene_color_tex);
+      if (color_new || resize)
+      {
+        gl.texImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0
+          , GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        configure_liquid_color_tex();
+      }
+
+      GLint prev_read_buf = GL_BACK;
+      gl.getIntegerv(GL_READ_BUFFER, &prev_read_buf);
+      gl.readBuffer(src_fbo != 0 ? GL_COLOR_ATTACHMENT0 : GL_BACK);
+      gl.copyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vp[0], vp[1], w, h);
+      gl.readBuffer(static_cast<GLenum>(prev_read_buf));
+      _liquid_scene_color_valid = _liquid_scene_color_tex != 0;
+    }
+    catch (std::exception const& e)
+    {
+      LogError << "WorldRender: liquid scene color copy failed: " << e.what() << std::endl;
+      _liquid_scene_color_valid = false;
+      _liquid_scene_color_copy_failed = true;
+    }
+  }
+
+  gl.bindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex2d));
+  gl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(src_read));
+  gl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(src_draw));
+  if (scissor)
+  {
+    gl.enable(GL_SCISSOR_TEST);
+  }
+  if (pack_pbo)
+  {
+    gl.bindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(pack_pbo));
+  }
+  if (unpack_pbo)
+  {
+    gl.bindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(unpack_pbo));
+  }
+  gl.viewport(vp[0], vp[1], w, h);
+
+  _liquid_scene_depth_viewport = glm::vec4(
+    static_cast<float>(vp[0]), static_cast<float>(vp[1])
+    , static_cast<float>(w), static_cast<float>(h));
+  _liquid_scene_depth_valid = _liquid_scene_depth_tex != 0;
+}
 
 void WorldRender::setupOccluderBuffers()
 {
@@ -3909,7 +4871,9 @@ void WorldRender::drawMinimap ( MapTile *tile
   TileIndex m_tile = TileIndex(camera_pos);
   m_tile.z -= 1;
 
-  bool unload = !_world->mapIndex.has_unsaved_changes(m_tile);
+  bool const neighbor_already_loaded = _world->mapIndex.tileLoaded(m_tile)
+                                    || _world->mapIndex.tileAwaitingLoading(m_tile);
+  bool unload = !neighbor_already_loaded && !_world->mapIndex.has_unsaved_changes(m_tile);
 
   MapTile* mTile = _world->mapIndex.loadTile(m_tile);
 
@@ -4003,8 +4967,11 @@ bool WorldRender::saveMinimap(TileIndex const& tile_idx, MinimapRenderSettings* 
   gl.clearColor(.0f, .0f, .0f, 1.f);
   gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-  // Load tile
-  bool unload = !_world->mapIndex.has_unsaved_changes(tile_idx);
+  // Load tile. Only unload ADTs this pass loaded — dropping the camera's
+  // already-resident tiles left the next paintGL drawing freed GPU objects.
+  bool const already_loaded = _world->mapIndex.tileLoaded(tile_idx)
+                           || _world->mapIndex.tileAwaitingLoading(tile_idx);
+  bool unload = !already_loaded && !_world->mapIndex.has_unsaved_changes(tile_idx);
 
   if (!_world->mapIndex.tileLoaded(tile_idx) && !_world->mapIndex.tileAwaitingLoading(tile_idx))
   {
@@ -4365,8 +5332,35 @@ void WorldRender::collectVisibleObjects ( int frame
             wmos_to_draw.emplace_back (wmo_instance);
             wmo_instance->_rendered_last_frame = true;
 
-            if (render_settings.draw_wmo_doodads)
-            {
+                  if (render_settings.draw_wmo_doodads)
+                  {
+                    bool skip_doodads = false;
+                    if (!render_settings.minimap_render)
+                    {
+                      wmo_instance->ensureExtents();
+                      bool const selected = _world->selected_uids.contains(wmo_instance->uid);
+                      float const radius = std::max(wmo_instance->getBoundingRadius(), 1.f);
+                      float const dist = glm::distance(camera_pos, wmo_instance->pos) - radius;
+                      bool has_indoor = false;
+                      if (wmo_instance->wmo->finishedLoading())
+                      {
+                        for (auto const& group : wmo_instance->wmo->groups)
+                        {
+                          if (group.is_indoor())
+                          {
+                            has_indoor = true;
+                            break;
+                          }
+                        }
+                      }
+                      // Interior props can drop at range. Exterior-only WMOs (trees)
+                      // keep doodads whenever the parent WMO is drawn.
+                      skip_doodads = has_indoor && !selected
+                        && dist > _cull_distance * 0.4f;
+                    }
+
+                    if (!skip_doodads)
+                    {
               std::map<std::uint32_t, std::vector<wmo_doodad_instance>>* doodads
                 = wmo_instance->get_doodads (render_settings.draw_hidden_models);
 
@@ -4375,8 +5369,20 @@ void WorldRender::collectVisibleObjects ( int frame
                 continue;
               }
 
+              auto const& groups = wmo_instance->wmo->groups;
+              glm::mat4x4 const& wmo_xform = wmo_instance->transformMatrix();
+
               for (auto& doodad_pair : *doodads)
               {
+                // Mesh draw uses vertex AABB: MOGP header boxes can be inverted
+                // after axis convert and often omit doodads that sit outside the
+                // trunk (tree canopies). The parent WMO already passed frustum.
+                if (doodad_pair.first < groups.size()
+                    && !groups[doodad_pair.first].is_mesh_in_frustum(wmo_xform, frustum))
+                {
+                  continue;
+                }
+
                 for (auto& doodad : doodad_pair.second)
                 {
                   if (doodad.frame == frame)
@@ -4385,12 +5391,15 @@ void WorldRender::collectVisibleObjects ( int frame
                   }
                   doodad.frame = frame;
 
-                  if (doodad.model->use_fake_geometry())
+                  if (doodad.model->use_fake_geometry()
+                      && !doodad.model->renderer()->hasParticles()
+                      && !doodad.model->renderer()->hasRibbons())
                   {
                     continue;
                   }
 
-                  if (!doodad.isInRenderDist (_cull_distance, camera_pos, render_settings.display_mode))
+                  if (!doodad.isInRenderDist (_cull_distance, camera_pos, render_settings.display_mode)
+                      || !doodad.isInFrustum (frustum))
                   {
                     continue;
                   }
@@ -4399,6 +5408,7 @@ void WorldRender::collectVisibleObjects ( int frame
                   doodad_instances.emplace_back (doodad.transformMatrix());
                 }
               }
+                    }
             }
           }
         }

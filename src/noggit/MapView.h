@@ -3,6 +3,7 @@
 #pragma once
 
 #include <math/ray.hpp>
+#include <noggit/AssetHotReloader.hpp>
 #include <noggit/BoolToggleProperty.hpp>
 #include <noggit/Camera.hpp>
 #include <noggit/Selection.h>
@@ -21,6 +22,7 @@
 #include <QtCore/QTimer>
 
 #include <cstdint>
+#include <cstddef>
 #include <array>
 #include <forward_list>
 #include <functional>
@@ -50,6 +52,7 @@ namespace Noggit
 {
   class Tool;
   class TabletManager;
+  class MinimapTool;
 
   namespace Project
   {
@@ -79,6 +82,8 @@ namespace Noggit
     class RampCreationTool;
     class BrushCursorTool;
     class MapCheckoutWindow;
+    class MapBackupWindow;
+    class ImportMapWindow;
     class toolbar;
   }
 }
@@ -131,6 +136,7 @@ private:
   glm::vec3 _cursor_pos;
   QPoint _drag_start_pos;
   QPoint _right_click_pos;
+  bool _rmb_look_grabbed = false;
   float _cursorRotation;
   bool look, freelook;
   bool ui_hidden = false;
@@ -157,8 +163,11 @@ public:
   Noggit::BoolToggleProperty _draw_wireframe = {false};
   Noggit::BoolToggleProperty _draw_lines = {false};
   Noggit::BoolToggleProperty _draw_terrain = {true};
+  Noggit::BoolToggleProperty _draw_lod_adt = {true};
   Noggit::BoolToggleProperty _draw_wmo = {true};
   Noggit::BoolToggleProperty _draw_water = {true};
+  // Client WaterSpec vs WaterNoSpec (specular cvar); live toggle for A/B.
+  Noggit::BoolToggleProperty _water_specular = {true};
   Noggit::BoolToggleProperty _auto_water_opacity_on_terrain_edit = {true};
   Noggit::BoolToggleProperty _draw_sea_level_plane = {false};
   Noggit::BoolToggleProperty _draw_wmo_doodads = {true};
@@ -173,6 +182,9 @@ public:
   Noggit::BoolToggleProperty _draw_skybox = { true };
   Noggit::BoolToggleProperty _draw_hidden_models = {false};
   Noggit::BoolToggleProperty _draw_occlusion_boxes = {false};
+  Noggit::BoolToggleProperty _wmo_terrain_cut = { true };
+  Noggit::BoolToggleProperty _draw_wmo_terrain_cut_planes = { false };
+  Noggit::BoolToggleProperty _wmo_terrain_cut_flip = { false };
   Noggit::BoolToggleProperty _draw_point_lights = { false };
   Noggit::BoolToggleProperty _draw_point_light_spheres = { false };
   float _point_light_sphere_opacity = 0.50f;
@@ -198,6 +210,8 @@ public:
   Noggit::BoolToggleProperty _draw_lights_zones = { false };
   Noggit::BoolToggleProperty _show_detail_info_window = { false };
   Noggit::BoolToggleProperty _show_minimap_window = { false };
+  //! Debounced ADT writes so MapUpconverter convertOnSave can refresh a running client.
+  Noggit::BoolToggleProperty _ingame_live_preview = { false };
 private:
 
   void update_cursor_pos();
@@ -270,8 +284,12 @@ private:
   Noggit::Ui::Tools::ViewToolbar::Ui::ViewToolbar* _left_sec_toolbar;
 
   void save(save_mode mode);
+  void refreshIngameLivePreviewIdleSec();
+  void tickIngameLivePreview(float dt);
+  void saveChangedTilesForIngamePreview();
 
   QSettings* _settings; // expensive, don't access it on main loop
+  bool _wmo_terrain_blend = false;
   Noggit::Audio::SoundEmitterAudioManager _sound_emitter_audio;
   Noggit::Ui::Tools::ViewportGizmo::ViewportGizmo _transform_gizmo;
   ImGuiContext* _imgui_context;
@@ -308,10 +326,15 @@ public:
   void tick (float dt);
   void change_selected_wmo_nameset(int set);
   void change_selected_wmo_doodadset(int set);
+  void change_selected_wmo_doodad_sets(std::vector<std::uint16_t> const& sets);
   auto setBrushTexture(QImage const* img) -> void;
   Noggit::Camera* getCamera();;
   void onSettingsSave();
-  void setCameraDirty();;
+  void setCameraDirty();
+  //! Rebind the QOpenGLWidget FBO after an offscreen minimap render.
+  void restoreAfterOffscreenRender();
+  //! Force enterTile on the next tick (minimap gen unloads distant ADTs).
+  void invalidateEnterTileCache();
 
   [[nodiscard]]
   Noggit::Ui::minimap_widget* getMinimapWidget() const;
@@ -349,6 +372,9 @@ public:
   [[nodiscard]] std::optional<glm::vec3> rampPointA() const;
   [[nodiscard]] std::optional<glm::vec3> rampPointB() const;
   void clearRampPoints();
+  //! Restore-from-snapshot then apply ramp heights (no undo). Used by sliders and the endpoint gizmo.
+  void updateLiveRampPreview();
+  void onRampToolWindowHidden();
 
   //! Opens the ramp creation dialog (Editor menu and terrain tool shortcuts).
   void openRampCreationTool();
@@ -405,6 +431,11 @@ private:
   float _last_fps_update = 0.f;
 
   QTimer _update_every_event_loop;
+  Noggit::AssetHotReloader _asset_hot_reloader;
+  float _ingame_live_preview_idle = 0.f;
+  float _ingame_live_preview_idle_sec = 2.f;
+  bool _ingame_live_preview_busy = false;
+  bool _ingame_live_preview_warned_models = false;
   QTimer _point_light_property_undo_timer;
   bool _point_light_property_undo_session = false;
 
@@ -525,6 +556,11 @@ private:
   void ensureRampToolWindow();
   void ensureBrushCursorToolWindow();
   void tryRampTerrainPick(QPoint const& mouse_px, Qt::MouseButton button);
+  bool tryRampHandlePick(QPoint const& mouse_px);
+  [[nodiscard]] bool rampGizmoActive() const;
+  [[nodiscard]] glm::vec3* selectedRampPointMut();
+  void restoreRampTerrainSnapshot();
+  void captureMissingRampTerrainSnapshot();
   void setupEditMenu();
   void setupAssistMenu();
   void setupViewMenu();
@@ -539,13 +575,31 @@ private:
 
   std::vector<std::unique_ptr<Noggit::Tool>> _tools;
   size_t _activeToolIndex = 0;
+  Noggit::MinimapTool* _minimap_tool = nullptr;
+
+  struct RampChunkHeightSnapshot
+  {
+    std::size_t tile_x = 0;
+    std::size_t tile_z = 0;
+    unsigned chunk_x = 0;
+    unsigned chunk_z = 0;
+    //! Matches MapChunk::mVertices / mapbufsize (9*9 + 8*8).
+    std::array<glm::vec3, 145> vertices{};
+  };
 
   std::optional<glm::vec3> _ramp_point_a;
   std::optional<glm::vec3> _ramp_point_b;
   int _ramp_pick_target = 0;
+  int _ramp_gizmo_target = 0;
+  bool _ramp_gizmo_was_over = false;
+  bool _ramp_live_applied = false;
+  bool _ramp_preview_pending = false;
+  std::vector<RampChunkHeightSnapshot> _ramp_terrain_snapshot;
   Noggit::Ui::RampCreationTool* _ramp_tool_window = nullptr;
   Noggit::Ui::BrushCursorTool* _brush_cursor_tool_window = nullptr;
   Noggit::Ui::MapCheckoutWindow* _map_checkout_window = nullptr;
+  Noggit::Ui::MapBackupWindow* _map_backup_window = nullptr;
+  Noggit::Ui::ImportMapWindow* _import_map_window = nullptr;
 
   std::unique_ptr<Noggit::Tool>& activeTool();
   void activeTool(editing_mode newTool);
@@ -577,7 +631,7 @@ private:
   void runFixAllTerrainGapsUndoable();
 
   void touchPointLightPropertyUndoBatch();
-  void flushPointLightPropertyUndoBatch();
+  bool flushPointLightPropertyUndoBatch(bool persist = true);
   void persistPointLightsToDisk();
   void recordPointLightListChange(std::function<void()> mut);
 
@@ -647,4 +701,6 @@ private:
   void move_camera_with_auto_height(glm::vec3 const&);
 
   void ensureMapCheckoutWindow();
+  void ensureMapBackupWindow();
+  void openImportMapWindow();
 };

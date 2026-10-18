@@ -23,14 +23,26 @@ public:
 
   uint16_t doodadset() const;
   void change_doodadset(uint16_t doodad_set);
+  //! Shadowlands+ MWDR/MWDS: load every MODS index in the placement's range.
+  void set_mwds_doodad_sets(std::vector<uint16_t> sets);
+  //! Editor/save: exclusive MODS indices besides implicit set 0.
+  void set_exclusive_doodad_sets(std::vector<uint16_t> sets);
+  void restore_doodad_state(uint16_t flags, uint16_t doodadset, std::vector<uint16_t> mwds);
+  void apply_suggested_doodad_set();
+
+  [[nodiscard]] bool uses_mwds() const;
+  [[nodiscard]] std::vector<uint16_t> exclusive_doodad_sets() const;
+  [[nodiscard]] std::vector<uint16_t> const& mwds_doodad_sets() const;
 
   [[nodiscard]]
   std::map<int, std::pair<glm::vec3, glm::vec3>> const& getGroupExtents();
 
 private:
   void update_doodads();
+  void rebuild_doodads_from_sets();
 
   uint16_t _doodadset;
+  std::vector<uint16_t> _mwds_set_indices;
   std::map<int, std::pair<glm::vec3, glm::vec3>> group_extents;
   std::map<uint32_t, std::vector<wmo_doodad_instance>> _doodads_per_group;
   bool _need_doodadset_update = true;
@@ -67,6 +79,7 @@ public:
             , bool render_selection_aabb
             , bool render_group_bounds
             , bool shadow_depth_pass = false
+            , bool draw_missing_placeholder = true
             );
 
   void intersect (math::ray const&, selection_result*, bool do_exterior = true);

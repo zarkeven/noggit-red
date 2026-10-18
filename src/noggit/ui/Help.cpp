@@ -96,6 +96,7 @@ namespace Noggit
       generate_hotkey_row({FontNoggit::ctrl, FontNoggit::s}, "\a+\a Save all changed ADT tiles", files_layout);
       generate_hotkey_row({FontNoggit::ctrl, FontNoggit::shift, FontNoggit::s}, "\a+\a+\aSave ADT tile at camera position", files_layout);
       generate_hotkey_row({FontNoggit::ctrl, FontNoggit::shift, FontNoggit::a}, "\a+\a+\aSave all loaded ADT tiles", files_layout);
+      generate_hotkey_row({}, "Editor → Semi-live in-game preview (auto-save dirty ADTs for MapUpconverter)", files_layout);
       generate_hotkey_row({FontNoggit::g}, "\aSave port commands to ports.txt", files_layout);
 
       auto adjust_layout(new QFormLayout(this));
@@ -118,8 +119,8 @@ namespace Noggit
       holes_label->setStyleSheet(header_style);
       flag_layout->addRow(holes_label);
 
-      generate_hotkey_row({FontNoggit::shift, FontNoggit::lmb}, "\a+\aClear hole", flag_layout);
-      generate_hotkey_row({FontNoggit::ctrl, FontNoggit::lmb}, "\a+\aAdd hole", flag_layout);
+      generate_hotkey_row({FontNoggit::shift, FontNoggit::lmb}, "\a+\aClear hole (8×8 unit)", flag_layout);
+      generate_hotkey_row({FontNoggit::ctrl, FontNoggit::lmb}, "\a+\aAdd hole (8×8 unit)", flag_layout);
       generate_hotkey_row({FontNoggit::t}, "\aRemove all holes on ADT", flag_layout);
       generate_hotkey_row({FontNoggit::alt, FontNoggit::t}, "\a+\aRemove all ground on ADT", flag_layout);
 
@@ -292,6 +293,7 @@ namespace Noggit
       generate_hotkey_row({FontNoggit::alt, FontNoggit::lmb_drag }, "\a+\aChange brush size", shader_layout);
       generate_hotkey_row({FontNoggit::space, FontNoggit::lmb_drag }, "\a+\aChange speed", shader_layout);
       generate_hotkey_row({FontNoggit::mmb }, "\aPick shader color from the ground", shader_layout);
+      generate_hotkey_row({FontNoggit::alt, FontNoggit::mmb }, "\a+\aShow vertex balls; pick nearest ball", shader_layout);
       generate_hotkey_row({FontNoggit::plus }, "\aAdd current color to palette", shader_layout);
 
       layout->addWidget(tabs);

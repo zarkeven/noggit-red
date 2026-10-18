@@ -1,6 +1,8 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 
 #include <noggit/Log.h>
+#include <noggit/Branding.hpp>
+#include <noggit/MapHeaders.h>
 #include <noggit/application/NoggitApplication.hpp>
 #include <noggit/ui/FramelessWindow.hpp>
 #include <noggit/ui/windows/settingsPanel/SettingsPanel.h>
@@ -13,6 +15,7 @@
 #include <QtWidgets/QFileDialog>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QSpinBox>
+#include <QtWidgets/QDoubleSpinBox>
 #include <QtCore/QSignalBlocker>
 
 #ifdef USE_MYSQL_UID_STORAGE
@@ -179,6 +182,13 @@ namespace Noggit
               }
       );
 
+      connect(ui->_ingame_live_preview_idle_sec, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+              [&](double value)
+              {
+                _settings->setValue("map_view/ingame_live_preview_idle_sec", value);
+              }
+      );
+
       connect(ui->_checkout_integration_cb, &QCheckBox::toggled, [&](bool value)
               {
                 _settings->setValue("integrations/checkout_enabled", value);
@@ -315,7 +325,7 @@ namespace Noggit
     {
       ui->importPathField->setText(_settings->value("project/import_file", "import.txt").toString());
       ui->wmvLogPathField->setText(_settings->value("project/wmv_log_file").toString());
-      ui->_view_distance->setValue(_settings->value("view_distance", 2000.f).toFloat());
+      ui->_view_distance->setValue(_settings->value("view_distance", kModernViewDistanceYards).toFloat());
       ui->_fov->setValue(_settings->value("fov", 54.f).toFloat());
       ui->_undock_tool_properties->setChecked(
           _settings->value("undock_tool_properties/enabled", true).toBool());
@@ -349,7 +359,7 @@ namespace Noggit
       ui->_discord_rich_presence_cb->setChecked(_settings->value("integrations/discord_rich_presence", false).toBool());
       ui->_discord_app_id_field->setText(_settings->value("integrations/discord_app_id", "959654402141085748").toString());
       ui->_discord_large_image_key_field->setText(_settings->value("integrations/discord_large_image_key", "").toString());
-      ui->_discord_large_image_text_field->setText(_settings->value("integrations/discord_large_image_text", "Noggit Yellow").toString());
+      ui->_discord_large_image_text_field->setText(_settings->value("integrations/discord_large_image_text", Noggit::Branding::product_name).toString());
 
       ui->_epsilon_integration_cb->setChecked(_settings->value("integrations/epsilon_enabled", false).toBool());
       ui->_epsilon_patches_path_field->setText(_settings->value("integrations/epsilon_patches_path").toString());
@@ -359,6 +369,8 @@ namespace Noggit
       ui->_epsilon_wdt_fdid_field->setValue(_settings->value("integrations/epsilon_wdt_fdid", 0).toInt());
 
       ui->_mapupconverter_path_field->setText(_settings->value("integrations/mapupconverter_path").toString());
+      ui->_ingame_live_preview_idle_sec->setValue(
+        _settings->value("map_view/ingame_live_preview_idle_sec", 2.0).toDouble());
 
       ui->_checkout_integration_cb->setChecked(_settings->value("integrations/checkout_enabled", false).toBool());
       ui->_checkout_offline_mode_cb->setChecked(_settings->value("integrations/checkout_offline_mode", false).toBool());
@@ -480,6 +492,8 @@ namespace Noggit
       _settings->setValue("integrations/epsilon_export_map", ui->_epsilon_export_map_combo->currentText().trimmed());
       _settings->setValue("integrations/epsilon_starting_fdid", ui->_epsilon_starting_fdid_field->value());
       _settings->setValue("integrations/epsilon_wdt_fdid", ui->_epsilon_wdt_fdid_field->value());
+      _settings->setValue("integrations/mapupconverter_path", ui->_mapupconverter_path_field->text().trimmed());
+      _settings->setValue("map_view/ingame_live_preview_idle_sec", ui->_ingame_live_preview_idle_sec->value());
 
       _settings->setValue("integrations/checkout_enabled", ui->_checkout_integration_cb->isChecked());
       _settings->setValue("integrations/checkout_offline_mode", ui->_checkout_offline_mode_cb->isChecked());

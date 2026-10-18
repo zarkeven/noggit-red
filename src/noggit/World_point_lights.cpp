@@ -4,7 +4,6 @@
 #include <noggit/MapTile.h>
 #include <noggit/map_index.hpp>
 #include <noggit/MapHeaders.h>
-#include <noggit/ModernLightTables.hpp>
 
 #include <math/coordinates.hpp>
 
@@ -28,36 +27,37 @@ void World::worldPosToAdtMcnk(glm::vec3 const& pos, std::uint16_t& out_adt_x, st
 
 glm::vec3 World::pointLightDiskToWorld(glm::vec3 const& disk, std::uint16_t tile_x, std::uint16_t tile_y)
 {
-  // Retail (SL+) MPL2/MPL3/MSLT store absolute server/GPS (Z-up), same as MCSE / VFOG.
-  // Verified on map 2222 _lgt: 12761/12761 MPL3 and 195/195 MSLT match to_client ↔ tile_x/tile_y.
-  // Always use that path when modern features are on — the ADT-local fallback below will
-  // mis-place lights if tile fields are garbage or from an older Noggit save.
-  if (noggit_modern_features_enabled())
-    return math::to_client(disk.x, disk.y, disk.z);
-
-  // Legacy / mixed project files may use absolute client or ADT-local client coords.
+  // Canonical on-disk space (retail _lgt.wdt, MapUpconverter LightWDT, wowdev ".gps"):
+  // absolute server/GPS. Editor uses client/Y-up (same as MDDF / VFOG after to_client).
+  //
+  // Fallbacks keep older Noggit files readable:
+  //  2) absolute client/Y-up (briefly written by this fork)
+  //  3) ADT-local client (pre-heuristic assumption)
   auto tile_of = [](glm::vec3 const& p) -> std::pair<int, int>
   {
     return { static_cast<int>(std::floor(p.x / TILESIZE))
            , static_cast<int>(std::floor(p.z / TILESIZE)) };
   };
 
-  glm::vec3 const as_server = math::to_client(disk.x, disk.y, disk.z);
-  auto const [sx, sz] = tile_of(as_server);
-  if (sx == static_cast<int>(tile_x) && sz == static_cast<int>(tile_y))
-    return as_server;
+  int const expect_x = static_cast<int>(tile_x);
+  int const expect_y = static_cast<int>(tile_y);
+
+  glm::vec3 const from_server = math::to_client(disk.x, disk.y, disk.z);
+  auto const [sx, sz] = tile_of(from_server);
+  if (sx == expect_x && sz == expect_y)
+    return from_server;
 
   auto const [cx, cz] = tile_of(disk);
-  if (cx == static_cast<int>(tile_x) && cz == static_cast<int>(tile_y))
-    return disk; // already absolute client/Y-up
+  if (cx == expect_x && cz == expect_y)
+    return disk; // legacy absolute client/Y-up
 
-  // ADT-local client (tile is ownership origin).
+  // Legacy ADT-local client (tile is ownership origin).
   return disk + glm::vec3(static_cast<float>(tile_x), 0.f, static_cast<float>(tile_y)) * TILESIZE;
 }
 
 glm::vec3 World::pointLightWorldToDisk(glm::vec3 const& world, std::uint16_t /*tile_x*/, std::uint16_t /*tile_y*/)
 {
-  // Always write absolute server/GPS so retail clients and MapUpconverter agree.
+  // Match retail / MapUpconverter: MPL3/MSLT position is absolute server/GPS.
   return math::to_server(world.x, world.y, world.z);
 }
 

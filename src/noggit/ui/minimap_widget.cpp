@@ -1,14 +1,23 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 
 #include <noggit/Camera.hpp>
+#include <noggit/MapHeaders.h>
 #include <noggit/Sky.h>
+#include <noggit/TileIndex.hpp>
 #include <noggit/ui/minimap_widget.hpp>
 #include <noggit/World.h>
 
+#include <glm/trigonometric.hpp>
+#include <math/trig.hpp>
+
 #include <QApplication>
+#include <QLineF>
 #include <QPainter>
 #include <QPaintEvent>
 #include <QToolTip>
+
+#include <algorithm>
+#include <cstring>
 
 namespace Noggit
 {
@@ -34,6 +43,12 @@ namespace Noggit
         {
           if (!_selected_tiles)
             return;
+
+          if (_fixed_sel_w > 0 && _fixed_sel_h > 0)
+          {
+            place_fixed_selection(tile);
+            return;
+          }
 
           if (QApplication::keyboardModifiers().testFlag(Qt::ShiftModifier))
           {
@@ -191,6 +206,104 @@ namespace Noggit
     void minimap_widget::set_resizeable(bool state)
     {
       _resizeable = state;
+      if (state)
+      {
+        setMaximumSize(QSize(4096, 4096));
+      }
+    }
+
+    void minimap_widget::set_fit_to_existing_tiles(bool state)
+    {
+      _fit_existing_tiles = state;
+      update();
+    }
+
+    bool minimap_widget::fit_to_existing_tiles() const
+    {
+      return _fit_existing_tiles;
+    }
+
+    void minimap_widget::set_fixed_selection_size(int tiles_x, int tiles_z)
+    {
+      _fixed_sel_w = std::max(0, tiles_x);
+      _fixed_sel_h = std::max(0, tiles_z);
+    }
+
+    void minimap_widget::place_fixed_selection(QPoint origin)
+    {
+      if (!_selected_tiles || _fixed_sel_w <= 0 || _fixed_sel_h <= 0)
+      {
+        return;
+      }
+
+      std::memset(_selected_tiles->data(), 0, _selected_tiles->size());
+
+      int const w = std::min(_fixed_sel_w, 64);
+      int const h = std::min(_fixed_sel_h, 64);
+      int const ox = std::clamp(origin.x(), 0, 64 - w);
+      int const oz = std::clamp(origin.y(), 0, 64 - h);
+
+      for (int z = 0; z < h; ++z)
+      {
+        for (int x = 0; x < w; ++x)
+        {
+          (*_selected_tiles)[64 * (ox + x) + (oz + z)] = 1;
+        }
+      }
+
+      update();
+    }
+
+    minimap_widget::view_layout minimap_widget::current_view_layout() const
+    {
+      view_layout layout;
+      layout.min_x = 0;
+      layout.min_z = 0;
+      layout.cols = 64;
+      layout.rows = 64;
+
+      if (_fit_existing_tiles && _world)
+      {
+        int x0 = 64;
+        int z0 = 64;
+        int x1 = -1;
+        int z1 = -1;
+
+        for (int z = 0; z < 64; ++z)
+        {
+          for (int x = 0; x < 64; ++x)
+          {
+            if (_world->mapIndex.hasTile(TileIndex(x, z)))
+            {
+              x0 = std::min(x0, x);
+              z0 = std::min(z0, z);
+              x1 = std::max(x1, x);
+              z1 = std::max(z1, z);
+            }
+          }
+        }
+
+        if (x1 >= 0)
+        {
+          x0 = std::max(0, x0 - 1);
+          z0 = std::max(0, z0 - 1);
+          x1 = std::min(63, x1 + 1);
+          z1 = std::min(63, z1 + 1);
+          layout.min_x = x0;
+          layout.min_z = z0;
+          layout.cols = x1 - x0 + 1;
+          layout.rows = z1 - z0 + 1;
+        }
+      }
+
+      int const span = std::max(1, std::max(layout.cols, layout.rows));
+      int const smaller_side = std::max(span, (qMin(rect().width(), rect().height()) / span) * span);
+      layout.tile_size = std::max(1, smaller_side / span);
+      layout.drawing_rect = QRect(0, 0, layout.cols * layout.tile_size, layout.rows * layout.tile_size);
+      layout.scale_factor = layout.tile_size / static_cast<qreal>(TILESIZE);
+      layout.origin_x = layout.min_x * layout.tile_size;
+      layout.origin_z = layout.min_z * layout.tile_size;
+      return layout;
     }
 
     //! \todo Only redraw stuff as told in event.
@@ -198,20 +311,11 @@ namespace Noggit
     // \todo : massive performance drop after clicking the minimap once until moving cursor out of frame, paintEvent gets called repeatidly
     void minimap_widget::paintEvent (QPaintEvent* paint_event)
     {
-        /*
-        auto rectangle = paint_event->rect();
-        auto left = rectangle.left();
-        auto rectop = rectangle.top();
-        auto recwidth = rectangle.width();
-        auto recheight = rectangle.height();
-        */
+      Q_UNUSED(paint_event);
 
-      //! \note Only take multiples of 1.0 pixels per tile.
-      const int smaller_side ((qMin (rect().width(), rect().height()) / 64) * 64);
-      const QRect drawing_rect (0, 0, smaller_side, smaller_side);
-
-      const int tile_size (smaller_side / 64);
-      const qreal scale_factor (tile_size / TILESIZE);
+      view_layout const view = current_view_layout();
+      QRect const drawing_rect = view.drawing_rect;
+      int const tile_size = view.tile_size;
 
       QPainter painter (this);
       painter.setRenderHints ( QPainter::Antialiasing
@@ -219,20 +323,25 @@ namespace Noggit
                              | QPainter::SmoothPixmapTransform
                              );
 
-
-
       if (world())
       {
-        painter.drawImage (drawing_rect, world()->horizon._qt_minimap);
+        QImage const& minimap = world()->horizon._qt_minimap;
+        int const src_tile = std::max(1, minimap.width() / 64);
+        QRect const src(view.min_x * src_tile
+                      , view.min_z * src_tile
+                      , view.cols * src_tile
+                      , view.rows * src_tile);
+        painter.drawImage(drawing_rect, minimap, src);
 
         if (draw_boundaries())
         {
-          //! \todo Draw non-existing tiles aswell?
           painter.setBrush (QColor (255, 255, 255, 30));
-          for (int i (0); i < 64; ++i)
+          for (int col = 0; col < view.cols; ++col)
           {
-            for (int j (0); j < 64; ++j)
+            for (int row = 0; row < view.rows; ++row)
             {
+              int const i = view.min_x + col;
+              int const j = view.min_z + row;
               TileIndex const tile (i, j);
               bool changed = false;
 
@@ -261,8 +370,8 @@ namespace Noggit
                 painter.setPen (QColor::fromRgbF (1.0f, 1.0f, 1.0f, 0.05f));
               }
 
-              painter.drawRect ( QRect ( tile_size * i
-                                       , tile_size * j
+              painter.drawRect ( QRect ( tile_size * col
+                                       , tile_size * row
                                        , tile_size
                                        , tile_size
                                        )
@@ -271,8 +380,8 @@ namespace Noggit
               if (changed)
               {
                 painter.setPen(QColor::fromRgbF(1.0f, 1.0f, 0.0f, 1.f));
-                painter.drawRect ( QRect ( tile_size * i + 1
-                                         , tile_size * j + 1
+                painter.drawRect ( QRect ( tile_size * col + 1
+                                         , tile_size * row + 1
                                          , tile_size - 2
                                          , tile_size - 2
                                          )
@@ -283,14 +392,14 @@ namespace Noggit
               {
                 if (_orange_selection_overlay)
                 {
-                  painter.fillRect(QRect(tile_size * i, tile_size * j, tile_size, tile_size)
+                  painter.fillRect(QRect(tile_size * col, tile_size * row, tile_size, tile_size)
                                   , QColor(255, 255, 255, 128));
                 }
                 else
                 {
                   painter.setPen(QColor::fromRgbF(1.0f, 0.0f, 0.0f, 1.f));
-                  painter.drawRect ( QRect ( tile_size * i + 1
-                      , tile_size * j + 1
+                  painter.drawRect ( QRect ( tile_size * col + 1
+                      , tile_size * row + 1
                       , tile_size - 2
                       , tile_size - 2
                       )
@@ -302,13 +411,15 @@ namespace Noggit
 
           for (checkout_overlay_entry const& overlay : _checkout_overlays)
           {
-            if (overlay.x >= 64 || overlay.z >= 64)
+            int const col = static_cast<int>(overlay.x) - view.min_x;
+            int const row = static_cast<int>(overlay.z) - view.min_z;
+            if (col < 0 || row < 0 || col >= view.cols || row >= view.rows)
             {
               continue;
             }
 
-            painter.fillRect(QRect(static_cast<int>(tile_size * overlay.x)
-                                , static_cast<int>(tile_size * overlay.z)
+            painter.fillRect(QRect(tile_size * col
+                                , tile_size * row
                                 , tile_size
                                 , tile_size)
                             , QColor(255, 0, 0, 128));
@@ -319,15 +430,10 @@ namespace Noggit
         {
           foreach (Sky sky, _world->renderer()->skies()->skies)
           {
-            //! \todo Get actual color from sky.
-            //! \todo Get actual radius.
-            //! \todo Inner and outer radius?
             painter.setPen (Qt::blue);
 
-            painter.drawEllipse ( QPointF ( sky.pos.x * scale_factor
-                                          , sky.pos.z * scale_factor
-                                          )
-                                , 10.0 // radius
+            painter.drawEllipse ( view.worldToWidget(sky.pos.x, sky.pos.z)
+                                , 10.0
                                 , 10.0
                                 );
           }
@@ -337,21 +443,18 @@ namespace Noggit
         {
           painter.setPen (Qt::red);
 
-          // hackfix
           auto yaw = _camera->yaw();
           yaw._ -= 90.0f;
 
           while (yaw._ < -180.0f)
               yaw._ += 360.0f;
 
-          QLineF camera_vector ( QPointF ( _camera->position.x * scale_factor
-                                         , _camera->position.z * scale_factor
-                                         )
-                               , QPointF ( _camera->position.x * scale_factor
-                                         , _camera->position.z * scale_factor
-                                         )
-                               + QPointF ( glm::cos(math::radians(yaw)._) * scale_factor
-                                         , -glm::sin(math::radians(yaw)._) * scale_factor
+          QPointF const camera_pos = view.worldToWidget(_camera->position.x, _camera->position.z);
+
+          QLineF camera_vector ( camera_pos
+                               , camera_pos
+                               + QPointF ( glm::cos(math::radians(yaw)._) * view.scale_factor
+                                         , -glm::sin(math::radians(yaw)._) * view.scale_factor
                                          )
                                );
           camera_vector.setLength (15.0);
@@ -365,29 +468,25 @@ namespace Noggit
 
             auto extents = _world->mWmoEntry.extents;
 
-            // WMOInstance inst(_world->mWmoFilename, &_world->mWmoEntry, _world->_context);
+            float pos = tile_size * 64 / 2.f;
 
-            float pos = tile_size * 64 / 2; // TODO : convert wmo pos 
-
-            float min_point_x = pos + (extents[0][0] / TILESIZE * tile_size); // extents[min][x]
-            float min_point_y = pos + (extents[0][1] / TILESIZE * tile_size); // extents[min][y]
-            float max_point_x = pos + (extents[1][0] / TILESIZE * tile_size);
-            float max_point_y = pos + (extents[1][1] / TILESIZE * tile_size);
-            // tile_size = 14 | max size = 896
+            float min_point_x = pos + (extents[0][0] / TILESIZE * tile_size) - view.origin_x;
+            float min_point_y = pos + (extents[0][1] / TILESIZE * tile_size) - view.origin_z;
+            float max_point_x = pos + (extents[1][0] / TILESIZE * tile_size) - view.origin_x;
+            float max_point_y = pos + (extents[1][1] / TILESIZE * tile_size) - view.origin_z;
 
             float width = max_point_x - min_point_x;
             float height = max_point_y - min_point_y;
             painter.drawRect(QRectF(min_point_x
                 , min_point_y
-                , width // width
-                , height // height
+                , width
+                , height
             )
             );
         }
-}
+      }
       else
       {
-        //! \todo Draw something so user realizes this will become the minimap.
         painter.setPen (palette().color(QPalette::WindowText));
         painter.setFont (QFont ("Arial", 30));
         painter.drawText ( drawing_rect
@@ -399,11 +498,9 @@ namespace Noggit
 
     QPoint minimap_widget::locateTile(QMouseEvent* event)
     {
-      const int smaller_side ((qMin (rect().width(), rect().height()) / 64) * 64);
-      const int tile_size (smaller_side / 64);
-      //! \note event->pos() / tile_size seems to be using floating point arithmetic, therefore getting wrong results.
-      const QPoint tile ( event->pos().x() / float(tile_size)
-          , event->pos().y() / float(tile_size)
+      view_layout const view = current_view_layout();
+      const QPoint tile ( view.min_x + event->pos().x() / float(view.tile_size)
+          , view.min_z + event->pos().y() / float(view.tile_size)
       );
 
       return tile;

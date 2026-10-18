@@ -8,7 +8,9 @@
 #include <opengl/scoped.hpp>
 #include <opengl/shader.hpp>
 
+#include <QtGui/QImage>
 #include <QtGui/QPixmap>
+#include <functional>
 #include <optional>
 #include <map>
 #include <unordered_map>
@@ -57,6 +59,8 @@ struct blp_texture : public AsyncObject
 
   void loadFromUncompressedData(BLPHeader const* lHeader, char const* lData);
   void loadFromCompressedData(BLPHeader const* lHeader, char const* lData);
+  //! wowlib ColorEncoding::Bgra / BgraAlt: raw BGRA texels, no palette and no blocks.
+  void loadFromBgraData(BLPHeader const* lHeader, char const* lData);
 
   int width() const;
   int height() const;
@@ -116,6 +120,8 @@ class TextureManager
 public:
   static void report();
   static void unload_all(Noggit::NoggitRenderContext context);
+  static void visit(Noggit::NoggitRenderContext context
+                  , std::function<void (BlizzardArchive::Listfile::FileKey const&, blp_texture&)> fun);
   static TexArrayParams& get_tex_array(int width, int height, int mip_level, Noggit::NoggitRenderContext context);
   static TexArrayParams& get_tex_array(GLint compression, int width, int height, int mip_level, std::map<int, std::vector<uint8_t>>& comp_data, Noggit::NoggitRenderContext context);
 
@@ -128,6 +134,9 @@ private:
 
 namespace Noggit
 {
+
+  //! CPU-decode mip 0 to RGBA8. Empty image if the file is missing or undecodable.
+  [[nodiscard]] QImage decode_blp_to_qimage(BlizzardArchive::Listfile::FileKey const& key);
 
   class BLPRenderer
   {

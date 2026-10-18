@@ -18,7 +18,11 @@ namespace Noggit
 
   PointLightTool::~PointLightTool()
   {
-    closePropertyDialogs();
+    if (_property_dialog)
+    {
+      _property_dialog->hide();
+      _property_dialog = nullptr;
+    }
     delete _editor;
   }
 
@@ -46,7 +50,8 @@ namespace Noggit
   void PointLightTool::onSelected()
   {
     mapView()->setDrawPointLightsForEditing(true);
-    mapView()->enableGizmoBar();
+    if (!mapView()->isUiHidden())
+      mapView()->enableGizmoBar();
     if (_editor)
       _editor->refreshFromWorld();
   }
@@ -60,11 +65,8 @@ namespace Noggit
 
   void PointLightTool::closePropertyDialogs()
   {
-    if (_property_dialog)
-    {
+    if (_property_dialog && _property_dialog->isVisible())
       _property_dialog->close();
-      _property_dialog = nullptr;
-    }
   }
 
   void PointLightTool::registerContextMenuItems(QMenu* menu)

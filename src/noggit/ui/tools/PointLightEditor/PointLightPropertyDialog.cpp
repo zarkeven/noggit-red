@@ -2,10 +2,16 @@
 
 #include "PointLightPropertyDialog.hpp"
 
+#include <noggit/application/NoggitApplication.hpp>
+#include <noggit/TextureManager.h>
+#include <noggit/rendering/LightCookieAtlas.hpp>
 #include <noggit/MapTile.h>
 #include <noggit/MapView.h>
 #include <noggit/TileIndex.hpp>
 #include <noggit/World.h>
+
+#include <ClientData.hpp>
+#include <Listfile.hpp>
 #include <noggit/map_lights/LightInfoCatalog.hpp>
 #include <noggit/tools/PointLightTool.hpp>
 #include <noggit/ui/tools/PointLightEditor/PointLightClipboard.hpp>
@@ -34,8 +40,10 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <cmath>
 #include <random>
+#include <string>
 
 using namespace Noggit::Ui::Tools;
 
@@ -43,28 +51,29 @@ PointLightPropertyDialog::PointLightPropertyDialog(Noggit::PointLightTool* tool
                                                   , ::MapView* mapView
                                                   , std::optional<std::size_t> light_index
                                                   , QWidget* parent)
-  : QWidget(parent, Qt::Window)
+  : QWidget(parent, Qt::Tool)
   , _tool(tool)
   , _mapView(mapView)
   , _light_index(light_index)
 {
+  // Same pattern as Light Object Editor: a Tool window that hides on close.
+  // WA_DeleteOnClose + Qt::Window was crashing on Windows when focus returned
+  // to MapView (QOpenGLWidget) during native-window teardown.
+  setWindowFlags(Qt::Tool);
+  setAttribute(Qt::WA_DeleteOnClose, false);
   setWindowTitle(tr("Point/Spot Light Editor"));
   setMinimumSize(640, 480);
   setFocusPolicy(Qt::StrongFocus);
 
   Noggit::MapLights::LightInfoCatalog::instance().reload_from_settings();
 
-  if (!_light_index || !_mapView || !_mapView->getWorld()
-      || *_light_index >= _mapView->getWorld()->pointLights().size())
-  {
-    QTimer::singleShot(0, this, [this]() { close(); });
-    return;
-  }
-
-  _working = _mapView->getWorld()->pointLights()[*_light_index];
-
   buildUi();
-  loadFromWorkingCopy();
+
+  if (_light_index && _mapView && _mapView->getWorld()
+      && *_light_index < _mapView->getWorld()->pointLights().size())
+  {
+    bindToLight(*_light_index);
+  }
 }
 
 void PointLightPropertyDialog::buildUi()
@@ -100,10 +109,14 @@ void PointLightPropertyDialog::buildUi()
   _cookie_preview_lbl->setAlignment(Qt::AlignCenter);
   _cookie_preview_lbl->setMinimumHeight(120);
   _cookie_preview_lbl->setStyleSheet(QStringLiteral("background: #111; color: #888; border: 1px solid #444;"));
+  _cookie_path_lbl = new QLabel(cookie_box);
+  _cookie_path_lbl->setWordWrap(true);
+  _cookie_path_lbl->setStyleSheet(QStringLiteral("color: #888; font-size: 11px;"));
   cookie_layout->addWidget(pick_cookie_btn);
   cookie_layout->addWidget(new QLabel(tr("FileDataID:"), cookie_box));
   cookie_layout->addWidget(_cookie_fdid_spin);
   cookie_layout->addWidget(_cookie_preview_lbl, 1);
+  cookie_layout->addWidget(_cookie_path_lbl);
   left_col->addWidget(cookie_box, 1);
 
   auto* right_col = new QVBoxLayout();
@@ -247,7 +260,7 @@ void PointLightPropertyDialog::buildUi()
   QObject::connect(_cookie_fdid_spin, QOverload<int>::of(&QSpinBox::valueChanged), [this](int v)
   {
     _working.cookie_file_data_id = static_cast<std::uint32_t>(v);
-    _cookie_preview_lbl->setText(v ? tr("Cookie FDID: %1").arg(v) : tr("SHADOWMASK TEXTURE PREVIEW WINDOW"));
+    refreshCookiePreview();
     touchUndo();
   });
 
@@ -288,7 +301,7 @@ void PointLightPropertyDialog::buildUi()
 
   QObject::connect(apply_cap_btn, &QPushButton::clicked, [this]()
   {
-    World::syncPointLightTileFromPosition(_working);
+    pullLiveTransformIntoWorking();
     MapTile* tile = _mapView->getWorld()->mapIndex.getTile(TileIndex(_working.tile_x, _working.tile_y));
     if (!tile)
     {
@@ -311,6 +324,7 @@ void PointLightPropertyDialog::buildUi()
   QObject::connect(copy_shortcut, &QShortcut::activated, this, [this]()
   {
     applyFieldsFromUi();
+    pullLiveTransformIntoWorking();
     PointLightClipboard::set(_working);
   });
 
@@ -329,6 +343,22 @@ void PointLightPropertyDialog::buildUi()
       _tool->editor()->pasteFromClipboard();
     }
   });
+}
+
+bool PointLightPropertyDialog::bindToLight(std::size_t light_index)
+{
+  if (!_mapView || !_mapView->getWorld())
+    return false;
+
+  auto& lights = _mapView->getWorld()->pointLights();
+  if (light_index >= lights.size())
+    return false;
+
+  _light_index = light_index;
+  _working = lights[light_index];
+  if (_color_wheel)
+    loadFromWorkingCopy();
+  return true;
 }
 
 void PointLightPropertyDialog::loadFromWorkingCopy()
@@ -362,6 +392,8 @@ void PointLightPropertyDialog::loadFromWorkingCopy()
     _spot_radius_spin->setValue(_working.spotlight_radius);
     _cookie_fdid_spin->setValue(static_cast<int>(_working.cookie_file_data_id));
   }
+
+  refreshCookiePreview();
 
   {
     QSignalBlocker const block(_light_type_combo);
@@ -543,6 +575,83 @@ void PointLightPropertyDialog::syncFlickerControlsVisibility()
   }
 }
 
+void PointLightPropertyDialog::refreshCookiePreview()
+{
+  if (!_cookie_preview_lbl)
+  {
+    return;
+  }
+
+  std::uint32_t const fdid = _working.cookie_file_data_id;
+  if (fdid == 0)
+  {
+    _cookie_preview_lbl->setPixmap(QPixmap());
+    _cookie_preview_lbl->setText(tr("SHADOWMASK TEXTURE PREVIEW WINDOW"));
+    if (_cookie_path_lbl)
+    {
+      _cookie_path_lbl->clear();
+    }
+    return;
+  }
+
+  auto* app = Noggit::Application::NoggitApplication::instance();
+  BlizzardArchive::ClientData* cd = (app && app->hasClientData()) ? app->clientData() : nullptr;
+  auto* lf = cd ? const_cast<BlizzardArchive::Listfile::Listfile*>(cd->listfile()) : nullptr;
+  BlizzardArchive::Listfile::FileKey const key(fdid, lf);
+
+  QString path_text;
+  if (lf)
+  {
+    std::string const path = lf->getPath(fdid);
+    path_text = path.empty() ? tr("FileDataID %1").arg(fdid) : QString::fromStdString(path);
+  }
+  else
+  {
+    path_text = tr("FileDataID %1").arg(fdid);
+  }
+
+  QImage const img = Noggit::decode_blp_to_qimage(key);
+  if (img.isNull())
+  {
+    _cookie_preview_lbl->setPixmap(QPixmap());
+    _cookie_preview_lbl->setText(tr("Missing FileDataID %1").arg(fdid));
+    if (_cookie_path_lbl)
+    {
+      _cookie_path_lbl->setText(path_text);
+    }
+    return;
+  }
+
+  int face = 0;
+  auto const layout = Noggit::Rendering::cookie_image_layout(img.width(), img.height(), &face);
+  if (_cookie_path_lbl)
+  {
+    QString layout_note;
+    switch (layout)
+    {
+    case Noggit::Rendering::CookieLayout::HorizontalStrip:
+    case Noggit::Rendering::CookieLayout::VerticalStrip:
+      layout_note = tr("%1x%2 cubemap strip").arg(img.width()).arg(img.height());
+      break;
+    case Noggit::Rendering::CookieLayout::Grid3x2:
+      layout_note = tr("%1x%2 cubemap 3x2 grid").arg(img.width()).arg(img.height());
+      break;
+    case Noggit::Rendering::CookieLayout::SingleFace:
+      layout_note = tr("%1x%2 2D cookie (all cube faces)").arg(img.width()).arg(img.height());
+      break;
+    default:
+      layout_note = tr("%1x%2, unused in shading").arg(img.width()).arg(img.height());
+      break;
+    }
+    _cookie_path_lbl->setText(tr("%1  (%2)").arg(path_text, layout_note));
+  }
+
+  int const pw = std::max(120, _cookie_preview_lbl->width());
+  int const ph = std::max(120, _cookie_preview_lbl->height());
+  _cookie_preview_lbl->setText(QString());
+  _cookie_preview_lbl->setPixmap(QPixmap::fromImage(img).scaled(pw, ph, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+}
+
 void PointLightPropertyDialog::onColorChanged(QColor const& color)
 {
   if (!color.isValid())
@@ -564,15 +673,38 @@ void PointLightPropertyDialog::onColorChanged(QColor const& color)
   touchUndo();
 }
 
+void PointLightPropertyDialog::pullLiveTransformIntoWorking()
+{
+  if (!_light_index || !_mapView || !_mapView->getWorld())
+    return;
+
+  auto& lights = _mapView->getWorld()->pointLights();
+  if (*_light_index >= lights.size())
+    return;
+
+  auto const& live = lights[*_light_index];
+  _working.position = live.position;
+  _working.tile_x = live.tile_x;
+  _working.tile_y = live.tile_y;
+  // Gizmo / numpad / MMB update the world copy. Keep those unless this apply is
+  // changing point ↔ spot (defaults then own rotation/scale).
+  if (_working.light_type == live.light_type)
+  {
+    _working.rotation_radians = live.rotation_radians;
+    _working.spot_gizmo_scale = live.spot_gizmo_scale;
+  }
+  World::syncPointLightTileFromPosition(_working);
+}
+
 void PointLightPropertyDialog::applyWorkingCopyToWorld()
 {
   if (!_light_index || !_mapView || !_mapView->getWorld())
     return;
 
-  World::syncPointLightTileFromPosition(_working);
   if (*_light_index >= _mapView->getWorld()->pointLights().size())
     return;
 
+  pullLiveTransformIntoWorking();
   _mapView->getWorld()->pointLights()[*_light_index] = _working;
   _mapView->invalidate();
 }
@@ -621,12 +753,17 @@ void PointLightPropertyDialog::deleteCurrentLight()
 
 void PointLightPropertyDialog::closeEvent(QCloseEvent* event)
 {
-  if (_light_index)
+  ::MapView* map_view = _mapView;
+  bool persist_after_hide = false;
+  if (_light_index && map_view && map_view->getWorld() && _color_wheel)
   {
     applyFieldsFromUi();
     applyWorkingCopyToWorld();
-    _mapView->flushPointLightPropertyUndoBatch();
+    persist_after_hide = map_view->flushPointLightPropertyUndoBatch(false);
   }
   QWidget::closeEvent(event);
-  Q_EMIT dialogClosed();
+  if (persist_after_hide && map_view)
+  {
+    QTimer::singleShot(0, map_view, [map_view]() { map_view->persistPointLightsToDisk(); });
+  }
 }

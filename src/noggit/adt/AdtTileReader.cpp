@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fstream>
 #include <optional>
 #include <utility>
 
@@ -317,10 +318,31 @@ bool read_archive_file(BlizzardArchive::ClientData* client_data
   {
     return false;
   }
-  if (!client_data->exists(key))
+
+  // Project/disk overlay first — same order as ClientFile. ClientData::readFile
+  // only walks CASC/MPQ, so custom-map _tex0/_obj0 written by Noggit were treated
+  // as missing even when exists() was true (disk hit). Merge then skipped MCIN
+  // synthesis and finishLoading parsed MHDR as MCIN.
+  if (key.hasFilepath())
   {
-    return false;
+    std::ifstream input(client_data->getDiskPath(key), std::ios::binary | std::ios::ate);
+    if (input)
+    {
+      auto const sz = input.tellg();
+      if (sz > 0)
+      {
+        out.resize(static_cast<std::size_t>(sz));
+        input.seekg(0);
+        input.read(out.data(), static_cast<std::streamsize>(out.size()));
+        if (static_cast<std::size_t>(input.gcount()) == out.size())
+        {
+          return true;
+        }
+        out.clear();
+      }
+    }
   }
+
   return client_data->readFile(key, out);
 }
 
@@ -328,11 +350,6 @@ std::vector<char> merge_split_adt_tile(std::vector<char> root_buffer
     , std::vector<char> const& tex0_buffer
     , std::vector<char> const& obj0_buffer)
 {
-  if (tex0_buffer.empty() && obj0_buffer.empty())
-  {
-    return root_buffer;
-  }
-
   MHDR hdr{};
   if (!parse_mhdr_fields(root_buffer, &hdr))
   {
@@ -376,6 +393,8 @@ std::vector<char> merge_split_adt_tile(std::vector<char> root_buffer
   std::vector<char> chunk_mwid = take_chunk('MWID', obj0_buffer, root_buffer);
   std::vector<char> chunk_mddf = take_chunk('MDDF', obj0_buffer, root_buffer);
   std::vector<char> chunk_modf = take_chunk('MODF', obj0_buffer, root_buffer);
+  std::vector<char> chunk_mwdr = take_chunk('MWDR', obj0_buffer, root_buffer);
+  std::vector<char> chunk_mwds = take_chunk('MWDS', obj0_buffer, root_buffer);
   std::vector<char> chunk_mh2o = take_chunk('MH2O', root_buffer, {});
   std::vector<char> chunk_mfbo = take_chunk('MFBO', root_buffer, {});
 
@@ -455,6 +474,8 @@ std::vector<char> merge_split_adt_tile(std::vector<char> root_buffer
   append_if(out, chunk_mwid);
   append_if(out, chunk_mddf);
   append_if(out, chunk_modf);
+  append_if(out, chunk_mwdr);
+  append_if(out, chunk_mwds);
   append_if(out, chunk_mh2o);
   append_if(out, chunk_mfbo);
 
@@ -490,6 +511,62 @@ std::vector<char> merge_split_adt_tile(std::vector<char> root_buffer
   new_hdr.mfbo = rel(out, 'MFBO');
 
   patch_mhdr(out, new_hdr);
+
+  return out;
+}
+
+AdtDoodadSetTables parse_doodad_set_tables(std::vector<char> const& obj0_buffer)
+{
+  AdtDoodadSetTables out;
+  if (obj0_buffer.empty())
+  {
+    return out;
+  }
+
+  auto consume = [&](std::size_t off, std::uint32_t cc, std::uint32_t sz)
+  {
+    if (off + 8u + static_cast<std::size_t>(sz) > obj0_buffer.size())
+    {
+      return;
+    }
+    if (cc == 'MWDS' && (sz % 2u) == 0)
+    {
+      auto const* p = reinterpret_cast<std::uint16_t const*>(obj0_buffer.data() + off + 8);
+      out.mwds.assign(p, p + (sz / 2u));
+    }
+    else if (cc == 'MWDR' && (sz % 8u) == 0)
+    {
+      out.mwdr.clear();
+      out.mwdr.reserve(sz / 8u);
+      for (std::uint32_t i = 0; i + 8u <= sz; i += 8u)
+      {
+        AdtDoodadSetTables::Range r;
+        r.begin = read_u32_le(obj0_buffer, off + 8u + i);
+        r.end = read_u32_le(obj0_buffer, off + 8u + i + 4u);
+        out.mwdr.push_back(r);
+      }
+    }
+  };
+
+  chunk_iterate(obj0_buffer, 0, [&](std::uint32_t cc, std::size_t off, std::uint32_t sz) -> bool {
+    consume(off, cc, sz);
+    return true;
+  });
+
+  // Retail obj0 often stores MWDR/MWDS after 256 MCNKs. A single overrun in that
+  // walk would miss them, so fall back to a fourCC scan.
+  if (out.mwdr.empty() && out.mwds.empty())
+  {
+    for (std::size_t off = 0; off + 8 <= obj0_buffer.size(); off += 4)
+    {
+      std::uint32_t const cc = read_u32_le(obj0_buffer, off);
+      if (cc != 'MWDS' && cc != 'MWDR')
+      {
+        continue;
+      }
+      consume(off, cc, read_u32_le(obj0_buffer, off + 4));
+    }
+  }
 
   return out;
 }

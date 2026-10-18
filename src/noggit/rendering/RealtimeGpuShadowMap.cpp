@@ -46,12 +46,20 @@ namespace Noggit::Rendering
 
     float const texel_world = (2.f * extent) / static_cast<float> (map_size);
     glm::vec4 const center_ls = view * glm::vec4 (center, 1.f);
-    glm::vec4 snapped_ls = center_ls;
-    snapped_ls.x = std::floor (center_ls.x / texel_world + 0.5f) * texel_world;
-    snapped_ls.y = std::floor (center_ls.y / texel_world + 0.5f) * texel_world;
+    result.snap_texel = glm::ivec2 (
+      static_cast<int> (std::floor (center_ls.x / texel_world + 0.5f))
+    , static_cast<int> (std::floor (center_ls.y / texel_world + 0.5f))
+    );
 
-    glm::vec4 const delta_ls = snapped_ls - center_ls;
-    glm::vec3 const delta_world = glm::vec3 (glm::inverse (view) * glm::vec4 (delta_ls.x, delta_ls.y, delta_ls.z, 0.f));
+    // Snap only light-space XY. Including Z (or the moving camera UV) makes the
+    // sampling matrix drift while the depth map stays stale — that flickers.
+    glm::vec4 const delta_ls (
+      static_cast<float> (result.snap_texel.x) * texel_world - center_ls.x
+    , static_cast<float> (result.snap_texel.y) * texel_world - center_ls.y
+    , 0.f
+    , 0.f
+    );
+    glm::vec3 const delta_world = glm::vec3 (glm::inverse (view) * delta_ls);
     glm::vec3 const snapped_center = center + delta_world;
     glm::vec3 const snapped_eye = eye + delta_world;
 
@@ -104,8 +112,8 @@ namespace Noggit::Rendering
     {
       gl.genTextures (1, &_depth_tex);
       gl.bindTexture (GL_TEXTURE_2D, _depth_tex);
-      gl.texParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-      gl.texParameteri (GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      gl.texParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      gl.texParameteri (GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
       gl.texParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
       gl.texParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
       gl.texParameteri (GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
@@ -130,6 +138,9 @@ namespace Noggit::Rendering
       gl.bindTexture (GL_TEXTURE_2D, 0);
     }
 
+    GLint prev_fbo = 0;
+    gl.getIntegerv (GL_FRAMEBUFFER_BINDING, &prev_fbo);
+
     gl.bindFramebuffer (GL_FRAMEBUFFER, _fbo);
     gl.framebufferTexture2D (
       GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, _dummy_color_tex, 0
@@ -137,11 +148,11 @@ namespace Noggit::Rendering
     gl.framebufferTexture2D (
       GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, _depth_tex, 0
     );
-    gl.bindFramebuffer (GL_FRAMEBUFFER, 0);
+    gl.bindFramebuffer (GL_FRAMEBUFFER, static_cast<GLuint> (prev_fbo));
     _allocated_size = _size;
   }
 
-  void RealtimeGpuShadowMap::prepare_frame (
+  bool RealtimeGpuShadowMap::prepare_frame (
     glm::vec3 const& center
   , glm::vec3 const& sun_dir
   , float ortho_half_extent
@@ -150,25 +161,32 @@ namespace Noggit::Rendering
   {
     ensure_resources();
 
-    _sun_dir = glm::normalize (sun_dir);
-    _matrices = compute_sun_shadow_matrices (
-      center, _sun_dir, ortho_half_extent, far_plane, _size
+    glm::vec3 const new_sun = glm::normalize (sun_dir);
+    SunShadowMatrices const new_matrices = compute_sun_shadow_matrices (
+      center, new_sun, ortho_half_extent, far_plane, _size
     );
 
-    glm::vec4 const snap_ndc = _matrices.view_proj * glm::vec4 (center, 1.f);
-    glm::vec2 const snap01 (
-      snap_ndc.x / snap_ndc.w * 0.5f + 0.5f
-    , snap_ndc.y / snap_ndc.w * 0.5f + 0.5f
-    );
-    _last_snap_texel = glm::ivec2 (
-      static_cast<int> (std::floor (snap01.x * static_cast<float> (_size)))
-    , static_cast<int> (std::floor (snap01.y * static_cast<float> (_size)))
-    );
+    bool const need_rebake = !_valid
+      || new_matrices.snap_texel != _last_snap_texel
+      || glm::dot (new_sun, _sun_dir) < 0.9998f;
+
+    if (!need_rebake)
+    {
+      return false;
+    }
+
+    _sun_dir = new_sun;
+    _matrices = new_matrices;
+    _last_snap_texel = new_matrices.snap_texel;
+    return true;
   }
 
   void RealtimeGpuShadowMap::begin_depth_pass()
   {
     ZoneScopedN ("RealtimeGpuShadowMap::begin_depth_pass");
+
+    gl.getIntegerv (GL_FRAMEBUFFER_BINDING, &_saved_draw_fbo);
+    gl.getIntegerv (GL_VIEWPORT, _saved_viewport);
 
     gl.bindFramebuffer (GL_FRAMEBUFFER, _fbo);
     gl.viewport (0, 0, _size, _size);
@@ -179,7 +197,7 @@ namespace Noggit::Rendering
     gl.depthMask (GL_TRUE);
     gl.enable (GL_CULL_FACE);
     gl.enable (GL_POLYGON_OFFSET_FILL);
-    gl.polygonOffset (1.5f, 2.f);
+    gl.polygonOffset (2.0f, 4.f);
 
     _valid = true;
     _pass_active = true;
@@ -194,7 +212,13 @@ namespace Noggit::Rendering
 
     gl.colorMask (GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     gl.disable (GL_POLYGON_OFFSET_FILL);
-    gl.bindFramebuffer (GL_FRAMEBUFFER, 0);
+    gl.bindFramebuffer (GL_FRAMEBUFFER, static_cast<GLuint> (_saved_draw_fbo));
+    gl.viewport (
+      _saved_viewport[0]
+    , _saved_viewport[1]
+    , _saved_viewport[2]
+    , _saved_viewport[3]
+    );
     _pass_active = false;
   }
 

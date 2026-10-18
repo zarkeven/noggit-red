@@ -63,7 +63,8 @@ namespace
 
     if (name.find("ocean") != std::string::npos)
       return liquid_basic_types_ocean;
-    if (name.find("magma") != std::string::npos || name.find("lava") != std::string::npos)
+    if (name.find("magma") != std::string::npos || name.find("lava") != std::string::npos
+        || name.find("feldeep") != std::string::npos || name.find("felshallow") != std::string::npos)
       return liquid_basic_types_magma;
     if (name.find("slime") != std::string::npos || name.find("ooze") != std::string::npos
         || name.find("plague") != std::string::npos)
@@ -226,6 +227,7 @@ namespace Noggit
       auto angle_group (new QGroupBox ("Angled mode", this));
       angle_group->setCheckable (true);
       angle_group->setChecked (_angled_mode.get());
+      angle_group->setToolTip ("Off: water is a horizontal plane. On: water follows the angle/orientation.");
       
       
       connect ( &_angled_mode, &BoolToggleProperty::changed
@@ -261,6 +263,8 @@ namespace Noggit
       auto lock_group (new QGroupBox ("Lock", this));
       lock_group->setCheckable (true);
       lock_group->setChecked (_locked.get());
+      lock_group->setToolTip ("Pins every water vertex to this height (a flat plane). "
+                              "Painting without Angled mode locks on the first stroke.");
       auto lock_layout (new QFormLayout (lock_group));
 
       lock_layout->addRow("X:", _x_spin = new QDoubleSpinBox (this));
@@ -453,14 +457,26 @@ namespace Noggit
 
     void water::paintLiquid (World* world, glm::vec3 const& pos, bool add)
     {
+      // Default water is a single-Z plane. Without a lock, each tick used the
+      // terrain under the cursor, so a stroke over uneven ground became a ramp.
+      if (add && !_angled_mode.get() && !_locked.get())
+      {
+        lockPos(glm::vec3(pos.x, pos.y + 1.0f, pos.z));
+      }
+
+      bool const lock_plane = _locked.get() || !_angled_mode.get();
+      glm::vec3 const origin = _locked.get()
+                             ? _lock_pos
+                             : glm::vec3(pos.x, pos.y + 1.0f, pos.z);
+
       world->paintLiquid ( pos
                          , _radius
                          , _liquid_id
                          , add
                          , math::degrees (_angled_mode.get() ? _angle : 0.0f)
                          , math::degrees (_angled_mode.get() ? _orientation : 0.0f)
-                         , _locked.get()
-                         , _lock_pos
+                         , lock_plane
+                         , origin
                          , _override_height.get()
                          , _override_liquid_id.get()
                          , get_opacity_factor()

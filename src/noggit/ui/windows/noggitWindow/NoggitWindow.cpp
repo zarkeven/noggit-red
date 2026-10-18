@@ -6,6 +6,7 @@
 #include <noggit/Log.h>
 #include <noggit/MapView.h>
 #include <noggit/project/ApplicationProject.h>
+#include <noggit/project/WowExportListfileDownload.hpp>
 #include <noggit/ui/FontAwesome.hpp>
 #include <noggit/ui/FramelessWindow.hpp>
 #include <noggit/ui/minimap_widget.hpp>
@@ -58,6 +59,7 @@
 
 #include "ui_TitleBar.h"
 #include <noggit/Branding.hpp>
+#include <noggit/BuildInfo.hpp>
 #include <noggit/ui/tools/ViewportManager/ViewportManager.hpp>
 
 namespace Noggit::Ui::Windows
@@ -71,7 +73,7 @@ namespace Noggit::Ui::Windows
   {
 
     std::stringstream title;
-    title << Noggit::Branding::product_name << " - Data "
+    title << Noggit::Branding::product_name << " - " << Noggit::BuildInfo::label() << " - Data "
           << Noggit::Project::ClientVersionFactory::MapToClientDataVersion(project->projectVersion);
     setWindowTitle(QString::fromStdString(title.str()));
     setWindowIcon(QIcon(":/icon"));
@@ -114,7 +116,7 @@ namespace Noggit::Ui::Windows
 
     _menuBar->setNativeMenuBar(settings.value("nativeMenubar", true).toBool());
 
-    auto file_menu(_menuBar->addMenu("&Noggit"));
+    auto file_menu(_menuBar->addMenu(QString("&%1").arg(QString::fromUtf8(Noggit::Branding::product_name))));
 
     auto settings_action(file_menu->addAction("Settings"));
     QObject::connect(settings_action, &QAction::triggered, [&]
@@ -500,7 +502,7 @@ namespace Noggit::Ui::Windows
 
     _minimap = new minimap_widget(this);
     _minimap->draw_boundaries(true);
-    //_minimap->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+    _minimap->set_resizeable(true);
 
     QObject::connect(_minimap, &minimap_widget::map_clicked, [this](::glm::vec3 const& pos)
                      {
@@ -576,7 +578,15 @@ namespace Noggit::Ui::Windows
         project_selection->show();
       }
       else
+      {
+        if (!Noggit::Project::ListfileDownloadManager::instance().promptAbortIfExiting(this))
+        {
+          event->ignore();
+          exit_to_project_selection = false;
+          return;
+        }
         event->accept();
+      }
     }
     exit_to_project_selection = false;
   }
@@ -637,6 +647,12 @@ namespace Noggit::Ui::Windows
       }
       case QMessageBox::DestructiveRole:
       {
+        if (!exit_to_project_selection
+            && !Noggit::Project::ListfileDownloadManager::instance().promptAbortIfExiting(this))
+        {
+          event->ignore();
+          break;
+        }
         auto const push_result = Noggit::Integrations::MapCheckoutManager::instance().pushPendingChanges();
         if (!push_result.success && !push_result.message.isEmpty())
         {

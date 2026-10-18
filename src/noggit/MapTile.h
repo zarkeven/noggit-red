@@ -29,7 +29,13 @@ namespace math
 }
 
 class MapChunk;
+class MapTile;
 class World;
+
+namespace Noggit::Adt
+{
+  void save_split_tile(MapTile* tile, World* world, bool save_using_mclq_liquids, bool quiet);
+}
 
 
 class MapTile : public AsyncObject
@@ -38,6 +44,7 @@ class MapTile : public AsyncObject
   friend class Noggit::Rendering::FlightBoundsRender;
   friend class MapChunk;
   friend class TextureSet;
+  friend void Noggit::Adt::save_split_tile(MapTile*, World*, bool, bool);
 
 public:
 	MapTile( int x0
@@ -105,9 +112,10 @@ public:
 
 	void CropWater();
   void saveTile(World* world);
+  void saveTile(World* world, bool save_using_mclq_liquids, bool quiet);
 
 private:
-  void save(World* world, bool save_using_mclq_liquids);
+  void save(World* world, bool save_using_mclq_liquids, bool quiet);
 
 public:
 
@@ -139,10 +147,10 @@ public:
   QImage getAlphamapImage(std::string const& filename);
   QImage getVertexColorsImage();
   QImage getNormalmapImage();
-  void setHeightmapImage(QImage const& baseimage, float min_height, float max_height, int mode, bool tiledEdges);
+  void setHeightmapImage(QImage const& baseimage, float min_height, float max_height, int mode, bool tiledEdges, bool skip_transparent = false);
   // void setWatermapImage(QImage const& baseimage, float multiplier, int mode, bool tiledEdges);
-  void setAlphaImage(QImage const& image, unsigned layer, bool cleanup);
-  void setVertexColorImage(QImage const& image, int mode, bool tiledEdges);
+  void setAlphaImage(QImage const& image, unsigned layer, bool cleanup, bool skip_transparent = false);
+  void setVertexColorImage(QImage const& image, int mode, bool tiledEdges, bool skip_transparent = false);
   void registerChunkUpdate(unsigned flags);;
   void endChunkUpdates();;
   std::array<float, 145 * 256 * 4>& getChunkHeightmapBuffer();;

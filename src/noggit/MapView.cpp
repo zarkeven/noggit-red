@@ -12,6 +12,7 @@
 #include <noggit/TextureManager.h> // TextureManager, Texture
 #include <noggit/WMOInstance.h> // WMOInstance
 #include <noggit/World.h>
+#include <noggit/World.inl>
 #include <noggit/rendering/PointLightFlicker.hpp>
 #include <noggit/MapTile.h>
 #include <noggit/map_index.hpp>
@@ -46,11 +47,16 @@
 #include <noggit/project/CurrentProject.hpp>
 #include <noggit/Branding.hpp>
 #include <noggit/integrations/DiscordRichPresence.hpp>
+#include <noggit/integrations/ClientTileRefresh.hpp>
 #include <noggit/integrations/EpsilonPatchExporter.hpp>
 #include <noggit/integrations/MapLightsJsonInjector.hpp>
 #include <noggit/integrations/MapCheckoutManager.hpp>
+#include <noggit/integrations/MapBackupManager.hpp>
 #include <noggit/integrations/GitCommandRunner.hpp>
 #include <noggit/ui/MapCheckoutWindow.hpp>
+#include <noggit/ui/MapBackupWindow.hpp>
+#include <noggit/ui/ImportMapWindow.hpp>
+#include <noggit/ui/ImportImageFile.hpp>
 #include <noggit/application/NoggitApplication.hpp>
 #include <opengl/scoped.hpp>
 #include <noggit/ui/tools/ViewToolbar/Ui/ViewToolbar.hpp>
@@ -67,6 +73,7 @@
 #include <noggit/ui/object_palette.hpp>
 #include <external/glm/gtc/type_ptr.hpp>
 #include <external/glm/gtc/matrix_transform.hpp>
+#include <external/glm/gtc/quaternion.hpp>
 #include <external/glm/gtx/euler_angles.hpp>
 #include <external/glm/gtx/matrix_decompose.hpp>
 #include <external/qtimgui/QtImGui.h>
@@ -85,6 +92,9 @@
 #include <QSignalBlocker>
 #include <QtCore/QRandomGenerator>
 #include <filesystem>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <limits>
 #include <variant>
 #include <noggit/Selection.h>
@@ -96,6 +106,7 @@
 #include <noggit/tools/FlattenBlurTool.hpp>
 #include <noggit/tools/TerrainUnifiedTool.hpp>
 #include <noggit/tools/TexturingTool.hpp>
+#include <noggit/tools/RoadTool.hpp>
 #include <noggit/tools/HoleTool.hpp>
 #include <noggit/tools/AreaTool.hpp>
 #include <noggit/tools/ImpassTool.hpp>
@@ -113,6 +124,7 @@
 #include <noggit/StringHash.hpp>
 #include <noggit/application/NoggitApplication.hpp>
 #include <noggit/ActionManager.hpp>
+#include <noggit/AsyncLoader.h>
 #include <noggit/errorHandling.h>
 #include <noggit/Log.h>
 
@@ -259,15 +271,15 @@ ACTION_CODE                                                                     
     action->setChecked (property_.get());                         \
     menu_->addAction (action);                                    \
     connect ( action, &QAction::toggled                           \
-            , &property_, &Noggit::bool_toggle_property::set      \
+            , &property_, &Noggit::BoolToggleProperty::set         \
             );                                                    \
-    connect ( &property_, &Noggit::bool_toggle_property::changed  \
+    connect ( &property_, &Noggit::BoolToggleProperty::changed     \
             , action, &QAction::setChecked                        \
             );                                                    \
-      connect ( action, &QAction::toggled                         \
+    connect ( action, &QAction::toggled                            \
             ,  code_                                              \
             );                                                    \
-    connect ( &property_, &Noggit::bool_toggle_property::changed  \
+    connect ( &property_, &Noggit::BoolToggleProperty::changed     \
             , code_                                               \
             );                                                    \
   }                                                               \
@@ -399,6 +411,11 @@ void MapView::setToolPropertyWidgetVisibility(editing_mode mode)
 
   case editing_mode::object:
     _asset_browser_dock->setVisible(!ui_hidden && _settings->value("map_view/asset_browser", false).toBool());
+    _viewport_overlay_ui->gizmoBar->setVisible(!ui_hidden);
+    _viewport_overlay_ui->flattenRaiseLowerBar->setVisible(false);
+    break;
+
+  case editing_mode::point_light:
     _viewport_overlay_ui->gizmoBar->setVisible(!ui_hidden);
     _viewport_overlay_ui->flattenRaiseLowerBar->setVisible(false);
     break;
@@ -1099,13 +1116,13 @@ void MapView::touchPointLightPropertyUndoBatch()
   }
 }
 
-void MapView::flushPointLightPropertyUndoBatch()
+bool MapView::flushPointLightPropertyUndoBatch(bool persist)
 {
   if (_point_light_property_undo_timer.isActive())
     _point_light_property_undo_timer.stop();
 
   if (!_point_light_property_undo_session)
-    return;
+    return false;
 
   if (NOGGIT_CUR_ACTION
       && (NOGGIT_CUR_ACTION->getFlags() & Noggit::ActionFlags::ePOINT_LIGHTS_CHANGED)
@@ -1118,7 +1135,10 @@ void MapView::flushPointLightPropertyUndoBatch()
 
   _point_light_property_undo_session = false;
 
-  persistPointLightsToDisk();
+  if (persist)
+    persistPointLightsToDisk();
+
+  return true;
 }
 
 void MapView::persistPointLightsToDisk()
@@ -1394,6 +1414,23 @@ void MapView::setupFileMenu()
   ADD_ACTION (file_menu, "Save current tile", "Ctrl+Shift+S", [this] { save(save_mode::current); emit saved();});
   ADD_ACTION (file_menu, "Save changed tiles", QKeySequence::Save, [this] { save(save_mode::changed); emit saved(); });
   ADD_ACTION (file_menu, "Save all tiles", "Ctrl+Shift+A", [this] { save(save_mode::all); emit saved(); });
+
+  {
+    QAction* action (new QAction ("Semi-live in-game preview", this));
+    action->setCheckable (true);
+    action->setChecked (_ingame_live_preview.get());
+    action->setToolTip (QStringLiteral(
+      "After you pause editing, write dirty ADTs to the project so MapUpconverter convertOnSave "
+      "can update a running Epsilon/Arctium client. Does not hook Wow.exe."));
+    action->setStatusTip (action->toolTip());
+    file_menu->addAction (action);
+    connect ( action, &QAction::toggled
+            , &_ingame_live_preview, &Noggit::BoolToggleProperty::set
+            );
+    connect ( &_ingame_live_preview, &Noggit::BoolToggleProperty::changed
+            , action, &QAction::setChecked
+            );
+  }
   ADD_ACTION(file_menu, "Generate new WDL", "", [this] 
       { 
      QMessageBox prompt;
@@ -1785,6 +1822,14 @@ void MapView::setupAssistMenu()
 
   auto cur_adt_import_menu(assist_menu->addMenu("Import"));
 
+  ADD_ACTION_NS ( cur_adt_import_menu
+  , "Import map..."
+  , [this]
+    {
+      openImportMapWindow();
+    }
+  );
+
   // alphamaps import
   auto const alphamap_image_format = "Required Image format :\n1024x1024 and 8bit color channel.";
 
@@ -1805,11 +1850,7 @@ void MapView::setupAssistMenu()
 
   QPushButton* adt_import_params_okay = new QPushButton("Okay", adt_import_params);
   adt_import_params_layout->addWidget(adt_import_params_okay);
-
-  auto const alphamap_file_info_tooltip = "\nThe image file must be placed in the map's directory in the project"
-      " folder with the following naming : MAPNAME_XX_YY_layer1.png (or layer2...)."
-      "\nFor example \"C:/noggitproject/world/maps/MAPNAME/MAPNAME_29_53_layer2.png\"";
-  adt_import_params_okay->setToolTip(alphamap_file_info_tooltip);
+  adt_import_params_okay->setToolTip(alphamap_image_format);
 
   connect(adt_import_params_okay, &QPushButton::clicked
     ,[=]()
@@ -1819,7 +1860,7 @@ void MapView::setupAssistMenu()
     });
 
   ADD_ACTION_NS ( cur_adt_import_menu
-  , "Import alphamap (file)"
+  , "Import alphamap"
   , [=]
                   {
                     QPoint new_pos = QCursor::pos();
@@ -1855,25 +1896,7 @@ void MapView::setupAssistMenu()
                   }
   );
 
-  ADD_ACTION_NS ( cur_adt_import_menu
-  , "Import alphamaps"
-  , [=]
-    {
-
-        makeCurrent();
-        OpenGL::context::scoped_setter const _(::gl, context());
-
-        NOGGIT_ACTION_MGR->beginAction(this, Noggit::ActionFlags::eCHUNKS_TEXTURE);
-        _world->importADTAlphamap(_camera.position, adt_import_params_cleanup_layers->isChecked());
-        NOGGIT_ACTION_MGR->endAction();
-    }
-  );
-
   auto const heightmap_image_format = "Required Image format :\n257x257 or 256x256(tiled edges)\nand 16bit per color channel.";
-
-  auto const heightmap_file_info_tooltip = "Requires a .png image of 257x257, or 256x256 in Tiled Edges mode.(Otherwise it will be stretched)"
-      "\nThe image file must be placed in the map's directory in the project folder with the following naming : MAPNAME_XX_YY_height.png."
-      "\nFor example \"C:/noggitproject/world/maps/MAPNAME/MAPNAME_29_53_height.png\"";
 
   auto const tiled_edges_tooltip_str = "Tiled edge uses a 256x256 image instead 257."
       "\nTiled image imports encroach on edge vertices on neighboring tiles to avoid duplicate edges. ";
@@ -1917,7 +1940,7 @@ void MapView::setupAssistMenu()
 
   QPushButton* adt_import_height_params_okay = new QPushButton("Okay", adt_import_height_params);
   adt_import_height_params_layout->addWidget(adt_import_height_params_okay);
-  adt_import_height_params_okay->setToolTip(heightmap_file_info_tooltip);
+  adt_import_height_params_okay->setToolTip(heightmap_image_format);
 
   connect(adt_import_height_params_auto_height, &QPushButton::clicked
     , [=]()
@@ -1938,7 +1961,7 @@ void MapView::setupAssistMenu()
           });
 
   ADD_ACTION_NS ( cur_adt_import_menu
-  , "Import heightmap (file)"
+  , "Import heightmap"
   , [=]
       {
         if (adt_import_height_params->exec() == QDialog::Accepted)
@@ -1961,23 +1984,6 @@ void MapView::setupAssistMenu()
 
           NOGGIT_ACTION_MGR->beginAction(this, Noggit::ActionFlags::eCHUNKS_TERRAIN);
           _world->importADTHeightmap(_camera.position, img, heightmap_import_min->value(), heightmap_import_max->value(),
-                                     adt_import_height_params_mode->currentIndex(), adt_import_height_tiled_edges->isChecked());
-          NOGGIT_ACTION_MGR->endAction();
-        }
-      }
-  );
-
-  ADD_ACTION_NS ( cur_adt_import_menu
-  , "Import heightmap"
-  , [=]
-      {
-        if (adt_import_height_params->exec() == QDialog::Accepted)
-        {
-          makeCurrent();
-          OpenGL::context::scoped_setter const _(::gl, context());
-
-          NOGGIT_ACTION_MGR->beginAction(this, Noggit::ActionFlags::eCHUNKS_TERRAIN);
-          _world->importADTHeightmap(_camera.position, heightmap_import_min->value(), heightmap_import_max->value(),
                                      adt_import_height_params_mode->currentIndex(), adt_import_height_tiled_edges->isChecked());
           NOGGIT_ACTION_MGR->endAction();
         }
@@ -2022,7 +2028,7 @@ void MapView::setupAssistMenu()
       });
 
   ADD_ACTION_NS(cur_adt_import_menu
-      , "Import watermap (file)"
+      , "Import watermap"
       , [=]
       {
           if (adt_import_water_params->exec() == QDialog::Accepted)
@@ -2077,7 +2083,7 @@ void MapView::setupAssistMenu()
 
 
   ADD_ACTION_NS ( cur_adt_import_menu
-  , "Import vertex color map (file)"
+  , "Import vertex color map"
   , [=]
     {
       if (adt_import_vcol_params->exec() == QDialog::Accepted)
@@ -2103,22 +2109,6 @@ void MapView::setupAssistMenu()
         NOGGIT_ACTION_MGR->endAction();
       }
     }
-  );
-
-  ADD_ACTION_NS ( cur_adt_import_menu
-  , "Import vertex color map"
-  , [=]
-      {
-        if (adt_import_vcol_params->exec() == QDialog::Accepted)
-        {
-          makeCurrent();
-          OpenGL::context::scoped_setter const _(::gl, context());
-
-          NOGGIT_ACTION_MGR->beginAction(this, Noggit::ActionFlags::eCHUNKS_VERTEX_COLOR);
-          _world->importADTVertexColorMap(_camera.position, adt_import_vcol_params_mode->currentIndex(), adt_import_vcol_params_mode_tiled_edges->isChecked());
-          NOGGIT_ACTION_MGR->endAction();
-        }
-      }
   );
 
 
@@ -2163,7 +2153,7 @@ void MapView::setupAssistMenu()
         if (_world->mapIndex.hasBigAlpha())
         {
             QMessageBox::information(this
-                , "Noggit"
+                , Noggit::Branding::product_name
                 , "Map is already Big Alpha."
                 , QMessageBox::Ok
             );
@@ -2189,7 +2179,7 @@ void MapView::setupAssistMenu()
         if (!_world->mapIndex.hasBigAlpha())
         {
             QMessageBox::information(this
-                , "Noggit"
+                , Noggit::Branding::product_name
                 , "Map is already Old Alpha."
                 , QMessageBox::Ok
             );
@@ -2363,7 +2353,14 @@ void MapView::setupViewMenu()
   ADD_TOGGLE (view_menu, "Doodads",     Qt::Key_F1, _draw_models);
   ADD_TOGGLE (view_menu, "WMO doodads", Qt::Key_F2, _draw_wmo_doodads);
   ADD_TOGGLE (view_menu, "Terrain",     Qt::Key_F3, _draw_terrain);
+  ADD_TOGGLE_NS (view_menu, "Terrain LOD", _draw_lod_adt);
   ADD_TOGGLE (view_menu, "Water",       Qt::Key_F4, _draw_water);
+  ADD_TOGGLE_NS (view_menu, "Water specular (glint)", _water_specular);
+  connect(&_water_specular, &Noggit::BoolToggleProperty::changed, this,
+          [this]
+          {
+            _world->renderer()->water_specular = _water_specular.get();
+          });
   ADD_TOGGLE_NS (view_menu, "Auto water opacity (terrain)", _auto_water_opacity_on_terrain_edit);
   connect(&_auto_water_opacity_on_terrain_edit, &Noggit::BoolToggleProperty::changed, this,
           [this]
@@ -2371,6 +2368,8 @@ void MapView::setupViewMenu()
             _world->setAutoWaterOpacityOnTerrainEdit(_auto_water_opacity_on_terrain_edit.get());
           });
   ADD_TOGGLE (view_menu, "WMOs",        Qt::Key_F6, _draw_wmo);
+  ADD_TOGGLE_NS_POST (view_menu, "WMO terrain cut", _wmo_terrain_cut,
+    [this](bool v) { _settings->setValue("wmo_terrain_cut", v); });
 
   ADD_TOGGLE_POST (view_menu, "Sea level (y = 0)", Qt::SHIFT | Qt::Key_F8, _draw_sea_level_plane,
                    [=]
@@ -2457,6 +2456,8 @@ void MapView::setupViewMenu()
 
   auto debug_menu (view_menu->addMenu ("Debug"));
   ADD_TOGGLE_NS (debug_menu, "Occlusion boxes", _draw_occlusion_boxes);
+  ADD_TOGGLE_NS (debug_menu, "WMO terrain cut planes", _draw_wmo_terrain_cut_planes);
+  ADD_TOGGLE_NS (debug_menu, "Flip WMO terrain cut planes", _wmo_terrain_cut_flip);
 
   view_menu->addSeparator();
   view_menu->addAction(createTextSeparator("Tools"));
@@ -2640,7 +2641,7 @@ void MapView::setupHelpMenu()
                   }
                 );
   ADD_ACTION_NS ( help_menu
-                , "Noggit Yellow Repository"
+                , QString("%1 Repository").arg(QString::fromUtf8(Noggit::Branding::product_name))
                 , []
                   {
                     ShellExecute ( nullptr
@@ -2654,7 +2655,7 @@ void MapView::setupHelpMenu()
                 );
 
   ADD_ACTION_NS ( help_menu
-                , "Noggit Yellow Discord"
+                , QString("%1 Discord").arg(QString::fromUtf8(Noggit::Branding::product_name))
                 , []
                   {
                     ShellExecute ( nullptr
@@ -2696,6 +2697,14 @@ void MapView::setupWorldGitMenu()
   auto* map_checkout_action = world_git_menu->addAction("Map Checkout");
   map_checkout_action->setToolTip("Open the map checkout window to select and check out ADTs.");
 
+  world_git_menu->addSeparator();
+
+  auto* backup_world_action = world_git_menu->addAction("Backup World");
+  backup_world_action->setToolTip("Copy this map's ADTs, WDT, and WDL into a timestamped backup folder.");
+
+  auto* revert_backup_action = world_git_menu->addAction("Revert to Backup");
+  revert_backup_action->setToolTip("Restore map files from a previous backup.");
+
   auto* inject_lights_action = world_git_menu->addAction("Inject lights to patch");
   inject_lights_action->setToolTip(
     "Read {map}_lights.json from the project and write _lgt.wdt, patch WDT lgtFileDataID, and NGPL into the configured Epsilon patch.");
@@ -2708,12 +2717,47 @@ void MapView::setupWorldGitMenu()
   auto* pull_action = world_git_menu->addAction("Git Pull");
   auto* force_pull_action = world_git_menu->addAction("Force Pull");
   auto* push_action = world_git_menu->addAction("Git Push");
+  auto* git_status_action = world_git_menu->addAction("Git Status");
+  git_status_action->setToolTip("Show whether this project is a git repository and any GitHub remote.");
   force_pull_action->setToolTip("Fetch from origin and reset to upstream. "
     "Warns if unpushed local tile changes would be overwritten. Reloads affected loaded ADTs.");
   push_action->setToolTip("Push local commits from map saves to remote.");
 
   connect(map_checkout_action, &QAction::triggered, this, [this]() {
     ensureMapCheckoutWindow();
+  });
+
+  connect(backup_world_action, &QAction::triggered, this, [this]() {
+    if (!_world)
+    {
+      return;
+    }
+
+    auto const reply = QMessageBox::question(
+      this
+      , QStringLiteral("Backup World")
+      , QStringLiteral("Save the map before backing up?")
+      , QMessageBox::Yes | QMessageBox::No
+      , QMessageBox::Yes);
+
+    if (reply == QMessageBox::Yes)
+    {
+      save(save_mode::changed);
+    }
+
+    auto const result = Noggit::Integrations::MapBackupManager::createBackup(_world.get(), this);
+    if (result.success)
+    {
+      _main_window->statusBar()->showMessage(result.message, 5000);
+    }
+    else
+    {
+      QMessageBox::warning(this, QStringLiteral("Backup World"), result.message);
+    }
+  });
+
+  connect(revert_backup_action, &QAction::triggered, this, [this]() {
+    ensureMapBackupWindow();
   });
 
   connect(inject_lights_action, &QAction::triggered, this, [this]() {
@@ -2787,6 +2831,28 @@ void MapView::setupWorldGitMenu()
     }
   });
 
+  connect(git_status_action, &QAction::triggered, this, [this]() {
+    auto const path = std::filesystem::path(Noggit::Project::CurrentProject::get()->ProjectPath);
+    bool const git_found = Noggit::Integrations::GitCommandRunner::isGitRepository(path);
+
+    QString github_link = QStringLiteral("None Found");
+    if (auto const url = Noggit::Integrations::GitCommandRunner::originRemoteUrl(path))
+    {
+      QString const raw = QString::fromStdString(*url);
+      if (raw.contains(QStringLiteral("github.com"), Qt::CaseInsensitive))
+      {
+        github_link = raw;
+      }
+    }
+
+    QMessageBox::information(
+      this
+      , QStringLiteral("Git Status")
+      , QStringLiteral("Git Found: %1\nGithub link: %2")
+          .arg(git_found ? QStringLiteral("Yes") : QStringLiteral("No"))
+          .arg(github_link));
+  });
+
   connect(world_git_menu, &QMenu::aboutToShow, this, [=]() {
     auto& mgr = Noggit::Integrations::MapCheckoutManager::instance();
     bool const checkout_ready = mgr.isProjectReady();
@@ -2794,6 +2860,8 @@ void MapView::setupWorldGitMenu()
       std::filesystem::path(Noggit::Project::CurrentProject::get()->ProjectPath));
 
     map_checkout_action->setEnabled(checkout_ready);
+    backup_world_action->setEnabled(_world != nullptr);
+    revert_backup_action->setEnabled(_world != nullptr);
     inject_lights_action->setEnabled(_world != nullptr);
     refresh_action->setEnabled(checkout_ready);
     pull_action->setEnabled(git_repo);
@@ -3184,6 +3252,7 @@ void MapView::createGUI()
     _tools.emplace_back(std::make_unique<Noggit::TerrainUnifiedTool>(this))->setupUi(_tool_panel_dock);
   }
   _tools.emplace_back(std::make_unique<Noggit::TexturingTool>(this))->setupUi(_tool_panel_dock);
+  _tools.emplace_back(std::make_unique<Noggit::RoadTool>(this))->setupUi(_tool_panel_dock);
   _tools.emplace_back(std::make_unique<Noggit::HoleTool>(this))->setupUi(_tool_panel_dock);
   _tools.emplace_back(std::make_unique<Noggit::AreaTool>(this))->setupUi(_tool_panel_dock);
   _tools.emplace_back(std::make_unique<Noggit::ImpassTool>(this))->setupUi(_tool_panel_dock);
@@ -3191,6 +3260,7 @@ void MapView::createGUI()
   _tools.emplace_back(std::make_unique<Noggit::VertexPainterTool>(this))->setupUi(_tool_panel_dock);
   _tools.emplace_back(std::make_unique<Noggit::ObjectTool>(this))->setupUi(_tool_panel_dock);
   _tools.emplace_back(std::make_unique<Noggit::MinimapTool>(this))->setupUi(_tool_panel_dock);
+  _minimap_tool = static_cast<Noggit::MinimapTool*>(_tools.back().get());
   _tools.emplace_back(std::make_unique<Noggit::StampTool>(this))->setupUi(_tool_panel_dock);
   _tools.emplace_back(std::make_unique<Noggit::LightTool>(this))->setupUi(_tool_panel_dock);
   _tools.emplace_back(std::make_unique<Noggit::PointLightTool>(this))->setupUi(_tool_panel_dock);
@@ -3288,6 +3358,9 @@ MapView::MapView( math::degrees camera_yaw0
   auto const t0 = clock_t::now();
   LogError << "MapView::MapView: begin" << std::endl;
 
+  // Drop leftover history from a previous map (ActionManager is a process-wide singleton).
+  NOGGIT_ACTION_MGR->purge();
+
   // Bruteforce a stable QOpenGLWidget format before the context is created.
   // Disable MSAA to avoid format/driver instability during early uploads.
   {
@@ -3316,6 +3389,14 @@ MapView::MapView( math::degrees camera_yaw0
   LogError << "MapView::MapView: after LoadSavedSelectionGroups (ms="
            << std::chrono::duration_cast<std::chrono::milliseconds>(clock_t::now() - t0).count()
            << ")" << std::endl;
+
+  // Modern LightData atmosphere is the default in-game look; keep classic projects fog-off until toggled.
+  if (noggit_modern_features_enabled())
+  {
+    _draw_fog.set(true);
+    _settings->setValue("view_distance", kModernViewDistanceYards);
+    _world->renderer()->_view_distance = kModernViewDistanceYards + static_cast<float>(TILE_RADIUS);
+  }
 
   _context = Noggit::NoggitRenderContext::MAP_VIEW;
   _transform_gizmo.setWorld(_world.get());
@@ -3392,7 +3473,7 @@ MapView::MapView( math::degrees camera_yaw0
   _discord_rich_presence_enabled = _settings->value("integrations/discord_rich_presence", false).toBool();
   _discord_rich_presence_app_id = _settings->value("integrations/discord_app_id", "959654402141085748").toString().toStdString();
   _discord_rich_presence_large_image_key = _settings->value("integrations/discord_large_image_key", "").toString().toStdString();
-  _discord_rich_presence_large_image_text = _settings->value("integrations/discord_large_image_text", "Noggit Yellow").toString().toStdString();
+  _discord_rich_presence_large_image_text = _settings->value("integrations/discord_large_image_text", Noggit::Branding::product_name).toString().toStdString();
   _discord_rich_presence_start_ts = std::nullopt;
   _discord_last_map.clear();
   _discord_last_tool.clear();
@@ -3400,6 +3481,23 @@ MapView::MapView( math::degrees camera_yaw0
   Noggit::Integrations::DiscordRichPresence::instance().setAssets(
     Noggit::Integrations::DiscordAssets{ _discord_rich_presence_large_image_key, _discord_rich_presence_large_image_text }
   );
+
+  _ingame_live_preview.set(_settings->value("map_view/ingame_live_preview", false).toBool());
+  refreshIngameLivePreviewIdleSec();
+  connect(&_ingame_live_preview, &Noggit::BoolToggleProperty::changed, this,
+          [this](bool on)
+          {
+            _settings->setValue("map_view/ingame_live_preview", on);
+            _ingame_live_preview_idle = 0.f;
+            _ingame_live_preview_warned_models = false;
+            if (on)
+            {
+              refreshIngameLivePreviewIdleSec();
+              _main_window->statusBar()->showMessage(
+                QStringLiteral("Semi-live preview: dirty tiles save after you pause. Keep MapUpconverter running with convertOnSave (clientRefresh for in-game reload)."),
+                10000);
+            }
+          });
 
   int _fps_limit = _settings->value("fps_limit", 60).toInt();
   int _frametime = static_cast<int>((1.f / static_cast<float>(_fps_limit)) * 1000.f);
@@ -3630,7 +3728,14 @@ void MapView::initializeGL()
 
   _last_opengl_context = context();
 
-  _world->renderer()->upload();
+  try
+  {
+    _world->renderer()->upload();
+  }
+  catch (std::exception const& e)
+  {
+    LogError << "MapView::initializeGL: renderer()->upload failed: " << e.what() << std::endl;
+  }
   LogError << "MapView::initializeGL: after renderer()->upload (ms="
            << std::chrono::duration_cast<std::chrono::milliseconds>(clock_t::now() - t0).count()
            << ")" << std::endl;
@@ -3693,6 +3798,12 @@ void MapView::paintGL()
   _last_frame_durations.emplace_back (frame_dt);
 
   lock = true;
+  if (_minimap_tool && !_minimap_tool->processAutoGenerate())
+  {
+      lock = false;
+      _paint_gl_active = false;
+      return;
+  }
   if (!activeTool()->preRender())
   {
       lock = false;
@@ -3747,7 +3858,8 @@ void MapView::paintGL()
   _last_update = now;
 
   if (_gizmo_on.get() && _world->has_selection() && !_world->selectedPointLightIndex().has_value()
-      && !_world->selectedSoundEmitter().has_value())
+      && !_world->selectedSoundEmitter().has_value()
+      && !rampGizmoActive())
   {
     ImGui::SetCurrentContext(_imgui_context);
     QtImGui::newFrame();
@@ -3863,21 +3975,30 @@ void MapView::paintGL()
       glm::mat4x4 const rot_m = glm::eulerAngleXYZ (l.rotation_radians.x
                                                     , l.rotation_radians.y
                                                     , l.rotation_radians.z);
-      glm::mat4x4 object_matrix;
-      if (l.light_type == World::MapLightType::Spot)
+      glm::mat4x4 const translate_rot = glm::translate (glm::mat4x4 (1.f), l.position) * rot_m;
+
+      bool const is_spot = l.light_type == World::MapLightType::Spot;
+      _viewport_overlay_ui->gizmoRotateButton->setEnabled(is_spot);
+      _viewport_overlay_ui->gizmoScaleButton->setEnabled(is_spot);
+      if (!is_spot && (_gizmo_operation == ImGuizmo::OPERATION::ROTATE
+                       || _gizmo_operation == ImGuizmo::OPERATION::SCALE))
       {
-        glm::vec3 const s = glm::max (l.spot_gizmo_scale, glm::vec3 (0.01f));
-        object_matrix = glm::translate (glm::mat4x4 (1.f), l.position) * rot_m * glm::scale (glm::mat4x4 (1.f), s);
+        updateGizmoOverlay(ImGuizmo::OPERATION::TRANSLATE);
       }
-      else
-      {
-        object_matrix = glm::translate (glm::mat4x4 (1.f), l.position) * rot_m;
-      }
-      glm::mat4x4 delta_matrix = glm::mat4x4(1.f);
 
       ImGuizmo::OPERATION op = _gizmo_operation;
-      if (l.light_type == World::MapLightType::Point)
+      if (!is_spot)
         op = ImGuizmo::OPERATION::TRANSLATE;
+
+      // Keep scale out of rotate/translate so ImGuizmo does not bake non-uniform
+      // cone scale into the rotation delta (spots would not actually turn).
+      glm::mat4x4 object_matrix = translate_rot;
+      if (is_spot && op == ImGuizmo::OPERATION::SCALE)
+      {
+        glm::vec3 const s = glm::max (l.spot_gizmo_scale, glm::vec3 (0.01f));
+        object_matrix = translate_rot * glm::scale (glm::mat4x4 (1.f), s);
+      }
+      glm::mat4x4 delta_matrix = glm::mat4x4(1.f);
 
       ImGuizmo::Manipulate(glm::value_ptr(_model_view), glm::value_ptr(_projection),
                            op, _gizmo_mode,
@@ -3911,9 +4032,7 @@ void MapView::paintGL()
         glm::decompose(delta_matrix, new_scale, new_orientation, new_translation, new_skew_, new_perspective_);
         new_orientation = glm::conjugate(new_orientation);
 
-        ImGuizmo::OPERATION const apply_op = (l.light_type == World::MapLightType::Point)
-                                                 ? ImGuizmo::OPERATION::TRANSLATE
-                                                 : op;
+        ImGuizmo::OPERATION const apply_op = is_spot ? op : ImGuizmo::OPERATION::TRANSLATE;
 
         bool changed = false;
         switch (apply_op)
@@ -3928,30 +4047,22 @@ void MapView::paintGL()
             }
             break;
           case ImGuizmo::OPERATION::ROTATE:
-            if (l.light_type == World::MapLightType::Spot)
+            if (is_spot)
             {
-              // Same early-out and euler path as ViewportGizmo (single-selection branch).
-              if (new_orientation.x != -0.0f || new_orientation.y != -0.0f || new_orientation.z != -0.0f)
+              glm::vec3 rot_euler = glm::eulerAngles(new_orientation);
+              rot_euler *= -1.f;
+              if (glm::length(rot_euler) > 1e-6f)
               {
-                glm::vec3 rot_euler = glm::eulerAngles(new_orientation);
-                rot_euler *= -1.f;
-                rot_euler *= 57.2957795f;
-                l.rotation_radians.x += glm::radians(rot_euler.x);
-                l.rotation_radians.y += glm::radians(rot_euler.y);
-                l.rotation_radians.z += glm::radians(rot_euler.z);
+                l.rotation_radians += rot_euler;
                 changed = true;
               }
             }
             break;
           case ImGuizmo::OPERATION::SCALE:
-            if (l.light_type == World::MapLightType::Spot)
+            if (is_spot && (new_scale.x != 1.0f || new_scale.y != 1.0f || new_scale.z != 1.0f))
             {
-              if (new_scale.x != 1.0f || new_scale.y != 1.0f || new_scale.z != 1.0f)
-              {
-                // Single-selection object gizmo assigns uniform scale from delta; spots keep per-axis.
-                l.spot_gizmo_scale = glm::max(new_scale, glm::vec3(0.01f));
-                changed = true;
-              }
+              l.spot_gizmo_scale = glm::max(l.spot_gizmo_scale * new_scale, glm::vec3(0.01f));
+              changed = true;
             }
             break;
           default:
@@ -4112,6 +4223,68 @@ void MapView::paintGL()
     _sound_emitter_gizmo_was_over = false;
   }
 
+  // Ramp endpoint gizmo: translate the selected first/second point while the ramp window is open.
+  if (rampGizmoActive())
+  {
+    ImGui::SetCurrentContext(_imgui_context);
+    QtImGui::newFrame();
+
+    ImGui::SetNextWindowBgAlpha(0.0f);
+    ImGui::SetNextWindowPos(ImVec2(-100.f, -100.f));
+    ImGui::Begin("RampPointGizmo", nullptr, ImGuiWindowFlags_::ImGuiWindowFlags_NoTitleBar
+                                              | ImGuiWindowFlags_::ImGuiWindowFlags_NoBackground);
+
+    ImGuizmo::SetID(static_cast<int>(Noggit::Ui::Tools::ViewportGizmo::GizmoContext::MAP_VIEW) + 1339);
+    ImGuizmo::SetDrawlist();
+    ImGuizmo::SetOrthographic(false);
+    ImGuizmo::SetScaleGizmoAxisLock(true);
+    ImGuizmo::BeginFrame();
+
+    ImGuiIO& io = ImGui::GetIO();
+    ImGuizmo::SetRect(0, 0, io.DisplaySize.x, io.DisplaySize.y);
+
+    if (glm::vec3* point = selectedRampPointMut())
+    {
+      glm::mat4x4 object_matrix = glm::translate(glm::mat4x4(1.f), *point);
+      glm::mat4x4 delta_matrix = glm::mat4x4(1.f);
+
+      ImGuizmo::Manipulate(glm::value_ptr(_model_view), glm::value_ptr(_projection),
+                           ImGuizmo::OPERATION::TRANSLATE, _gizmo_mode,
+                           glm::value_ptr(object_matrix), glm::value_ptr(delta_matrix), nullptr);
+
+      _ramp_gizmo_was_over = ImGuizmo::IsOver();
+
+      if (ImGuizmo::IsUsing())
+      {
+        glm::vec3 new_scale;
+        glm::quat new_orientation;
+        glm::vec3 new_translation;
+        glm::vec3 new_skew_;
+        glm::vec4 new_perspective_;
+        glm::decompose(delta_matrix, new_scale, new_orientation, new_translation, new_skew_, new_perspective_);
+
+        if (new_translation.x != 0.0f || new_translation.y != 0.0f || new_translation.z != 0.0f)
+        {
+          *point += new_translation;
+          if (_ramp_tool_window)
+            _ramp_tool_window->refreshPointLabels();
+          updateLiveRampPreview();
+        }
+      }
+    }
+    else
+    {
+      _ramp_gizmo_was_over = false;
+    }
+
+    ImGui::End();
+    ImGui::Render();
+  }
+  else
+  {
+    _ramp_gizmo_was_over = false;
+  }
+
   if (_world->uid_duplicates_found() && !_uid_duplicate_warning_shown)
   {
     _uid_duplicate_warning_shown = true;
@@ -4163,7 +4336,17 @@ MapView::~MapView()
 
   _main_window->removeToolBar(_main_window->_app_toolbar);
 
+  flushPointLightPropertyUndoBatch();
+  flushSoundEmitterPropertyUndoBatch();
+  NOGGIT_ACTION_MGR->purge();
+
   OpenGL::context::scoped_setter const _ (::gl, context());
+  if (_ramp_live_applied)
+  {
+    restoreRampTerrainSnapshot();
+    _ramp_live_applied = false;
+  }
+  _ramp_terrain_snapshot.clear();
   delete _texBrush;
   delete _viewport_overlay_ui;
 
@@ -4201,8 +4384,6 @@ MapView::~MapView()
   TextureManager::report();
   WMOManager::report();
 
-  flushPointLightPropertyUndoBatch();
-  flushSoundEmitterPropertyUndoBatch();
   NOGGIT_ACTION_MGR->disconnect();
 
   _buffers.unload();
@@ -4215,6 +4396,8 @@ void MapView::tick (float dt)
 	_mod_ctrl_down = QApplication::keyboardModifiers().testFlag(Qt::ControlModifier);
 	_mod_alt_down = QApplication::keyboardModifiers().testFlag(Qt::AltModifier);
 	_mod_num_down = QApplication::keyboardModifiers().testFlag(Qt::KeypadModifier);
+
+  _asset_hot_reloader.poll(getRenderContext());
 
   if (_discord_rich_presence_enabled && !_discord_rich_presence_app_id.empty())
   {
@@ -4680,6 +4863,8 @@ void MapView::tick (float dt)
     _last_frame_durations.clear();
     _last_fps_update = 0.f;
   }
+
+  tickIngameLivePreview(static_cast<float>(dt));
 }
 
 glm::vec4 MapView::normalized_device_coords (int x, int y) const
@@ -5122,6 +5307,7 @@ bool MapView::shouldUpdateCursorPosition() const
   case editing_mode::water:
   case editing_mode::mccv:
   case editing_mode::stamp:
+  case editing_mode::road:
   case editing_mode::chunk:
   case editing_mode::terrain_unified:
     return true;
@@ -5342,8 +5528,10 @@ void MapView::draw_map()
   renderParams.camera_moved = debug_cam ? false : _camera_moved_since_last_draw;
   renderParams.draw_mfbo = _draw_mfbo.get();
   renderParams.draw_terrain = _draw_terrain.get();
+  renderParams.draw_lod_adt = _draw_lod_adt.get();
   renderParams.draw_wmo = _draw_wmo.get();
   renderParams.draw_water = _draw_water.get();
+  _world->renderer()->water_specular = _water_specular.get();
   renderParams.draw_wmo_doodads = _draw_wmo_doodads.get();
   renderParams.draw_models = _draw_models.get();
   renderParams.draw_model_animations = _draw_model_animations.get();
@@ -5360,6 +5548,16 @@ void MapView::draw_map()
   renderParams.minimap_render = false;
   renderParams.draw_chunk_manipulator_selection = (terrainMode == editing_mode::chunk);
   renderParams.draw_wmo_exterior = _draw_wmo_exterior.get();
+  {
+    bool const has_object_sel = _world->has_selection()
+      && !_world->selectedPointLightIndex().has_value()
+      && !_world->selectedSoundEmitter().has_value();
+    bool const has_light_sel = _world->selectedPointLightIndex().has_value()
+      && terrainMode == editing_mode::point_light;
+    renderParams.draw_selection_axis_marker = !_gizmo_on.get()
+      && (has_object_sel || has_light_sel);
+    renderParams.selection_axis_local = (_gizmo_mode == ImGuizmo::MODE::LOCAL);
+  }
   renderParams.render_select_m2_aabb = _render_m2_aabb;
   renderParams.render_select_m2_collission_bbox = _render_m2_collission_bbox;
   renderParams.render_select_wmo_aabb = _render_wmo_aabb;
@@ -5367,6 +5565,10 @@ void MapView::draw_map()
 
   renderParams.draw_texture_layer_count_overlay = _draw_texture_layer_count_overlay.get();
   renderParams.draw_realtime_shadows = _draw_realtime_shadows.get();
+  renderParams.wmo_terrain_blend = _wmo_terrain_blend;
+  renderParams.wmo_terrain_cut = _wmo_terrain_cut.get();
+  renderParams.draw_wmo_terrain_cut_planes = _draw_wmo_terrain_cut_planes.get();
+  renderParams.wmo_terrain_cut_flip = _wmo_terrain_cut_flip.get();
 
   if (terrainMode == editing_mode::mccv && _mod_alt_down && _draw_terrain.get())
   {
@@ -5393,19 +5595,19 @@ void MapView::draw_map()
   }
 
   if (_ramp_tool_window && _ramp_tool_window->isVisible()
-      && _ramp_point_a && _ramp_point_b
-      && _display_mode == display_mode::in_3D && _draw_terrain.get())
+      && _display_mode == display_mode::in_3D && _draw_terrain.get()
+      && (_ramp_point_a || _ramp_point_b))
   {
-    glm::vec2 const rd(_ramp_point_b->x - _ramp_point_a->x, _ramp_point_b->z - _ramp_point_a->z);
-    float const r_tool = _ramp_tool_window->radius();
-    if (glm::length(rd) > 1e-2f && r_tool > 0.f)
-    {
-      renderParams.draw_ramp_preview = true;
+    renderParams.draw_ramp_preview = true;
+    renderParams.ramp_preview_has_a = _ramp_point_a.has_value();
+    renderParams.ramp_preview_has_b = _ramp_point_b.has_value();
+    if (_ramp_point_a)
       renderParams.ramp_preview_a = *_ramp_point_a;
+    if (_ramp_point_b)
       renderParams.ramp_preview_b = *_ramp_point_b;
-      renderParams.ramp_preview_radius = r_tool;
-      renderParams.ramp_preview_cap_len = _ramp_tool_window->capLength();
-    }
+    renderParams.ramp_preview_radius = _ramp_tool_window->radius();
+    renderParams.ramp_preview_cap_len = _ramp_tool_window->capLength();
+    renderParams.ramp_preview_selected = _ramp_gizmo_target;
   }
 
   Noggit::register_crash_render_stage("MapView::draw_map:WorldRender::draw");
@@ -5666,6 +5868,12 @@ void MapView::focusOutEvent (QFocusEvent*)
   look = false;
   freelook = false;
 
+  if (_rmb_look_grabbed)
+  {
+    releaseMouse();
+    _rmb_look_grabbed = false;
+  }
+
   if (_point_light_mmb_edit_action)
   {
     if (NOGGIT_CUR_ACTION)
@@ -5683,7 +5891,9 @@ void MapView::mouseMoveEvent (QMouseEvent* event)
   OpenGL::context::scoped_setter const _ (::gl, context());
   QLineF const relative_movement (_last_mouse_pos, event->pos());
 
-  if ((look || freelook) && !(_mod_shift_down || _mod_ctrl_down || _mod_alt_down || _mod_space_down))
+  if ((look || freelook)
+      && !(event->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier))
+      && !_mod_space_down)
   {
     _camera.add_to_yaw(math::degrees(relative_movement.dx() / XSENS));
     _camera.add_to_pitch(math::degrees(mousedir * relative_movement.dy() / YSENS));
@@ -5801,7 +6011,38 @@ void MapView::change_selected_wmo_doodadset(int set)
     if (obj->which() == eWMO)
     {
       auto wmo = static_cast<WMOInstance*>(obj);
+      if (NOGGIT_CUR_ACTION)
+      {
+        NOGGIT_CUR_ACTION->registerObjectTransformed(wmo);
+      }
       wmo->change_doodadset(set);
+      _world->updateTilesWMO(wmo, model_update::none);
+      auto tiles = wmo->getTiles();
+      for (auto tile : tiles)
+      {
+        tile->changed = true;
+      }
+    }
+  }
+}
+
+void MapView::change_selected_wmo_doodad_sets(std::vector<std::uint16_t> const& sets)
+{
+  for (auto& selection : _world->current_selection())
+  {
+    if (selection.index() != eEntry_Object)
+      continue;
+
+    auto obj = std::get<selected_object_type>(selection);
+
+    if (obj->which() == eWMO)
+    {
+      auto wmo = static_cast<WMOInstance*>(obj);
+      if (NOGGIT_CUR_ACTION)
+      {
+        NOGGIT_CUR_ACTION->registerObjectTransformed(wmo);
+      }
+      wmo->set_exclusive_doodad_sets(sets);
       _world->updateTilesWMO(wmo, model_update::none);
       auto tiles = wmo->getTiles();
       for (auto tile : tiles)
@@ -5824,15 +6065,21 @@ void MapView::mousePressEvent(QMouseEvent* event)
   makeCurrent();
   OpenGL::context::scoped_setter const _(::gl, context());
 
-  activeTool()->onMousePress({
-      .button = event->button(),
-      .mouse_position = event->pos(),
-      .mod_shift_down = _mod_shift_down,
-      .mod_ctrl_down = _mod_ctrl_down,
-      .mod_alt_down = _mod_alt_down,
-      .mod_num_down = _mod_num_down,
-      .mod_space_down = _mod_space_down,
-      });
+  bool const ramp_handle_hit = (event->button() == Qt::LeftButton) && tryRampHandlePick(event->pos());
+  bool const skip_tool_press = ramp_handle_hit
+    || (event->button() == Qt::LeftButton && _ramp_gizmo_was_over);
+  if (!skip_tool_press)
+  {
+    activeTool()->onMousePress({
+        .button = event->button(),
+        .mouse_position = event->pos(),
+        .mod_shift_down = _mod_shift_down,
+        .mod_ctrl_down = _mod_ctrl_down,
+        .mod_alt_down = _mod_alt_down,
+        .mod_num_down = _mod_num_down,
+        .mod_space_down = _mod_space_down,
+        });
+  }
 
   switch (event->button())
   {
@@ -5879,6 +6126,11 @@ void MapView::mousePressEvent(QMouseEvent* event)
   {
     _right_click_pos = event->pos();
     look = true;
+    if (!_rmb_look_grabbed)
+    {
+      grabMouse();
+      _rmb_look_grabbed = true;
+    }
   }
 }
 
@@ -5928,7 +6180,7 @@ void MapView::mouseReleaseEvent (QMouseEvent* event)
   });
 
   if (event->button() == Qt::LeftButton && _display_mode == display_mode::in_3D
-      && !ImGuizmo::IsUsing() && _ramp_pick_target != 0)
+      && !ImGuizmo::IsUsing() && !_ramp_gizmo_was_over && _ramp_pick_target != 0)
   {
     tryRampTerrainPick(event->pos(), event->button());
   }
@@ -5979,6 +6231,12 @@ void MapView::mouseReleaseEvent (QMouseEvent* event)
     rightMouse = false;
 
     look = false;
+
+    if (_rmb_look_grabbed)
+    {
+      releaseMouse();
+      _rmb_look_grabbed = false;
+    }
 
     if (_display_mode == display_mode::in_2D)
       updown = 0;
@@ -6079,7 +6337,44 @@ void MapView::save(save_mode mode)
     makeCurrent();
     OpenGL::context::scoped_setter const _ (::gl, context());
 
+    std::vector<TileIndex> minimap_tiles;
+    bool const had_minimap = _world->mapIndex.hasAnyMinimap();
+    if (!had_minimap)
+    {
+      minimap_tiles = _world->mapIndex.existingTiles();
+    }
+    else if (mode == save_mode::current)
+    {
+      TileIndex const tile(_camera.position);
+      if (_world->mapIndex.hasTile(tile))
+      {
+        minimap_tiles.push_back(tile);
+      }
+    }
+    else
+    {
+      minimap_tiles = _world->mapIndex.unsavedTiles();
+    }
+
     Noggit::Integrations::MapCheckoutManager::instance().beginSaveBatch();
+
+    std::vector<TileIndex> client_refresh_tiles;
+    switch (mode)
+    {
+    case save_mode::current:
+    {
+      TileIndex const tile (_camera.position);
+      if (_world->mapIndex.hasTile (tile))
+        client_refresh_tiles.push_back (tile);
+      break;
+    }
+    case save_mode::changed:
+      client_refresh_tiles = _world->mapIndex.unsavedTiles();
+      break;
+    case save_mode::all:
+      client_refresh_tiles = _world->mapIndex.existingTiles();
+      break;
+    }
 
     switch (mode)
     {
@@ -6120,8 +6415,13 @@ void MapView::save(save_mode mode)
           }
           else
           {
-            Noggit::Integrations::EpsilonPatchExporter::instance().export_map (
+            bool const exported = Noggit::Integrations::EpsilonPatchExporter::instance().export_map (
               *epsilon_cfg, Noggit::Project::CurrentProject::get()->ProjectPath, _world->basename);
+            if (exported)
+            {
+              Noggit::Integrations::request_client_tile_refresh (
+                static_cast<int>(_world->getMapID()), client_refresh_tiles);
+            }
           }
         }
       }
@@ -6137,6 +6437,11 @@ void MapView::save(save_mode mode)
 
     _main_window->statusBar()->showMessage(QStringLiteral("Map saved"), 2000);
 
+    if (_minimap_tool)
+    {
+      _minimap_tool->queueAutoGenerate(std::move(minimap_tiles));
+    }
+
   }
   else
   {
@@ -6147,6 +6452,94 @@ void MapView::save(save_mode mode)
       , QMessageBox::Ok
       );
   }
+}
+
+void MapView::refreshIngameLivePreviewIdleSec()
+{
+  float const sec = _settings->value("map_view/ingame_live_preview_idle_sec", 2.0).toFloat();
+  _ingame_live_preview_idle_sec = std::clamp(sec, 0.5f, 15.f);
+}
+
+void MapView::tickIngameLivePreview(float dt)
+{
+  if (!_ingame_live_preview.get() || !_world || _ingame_live_preview_busy)
+    return;
+
+  bool const editing = leftMouse || rightMouse || middleMouse || NOGGIT_CUR_ACTION != nullptr;
+  if (editing)
+  {
+    _ingame_live_preview_idle = 0.f;
+    return;
+  }
+
+  if (!_world->mapIndex.hasLivePreviewWork())
+  {
+    _ingame_live_preview_idle = 0.f;
+    return;
+  }
+
+  _ingame_live_preview_idle += dt;
+  if (_ingame_live_preview_idle < _ingame_live_preview_idle_sec)
+    return;
+
+  _ingame_live_preview_idle = 0.f;
+  _ingame_live_preview_busy = true;
+  QTimer::singleShot(0, this, [this] { saveChangedTilesForIngamePreview(); });
+}
+
+void MapView::saveChangedTilesForIngamePreview()
+{
+  auto const clear_busy = [this] { _ingame_live_preview_busy = false; };
+
+  if (!_world)
+  {
+    clear_busy();
+    return;
+  }
+
+  if (AsyncLoader::instance->important_object_failed_loading())
+  {
+    if (!_ingame_live_preview_warned_models)
+    {
+      _ingame_live_preview_warned_models = true;
+      LogError << "Semi-live preview: skipping auto-save because some models failed to load." << std::endl;
+      _main_window->statusBar()->showMessage(
+        QStringLiteral("Semi-live preview paused: models failed to load. Fix them, then Ctrl+S."),
+        8000);
+    }
+    clear_busy();
+    return;
+  }
+
+  _ingame_live_preview_warned_models = false;
+
+  if (!_world->mapIndex.hasLivePreviewWork())
+  {
+    clear_busy();
+    return;
+  }
+
+  makeCurrent();
+  OpenGL::context::scoped_setter const _ (::gl, context());
+
+  int const written = _world->mapIndex.saveChangedForLivePreview(_world.get());
+
+  if (written > 0)
+  {
+    Log << "Semi-live preview: wrote " << written << " dirty ADT(s) for MapUpconverter." << std::endl;
+    _main_window->statusBar()->showMessage(
+      QStringLiteral("Semi-live preview: saved %1 tile(s)").arg(written),
+      2500);
+  }
+  else
+  {
+    Log << "Semi-live preview: wrote map lights for MapUpconverter." << std::endl;
+    _main_window->statusBar()->showMessage(
+      QStringLiteral("Semi-live preview: saved map lights"),
+      2500);
+  }
+
+  clear_busy();
 }
 
 void MapView::addHotkey(Qt::Key key, size_t modifiers, std::function<void()> function, std::function<bool()> condition)
@@ -6292,6 +6685,8 @@ void MapView::cursorPosition(glm::vec3 position)
 void MapView::setRampPickTarget(int which)
 {
   _ramp_pick_target = std::clamp(which, 0, 2);
+  if (_ramp_pick_target == 1 || _ramp_pick_target == 2)
+    _ramp_gizmo_target = _ramp_pick_target;
   if (_ramp_tool_window)
   {
     _ramp_tool_window->refreshPointLabels();
@@ -6316,14 +6711,229 @@ std::optional<glm::vec3> MapView::rampPointB() const
 
 void MapView::clearRampPoints()
 {
+  if (_ramp_live_applied)
+    restoreRampTerrainSnapshot();
+  _ramp_terrain_snapshot.clear();
+  _ramp_live_applied = false;
+  _ramp_preview_pending = false;
   _ramp_point_a.reset();
   _ramp_point_b.reset();
   _ramp_pick_target = 0;
+  _ramp_gizmo_target = 0;
 }
 
 void MapView::openRampCreationTool()
 {
   ensureRampToolWindow();
+}
+
+namespace
+{
+  bool rampCorridorRange(glm::vec3 const& A, glm::vec3 const& B, float radius, float cap_len,
+                         glm::vec3& mid, float& range)
+  {
+    glm::vec2 const ab(B.x - A.x, B.z - A.z);
+    float const Lxz = glm::length(ab);
+    if (Lxz < 1e-3f || radius <= 0.f)
+      return false;
+    mid = (A + B) * 0.5f;
+    range = Lxz * 0.5f + radius + std::max(0.f, cap_len) + 48.f;
+    return true;
+  }
+
+  float rampScreenPixelDistance(glm::mat4x4 const& mvp, int width, int height,
+                                glm::vec3 const& world, QPointF const& mouse)
+  {
+    glm::vec4 const clip = mvp * glm::vec4(world, 1.f);
+    if (clip.w <= 0.f)
+      return std::numeric_limits<float>::max();
+    glm::vec3 const ndc = glm::vec3(clip) / clip.w;
+    if (ndc.x < -1.2f || ndc.x > 1.2f || ndc.y < -1.2f || ndc.y > 1.2f)
+      return std::numeric_limits<float>::max();
+    float const sx = (ndc.x * 0.5f + 0.5f) * static_cast<float>(width);
+    float const sy = (1.f - (ndc.y * 0.5f + 0.5f)) * static_cast<float>(height);
+    float const dx = sx - static_cast<float>(mouse.x());
+    float const dy = sy - static_cast<float>(mouse.y());
+    return std::sqrt(dx * dx + dy * dy);
+  }
+}
+
+bool MapView::rampGizmoActive() const
+{
+  if (!_gizmo_on.get() || !_world)
+    return false;
+  if (!_ramp_tool_window || !_ramp_tool_window->isVisible())
+    return false;
+  if (_display_mode != display_mode::in_3D)
+    return false;
+  if (!_ramp_point_a && !_ramp_point_b)
+    return false;
+  if (terrainMode == editing_mode::point_light || terrainMode == editing_mode::sound_emitter)
+    return false;
+  return true;
+}
+
+glm::vec3* MapView::selectedRampPointMut()
+{
+  if (_ramp_gizmo_target == 2 && _ramp_point_b)
+    return &*_ramp_point_b;
+  if (_ramp_gizmo_target == 1 && _ramp_point_a)
+    return &*_ramp_point_a;
+  if (_ramp_point_a)
+    return &*_ramp_point_a;
+  if (_ramp_point_b)
+    return &*_ramp_point_b;
+  return nullptr;
+}
+
+void MapView::restoreRampTerrainSnapshot()
+{
+  if (!_world)
+    return;
+
+  for (auto const& snap : _ramp_terrain_snapshot)
+  {
+    MapTile* tile = _world->mapIndex.getTile(TileIndex(snap.tile_x, snap.tile_z));
+    if (!tile || !tile->finishedLoading())
+      continue;
+    MapChunk* chunk = tile->getChunk(snap.chunk_x, snap.chunk_z);
+    if (!chunk)
+      continue;
+    static_assert(sizeof(snap.vertices) == sizeof(chunk->mVertices));
+    std::memcpy(chunk->mVertices, snap.vertices.data(), sizeof(chunk->mVertices));
+    chunk->registerChunkUpdate(ChunkUpdateFlags::VERTEX);
+    _world->recalc_norms(chunk);
+    _world->mapIndex.setChanged(tile);
+  }
+}
+
+void MapView::captureMissingRampTerrainSnapshot()
+{
+  if (!_world || !_ramp_point_a || !_ramp_point_b || !_ramp_tool_window)
+    return;
+
+  glm::vec3 mid{};
+  float range = 0.f;
+  if (!rampCorridorRange(*_ramp_point_a, *_ramp_point_b, _ramp_tool_window->radius(),
+                         _ramp_tool_window->capLength(), mid, range))
+  {
+    return;
+  }
+
+  static_assert(mapbufsize == 145, "RampChunkHeightSnapshot vertex count must match mapbufsize");
+
+  _world->for_all_chunks_in_range(mid, range, [&](MapChunk* chunk) {
+    if (!chunk || !chunk->mt)
+      return false;
+    for (auto const& existing : _ramp_terrain_snapshot)
+    {
+      if (existing.tile_x == chunk->mt->index.x && existing.tile_z == chunk->mt->index.z
+          && existing.chunk_x == static_cast<unsigned>(chunk->px)
+          && existing.chunk_z == static_cast<unsigned>(chunk->py))
+      {
+        return false;
+      }
+    }
+    RampChunkHeightSnapshot snap;
+    snap.tile_x = chunk->mt->index.x;
+    snap.tile_z = chunk->mt->index.z;
+    snap.chunk_x = static_cast<unsigned>(chunk->px);
+    snap.chunk_z = static_cast<unsigned>(chunk->py);
+    std::memcpy(snap.vertices.data(), chunk->mVertices, sizeof(chunk->mVertices));
+    _ramp_terrain_snapshot.push_back(snap);
+    return false;
+  });
+}
+
+void MapView::updateLiveRampPreview()
+{
+  if (!_world || _destroying)
+    return;
+  if (!_ramp_tool_window || !_ramp_tool_window->isVisible())
+    return;
+  if (!_ramp_point_a || !_ramp_point_b)
+    return;
+  if (NOGGIT_CUR_ACTION)
+    return;
+
+  glm::vec2 const d(_ramp_point_b->x - _ramp_point_a->x, _ramp_point_b->z - _ramp_point_a->z);
+  if (glm::length(d) < 1e-2f)
+    return;
+
+  float const r = _ramp_tool_window->radius();
+  if (r <= 0.f)
+    return;
+
+  makeCurrent();
+  OpenGL::context::scoped_setter const _(::gl, context());
+
+  restoreRampTerrainSnapshot();
+  captureMissingRampTerrainSnapshot();
+  _world->applyTerrainRamp(*_ramp_point_a, *_ramp_point_b, r,
+                           _ramp_tool_window->capLength(), _ramp_tool_window->blendStrength(), false);
+  _ramp_live_applied = true;
+  _ramp_preview_pending = false;
+  invalidate();
+}
+
+void MapView::onRampToolWindowHidden()
+{
+  if (_destroying || !_world)
+    return;
+
+  if (_ramp_live_applied)
+  {
+    makeCurrent();
+    OpenGL::context::scoped_setter const _(::gl, context());
+    restoreRampTerrainSnapshot();
+    _ramp_live_applied = false;
+    _ramp_preview_pending = true;
+  }
+  else
+  {
+    _ramp_preview_pending = false;
+  }
+  invalidate();
+}
+
+bool MapView::tryRampHandlePick(QPoint const& mouse_px)
+{
+  if (!_ramp_tool_window || !_ramp_tool_window->isVisible())
+    return false;
+  if (_display_mode != display_mode::in_3D)
+    return false;
+  if (ImGuizmo::IsUsing())
+    return false;
+
+  glm::mat4x4 const mvp = _projection * _model_view;
+  int best = 0;
+  float best_d = 22.f;
+  if (_ramp_point_a)
+  {
+    float const d = rampScreenPixelDistance(mvp, width(), height(), *_ramp_point_a, mouse_px);
+    if (d < best_d)
+    {
+      best_d = d;
+      best = 1;
+    }
+  }
+  if (_ramp_point_b)
+  {
+    float const d = rampScreenPixelDistance(mvp, width(), height(), *_ramp_point_b, mouse_px);
+    if (d < best_d)
+    {
+      best = 2;
+    }
+  }
+  if (!best)
+    return false;
+
+  _ramp_gizmo_target = best;
+  _ramp_pick_target = 0;
+  if (_ramp_tool_window)
+    _ramp_tool_window->refreshPointLabels();
+  invalidate();
+  return true;
 }
 
 namespace
@@ -6439,9 +7049,12 @@ void MapView::ensureRampToolWindow()
                      this, &MapView::onRampCreateRequested);
   }
   _ramp_tool_window->refreshPointLabels();
+  enableGizmoBar();
   _ramp_tool_window->show();
   _ramp_tool_window->raise();
   _ramp_tool_window->activateWindow();
+  if (_ramp_preview_pending)
+    updateLiveRampPreview();
 }
 
 std::optional<glm::vec3> MapView::pickTerrainWorldPositionUnderCursor() const
@@ -6491,10 +7104,12 @@ void MapView::tryRampTerrainPick(QPoint const& mouse_px, Qt::MouseButton button)
   if (_ramp_pick_target == 1)
   {
     _ramp_point_a = pos;
+    _ramp_gizmo_target = 1;
   }
   else if (_ramp_pick_target == 2)
   {
     _ramp_point_b = pos;
+    _ramp_gizmo_target = 2;
   }
   _ramp_pick_target = 0;
 
@@ -6502,7 +7117,7 @@ void MapView::tryRampTerrainPick(QPoint const& mouse_px, Qt::MouseButton button)
   {
     _ramp_tool_window->refreshPointLabels();
   }
-  invalidate();
+  updateLiveRampPreview();
 }
 
 void MapView::onRampCreateRequested()
@@ -6534,14 +7149,21 @@ void MapView::onRampCreateRequested()
   makeCurrent();
   OpenGL::context::scoped_setter const _(::gl, context());
 
+  restoreRampTerrainSnapshot();
+
   if (Noggit::Action* action = NOGGIT_ACTION_MGR->beginAction(this, Noggit::ActionFlags::eCHUNKS_TERRAIN,
                                                                Noggit::ActionModalityControllers::eNONE))
   {
+    (void)action;
     _world->applyTerrainRamp(*_ramp_point_a, *_ramp_point_b, r,
-                             _ramp_tool_window->capLength(), _ramp_tool_window->blendStrength());
+                             _ramp_tool_window->capLength(), _ramp_tool_window->blendStrength(), true);
     NOGGIT_ACTION_MGR->endAction();
   }
 
+  _ramp_terrain_snapshot.clear();
+  captureMissingRampTerrainSnapshot();
+  _ramp_live_applied = false;
+  _ramp_preview_pending = false;
   invalidate();
 }
 
@@ -6579,6 +7201,8 @@ void MapView::enableGizmoBar()
 
 void MapView::disableGizmoBar()
 {
+  _viewport_overlay_ui->gizmoRotateButton->setEnabled(true);
+  _viewport_overlay_ui->gizmoScaleButton->setEnabled(true);
   _viewport_overlay_ui->gizmoBar->hide();
 }
 
@@ -6600,6 +7224,7 @@ void MapView::onSettingsSave()
 {
   _classic_ui = _settings->value("classicUI", false).toBool();
   _tablet_pressure_strength = _settings->value("tablet/pressure_strength", true).toBool();
+  refreshIngameLivePreviewIdleSec();
 
   OpenGL::TerrainParamsUniformBlock* params = _world->renderer()->getTerrainParamsUniformBlock();
   params->draw_tileset = _draw_tileset.get();
@@ -6608,8 +7233,7 @@ void MapView::onSettingsSave()
   params->wireframe_radius = _settings->value("wireframe/radius", 1.5f).toFloat();
   params->wireframe_width = _settings->value ("wireframe/width", 1.f).toFloat();
 
-  /* temporaryyyyyy */
-  params->climb_value = 1.0f;
+  params->climb_value = 47.f * 3.14159265358979323846f / 180.f;
 
   QColor c = _settings->value("wireframe/color").value<QColor>();
   glm::vec4 wireframe_color(c.redF(), c.greenF(), c.blueF(), c.alphaF());
@@ -6632,7 +7256,8 @@ void MapView::onSettingsSave()
   _world->renderer()->markTerrainParamsUniformBlockDirty();
   _world->renderer()->skies()->force_update();
 
-  _world->renderer()->_view_distance = _settings->value("view_distance", 2000.f).toFloat() + TILE_RADIUS;
+  _world->renderer()->_view_distance = _settings->value("view_distance", kModernViewDistanceYards).toFloat() + TILE_RADIUS;
+  _wmo_terrain_blend = _settings->value("wmo_terrain_blend", false).toBool();
   _world.get()->mapIndex.setLoadingRadius(_settings->value("loading_radius", 2).toInt());
   _world.get()->mapIndex.setUnloadDistance(_settings->value("unload_dist", 5).toInt());
   _world.get()->mapIndex.setUnloadInterval(_settings->value("unload_interval", 30).toInt());
@@ -6663,12 +7288,13 @@ void MapView::onSettingsSave()
 
   auto app_config = Noggit::Application::NoggitApplication::instance()->getConfiguration();
   app_config->modern_features = _settings->value("modern_features", false).toBool();
+  _wmo_terrain_cut.set(_settings->value("wmo_terrain_cut", app_config->modern_features).toBool());
   ModernLightTables::instance().invalidate();
 
   bool const new_discord_enabled = _settings->value("integrations/discord_rich_presence", false).toBool();
   std::string const new_discord_app_id = _settings->value("integrations/discord_app_id", "959654402141085748").toString().toStdString();
   std::string const new_discord_large_key = _settings->value("integrations/discord_large_image_key", "").toString().toStdString();
-  std::string const new_discord_large_text = _settings->value("integrations/discord_large_image_text", "Noggit Yellow").toString().toStdString();
+  std::string const new_discord_large_text = _settings->value("integrations/discord_large_image_text", Noggit::Branding::product_name).toString().toStdString();
 
   if (new_discord_enabled != _discord_rich_presence_enabled
    || new_discord_app_id != _discord_rich_presence_app_id
@@ -6700,6 +7326,30 @@ void MapView::onSettingsSave()
 void MapView::setCameraDirty()
 {
   _camera_moved_since_last_draw = true;
+}
+
+void MapView::restoreAfterOffscreenRender()
+{
+  OpenGL::context::scoped_setter const _(::gl, context());
+  makeCurrent();
+  GLuint const fbo = defaultFramebufferObject();
+  gl.bindFramebuffer(GL_FRAMEBUFFER, fbo);
+  gl.bindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+  gl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+  qreal const dpr = devicePixelRatioF();
+  gl.viewport(0, 0
+             , std::max(1, static_cast<int>(width() * dpr))
+             , std::max(1, static_cast<int>(height() * dpr)));
+  gl.colorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  gl.depthMask(GL_TRUE);
+  gl.enable(GL_DEPTH_TEST);
+  gl.depthFunc(GL_LEQUAL);
+  gl.disable(GL_SCISSOR_TEST);
+}
+
+void MapView::invalidateEnterTileCache()
+{
+  _last_enter_tile_index.reset();
 }
 
 [[nodiscard]]
@@ -6795,4 +7445,34 @@ void MapView::ensureMapCheckoutWindow()
   _map_checkout_window->show();
   _map_checkout_window->raise();
   _map_checkout_window->activateWindow();
+}
+
+void MapView::ensureMapBackupWindow()
+{
+  if (!_map_backup_window)
+  {
+    _map_backup_window = new Noggit::Ui::MapBackupWindow(this, _main_window);
+  }
+
+  _map_backup_window->show();
+  _map_backup_window->raise();
+  _map_backup_window->activateWindow();
+}
+
+void MapView::openImportMapWindow()
+{
+  if (!_import_map_window)
+  {
+    _import_map_window = new Noggit::Ui::ImportMapWindow(this, _main_window);
+  }
+
+  _import_map_window->show();
+  _import_map_window->raise();
+  _import_map_window->activateWindow();
+  QTimer::singleShot(0, this, [this]() {
+    if (_import_map_window)
+    {
+      _import_map_window->promptForImage();
+    }
+  });
 }

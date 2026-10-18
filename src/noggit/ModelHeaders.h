@@ -116,17 +116,19 @@ struct ModelAnimation {
 
   float moveSpeed;
 
-  uint32_t loopType;
+  //! wowlib M2Sequence::flags (misnamed historically as loopType).
   uint32_t flags;
-  uint32_t uid;
-  uint32_t d2;
-  uint32_t playSpeed; // note: this can't be play speed because it's 0 for some models
+  //! Packed frequency (low i16) + padding (high u16) on disk.
+  uint32_t frequency_pad;
+  uint32_t replay_min;
+  uint32_t replay_max;
+  uint32_t blend_time; // WoD+: blend_time_in/out as two u16
 
   glm::vec3 boxA, boxB;
   float rad;
 
-  int16_t NextAnimation;
-  int16_t Index;
+  int16_t variation_next; //!< Next variation index, -1 if none.
+  int16_t alias_next;     //!< Alias target when flags & 0x40.
 };
 
 struct AnimationBlock {
@@ -219,8 +221,8 @@ struct ModelRenderFlags {
     uint16_t unlit : 1;
     uint16_t unfogged : 1;
     uint16_t two_sided : 1;
-    uint16_t billboard : 1; // depthTest
-    uint16_t z_buffered : 1; // depthWrite
+    uint16_t billboard : 1; // wowlib MaterialFlags::DepthTest (0x8)
+    uint16_t z_buffered : 1; // wowlib MaterialFlags::DepthWrite (0x10)
     uint16_t unused : 11;
   }flags;
   uint16_t blend;
@@ -266,62 +268,120 @@ struct ModelCameraDef {
   AnimationBlock rot;
 };
 
+//! wowlib FBlock tail of M2Particle (WotLK+). Packed size 196.
 struct ModelParticleParams {
-  FakeAnimationBlock colors;   // (short, vec3f)  This one points to 3 floats defining red, green and blue.
-  FakeAnimationBlock opacity;      // (short, short)    Looks like opacity (short), Most likely they all have 3 timestamps for {start, middle, end}.
-  FakeAnimationBlock sizes;     // (short, vec2f)  It carries two floats per key. (x and y scale)
-  int32_t d[2];
-  FakeAnimationBlock Intensity;   // Some kind of intensity values seen: 0,16,17,32(if set to different it will have high intensity) (short, short)
-  FakeAnimationBlock unk2;     // (short, short)
-  float unk[3];
-  float scales[3];
-  float slowdown;
-  float unknown1[2];
-  float rotation;        //Sprite Rotation
-  float unknown2[2];
-  float Rot1[3];          //Model Rotation 1
-  float Rot2[3];          //Model Rotation 2
-  float Trans[3];        //Model Translation
-  float f2[4];
-  int32_t nUnknownReference;
-  int32_t ofsUnknownReferenc;
+  FakeAnimationBlock color_track;   // FBlock<C3Vector>
+  FakeAnimationBlock alpha_track;   // FBlock<fixed16>
+  FakeAnimationBlock scale_track;   // FBlock<C2Vector>
+  glm::vec2 scale_vary;
+  FakeAnimationBlock head_uv_anim;  // FBlock<uint16>
+  FakeAnimationBlock tail_uv_anim;
+  float tail_length;
+  float twinkle_speed;
+  float twinkle_percent;
+  glm::vec2 twinkle_scale;          // CRange min/max
+  float inherit_velocity_scale;
+  float drag;
+  float base_spin;
+  float base_spin_variation;
+  float spin_speed;
+  float spin_speed_variation;
+  glm::vec3 tumble_min;
+  glm::vec3 tumble_max;
+  glm::vec3 wind_vector;
+  float wind_time;
+  float follow_speed1;
+  float follow_scale1;
+  float follow_speed2;
+  float follow_scale2;
+  uint32_t nSplinePoints;
+  uint32_t ofsSplinePoints;
 };
 
-#define  MODELPARTICLE_DONOTTRAIL      0x10
-#define  MODELPARTICLE_DONOTBILLBOARD  0x1000
+//! wowdev M2 particle flags (not the old Noggit 0x1000 "do not billboard" name).
+enum ModelParticleFlags : uint32_t
+{
+  MODELPARTICLE_SHADED = 0x1,
+  MODELPARTICLE_SORT = 0x2,
+  MODELPARTICLE_VELOCITY_ORIENT = 0x4,
+  MODELPARTICLE_UNFOGGED = 0x8,
+  MODELPARTICLE_WORLDSPACE = 0x10,
+  MODELPARTICLE_INHERIT_BONE_SCALE = 0x20,
+  MODELPARTICLE_HEMISPHERE_UP = 0x100,
+  MODELPARTICLE_NEGATE_SPIN_RANDOM = 0x200,
+  MODELPARTICLE_CLAMP_TAIL_TO_AGE = 0x400,
+  MODELPARTICLE_XYQUAD = 0x1000,
+  MODELPARTICLE_FOLLOW_POSITION = 0x4000,
+  MODELPARTICLE_SQUIRT = 0x8000,
+  MODELPARTICLE_CHOOSE_RANDOM_TEXTURE = 0x10000,
+  MODELPARTICLE_HEAD_STYLE = 0x20000,
+  MODELPARTICLE_TAIL_STYLE = 0x40000,
+  MODELPARTICLE_UNSCALED_SIZE_VARIATION = 0x80000,
+  MODELPARTICLE_RAND_FLIPBOOK_START = 0x200000,
+  MODELPARTICLE_COMPRESSED_GRAVITY = 0x800000,
+  MODELPARTICLE_MULTI_TEXTURE = 0x10000000,
+  MODELPARTICLE_MULTITEX_MODX4 = 0x20000000,
+  MODELPARTICLE_MULTITEX_3COLORS = 0x40000000
+};
+
+#define  MODELPARTICLE_DONOTTRAIL      MODELPARTICLE_WORLDSPACE
+#define  MODELPARTICLE_DONOTBILLBOARD  MODELPARTICLE_XYQUAD
+
+//! wowlib M2Vec2FP69 (raw 6.9 fixed, stored as two u16; decode as signed/512).
+struct ModelParticleFp69Vec2 {
+  uint16_t x;
+  uint16_t y;
+};
+
+//! WotLK particle emitter (476 bytes). Cata+ uses 492-byte records — see ModelParticleEmitterDefCata.
 struct ModelParticleEmitterDef {
   int32_t id;
   int32_t flags;
   glm::vec3 pos; // The position. Relative to the following bone.
   int16_t bone; // The bone its attached to.
-  int16_t texture; // And the texture that is used.
+  int16_t texture; // Texture table index; Cata MultiTexture packs 3x5-bit ids.
   int32_t nModelFileName;
   int32_t ofsModelFileName;
   int32_t nParticleFileName;
   int32_t ofsParticleFileName;
   int8_t blend;
-  int8_t EmitterType;
+  int8_t EmitterType; // 1 plane, 2 sphere, 3 spline, 4 bone
   int16_t ParticleColor;
+  //! Pre-Cata: particleType. Cata+: multiTexScale[0] as 2.5 fixed i8.
   int8_t ParticleType;
+  //! Pre-Cata: 0 head, 1 tail, 2 both. Cata+: multiTexScale[1].
   int8_t HeadorTail;
-  int16_t TextureTileRotation;
-  int16_t cols;
-  int16_t rows;
-  AnimationBlock EmissionSpeed; // All of the following blocks should be floats.
-  AnimationBlock SpeedVariation; // Variation in the flying-speed. (range: 0 to 1)
-  AnimationBlock VerticalRange; // Drifting away vertically. (range: 0 to pi)
-  AnimationBlock HorizontalRange; // They can do it horizontally too! (range: 0 to 2*pi)
-  AnimationBlock Gravity; // Fall down, apple!
-  AnimationBlock Lifespan; // Everyone has to die.
-  int32_t unknown;
-  AnimationBlock EmissionRate; // Stread your particles, emitter.
-  int32_t unknown2;
-  AnimationBlock EmissionAreaLength; // Well, you can do that in this area.
-  AnimationBlock EmissionAreaWidth;
-  AnimationBlock Gravity2; // A second gravity? Its strong.
+  int16_t priority_plane;
+  //! wowlib M2Particle (every version variant): rows precede columns. Reading them the
+  //! other way round tiles a non-square flipbook sheet along the wrong axis.
+  uint16_t rows;
+  uint16_t cols;
+  AnimationBlock EmissionSpeed;
+  AnimationBlock SpeedVariation;
+  AnimationBlock VerticalRange;
+  AnimationBlock HorizontalRange;
+  AnimationBlock Gravity;
+  AnimationBlock Lifespan;
+  float lifespanVariation;
+  AnimationBlock EmissionRate;
+  float emissionRateVariation;
+  AnimationBlock EmissionAreaWidth;  // plane width / sphere max radius
+  AnimationBlock EmissionAreaLength; // plane length / sphere min radius
+  AnimationBlock zSource;
   ModelParticleParams p;
   AnimationBlock en;
 };
+
+//! Cata+ multi-texture particle (492 bytes = 476 + 16 trailing scroll params).
+struct ModelParticleEmitterDefCata {
+  ModelParticleEmitterDef base;
+  ModelParticleFp69Vec2 multi_tex_scroll_mid[2];
+  ModelParticleFp69Vec2 multi_tex_scroll_range[2];
+};
+static_assert(sizeof(ModelParticleParams) == 196, "wowlib M2Particle FBlock tail size");
+static_assert(sizeof(ModelParticleEmitterDef) == 476, "WotLK particle emitter size");
+static_assert(sizeof(ModelParticleEmitterDefCata) == 492, "Cata+ particle emitter size");
+static_assert(sizeof(ModelAnimation) == 64, "WotLK+ M2Sequence size");
 
 
 struct ModelRibbonEmitterDef {
@@ -372,6 +432,7 @@ struct ModelBoneDef {
   AnimationBlock scaling;
   glm::vec3 pivot;
 };
+static_assert(sizeof(ModelBoneDef) == 88, "TBC+ M2CompBone size");
 
 struct ModelBoundTriangle {
   uint16_t index[3];

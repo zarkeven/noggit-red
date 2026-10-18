@@ -9,6 +9,11 @@
 
 #include <map>
 
+namespace OpenGL
+{
+  struct program;
+}
+
 namespace OpenGL::Scoped
 {
   struct use_program;
@@ -56,10 +61,14 @@ namespace Noggit::Rendering
         , math::frustum const& frustum
         , const float& cull_distance
         , int animtime
+        , int time
         , bool draw_particles
         , glm::vec3 aabb_min
         , glm::vec3 aabb_max
         , std::map<int, std::pair<glm::vec3, glm::vec3>> const& group_extents
+        , OpenGL::program* particles_program = nullptr
+        , OpenGL::program* ribbons_program = nullptr
+        , glm::mat4x4 const* mvp = nullptr
     ) const;
 
   private:

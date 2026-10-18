@@ -352,7 +352,7 @@
                           <double>100.000000000000000</double>
                          </property>
                          <property name="value">
-                          <double>2000.000000000000000</double>
+                          <double>10000.000000000000000</double>
                          </property>
                         </widget>
                        </item>
@@ -1071,7 +1071,7 @@
                <item row="3" column="1">
                 <widget class="QLineEdit" name="_discord_large_image_text_field">
                  <property name="placeholderText">
-                  <string>Noggit Yellow</string>
+                  <string>Noggit Slop</string>
                  </property>
                 </widget>
                </item>
@@ -1262,6 +1262,38 @@
                   </widget>
                  </item>
                 </layout>
+               </item>
+               <item row="1" column="0">
+                <widget class="QLabel" name="label_ingame_live_preview_idle">
+                 <property name="text">
+                  <string>Semi-live save delay (sec)</string>
+                 </property>
+                 <property name="toolTip">
+                  <string>After you pause editing, wait this long then write dirty ADTs so MapUpconverter convertOnSave can update the game. Enable from Editor → Semi-live in-game preview. Does not hook Wow.exe.</string>
+                 </property>
+                </widget>
+               </item>
+               <item row="1" column="1">
+                <widget class="QDoubleSpinBox" name="_ingame_live_preview_idle_sec">
+                 <property name="decimals">
+                  <number>1</number>
+                 </property>
+                 <property name="minimum">
+                  <double>0.5</double>
+                 </property>
+                 <property name="maximum">
+                  <double>15.0</double>
+                 </property>
+                 <property name="singleStep">
+                  <double>0.5</double>
+                 </property>
+                 <property name="value">
+                  <double>2.0</double>
+                 </property>
+                 <property name="toolTip">
+                  <string>Idle delay before auto-saving dirty tiles for MapUpconverter convertOnSave.</string>
+                 </property>
+                </widget>
                </item>
               </layout>
              </item>

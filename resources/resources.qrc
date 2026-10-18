@@ -27,6 +27,8 @@
     <qresource prefix="/shader">
       <file alias="m2_vs">../src/noggit/rendering/glsl/m2_vert.glsl</file>
       <file alias="m2_fs">../src/noggit/rendering/glsl/m2_frag.glsl</file>
+      <file alias="m2_projected_decal_vs">../src/noggit/rendering/glsl/m2_projected_decal_vert.glsl</file>
+      <file alias="m2_projected_decal_fs">../src/noggit/rendering/glsl/m2_projected_decal_frag.glsl</file>
       <file alias="m2_box_vs">../src/noggit/rendering/glsl/m2_box_vert.glsl</file>
       <file alias="m2_box_fs">../src/noggit/rendering/glsl/m2_box_frag.glsl</file>
       <file alias="particle_vs">../src/noggit/rendering/glsl/particle_vert.glsl</file>
@@ -48,6 +50,8 @@
       <file alias="cursor_fs">../src/noggit/rendering/glsl/cursor_frag.glsl</file>
       <file alias="horizon_vs">../src/noggit/rendering/glsl/horizon_vert.glsl</file>
       <file alias="horizon_fs">../src/noggit/rendering/glsl/horizon_frag.glsl</file>
+      <file alias="lod_adt_vs">../src/noggit/rendering/glsl/lod_adt_vert.glsl</file>
+      <file alias="lod_adt_fs">../src/noggit/rendering/glsl/lod_adt_frag.glsl</file>
       <file alias="occluder_vs">../src/noggit/rendering/glsl/occluder_vert.glsl</file>
       <file alias="occluder_fs">../src/noggit/rendering/glsl/occluder_frag.glsl</file>
       <file alias="wire_box_vs">../src/noggit/rendering/glsl/wire_box_vert.glsl</file>
@@ -56,6 +60,8 @@
       <file alias="grid_fs">../src/noggit/rendering/glsl/grid_frag.glsl</file>
       <file alias="sphere_vs">../src/noggit/rendering/glsl/sphere_vert.glsl</file>
       <file alias="sphere_fs">../src/noggit/rendering/glsl/sphere_frag.glsl</file>
+      <file alias="point_light_sphere_instanced_vs">../src/noggit/rendering/glsl/point_light_sphere_instanced_vert.glsl</file>
+      <file alias="point_light_sphere_instanced_fs">../src/noggit/rendering/glsl/point_light_sphere_instanced_frag.glsl</file>
       <file alias="square_vs">../src/noggit/rendering/glsl/square_vert.glsl</file>
       <file alias="square_fs">../src/noggit/rendering/glsl/square_frag.glsl</file>
       <file alias="sea_level_clip_vs">../src/noggit/rendering/glsl/sea_level_clip_vert.glsl</file>

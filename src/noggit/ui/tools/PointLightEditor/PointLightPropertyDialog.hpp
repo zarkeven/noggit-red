@@ -41,13 +41,14 @@ namespace Noggit::Ui::Tools
                             , std::optional<std::size_t> light_index
                             , QWidget* parent = nullptr);
 
-  signals:
-    void dialogClosed();
+    //! Rebind to another world light and refresh widgets. Returns false if the index is stale.
+    bool bindToLight(std::size_t light_index);
 
   private:
     void buildUi();
     void loadFromWorkingCopy();
     void applyFieldsFromUi();
+    void pullLiveTransformIntoWorking();
     void applyWorkingCopyToWorld();
     void deleteCurrentLight();
     void syncSpotControlsVisibility();
@@ -59,6 +60,7 @@ namespace Noggit::Ui::Tools
     [[nodiscard]] int customFlickerComboIndex() const;
     void touchUndo();
     void onColorChanged(QColor const& color);
+    void refreshCookiePreview();
 
     void closeEvent(QCloseEvent* event) override;
 
@@ -85,5 +87,6 @@ namespace Noggit::Ui::Tools
     QLabel* _flicker_source_lbl = nullptr;
     QWidget* _spot_panel = nullptr;
     QLabel* _cookie_preview_lbl = nullptr;
+    QLabel* _cookie_path_lbl = nullptr;
   };
 }

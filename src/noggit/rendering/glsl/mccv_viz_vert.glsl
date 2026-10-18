@@ -18,7 +18,7 @@ void main()
 {
   vec4 clip = projection * model_view * vec4(instance_pos.xyz, 1.0);
 
-  vec2 ndc_offset = quad_corner * point_size_ndc;
+  vec2 ndc_offset = quad_corner * point_size_ndc * max(instance_pos.w, 1.0);
   ndc_offset.x /= max(aspect, 1e-4);
 
   // Offset in clip space so size survives the perspective divide.

@@ -14,6 +14,18 @@
 
 constexpr int DAY_DURATION = 2880; // Time Values from 0 to 2880 where each number represents a half minute from midnight to midnight
 
+// Map editor clock (half-minutes) onto skybox animation 0. Only for LightSkybox
+// FULL_DAY (0x1). Looping skyboxes must use World::animtime or a short clip is
+// stretched across 24h and looks frozen while Time is paused.
+inline int skybox_animtime_from_tod(int world_time, unsigned int anim_length)
+{
+  int const tod = ((world_time % DAY_DURATION) + DAY_DURATION) % DAY_DURATION;
+  float const day_fraction = static_cast<float>(tod) / static_cast<float>(DAY_DURATION);
+  if (anim_length > 1u)
+    return static_cast<int>(day_fraction * static_cast<float>(anim_length));
+  return static_cast<int>(day_fraction * 86400000.f);
+}
+
 // 3.3.5 only
 enum SkyColorNames
 {
@@ -66,12 +78,22 @@ enum SkyModelSkyBoxFlags
 {
   LIGHT_SKYBOX_FULL_DAY = 0x1, // Full day Skybox: animation syncs with time of day (uses animation 0, time of day is just in percentage).
   LIGHT_SKYBOX_COMBINE = 0x2, // Combine Procedural And Skybox : render stars, sun and moons and clouds as well
-  /*  
-  0x04	Procedural Fog Color Blend
-  0x08	Force Sun-shafts
-  0x10	Disable use Sun Fog Color
-  */
+  LIGHT_SKYBOX_PROCEDURAL_FOG_BLEND = 0x4,
+  LIGHT_SKYBOX_FORCE_SUN_SHAFTS = 0x8,
+  LIGHT_SKYBOX_DISABLE_SUN_FOG = 0x10, // Disable use Sun Fog Color
 };
+
+inline int skybox_playback_animtime(int world_animtime, int world_time, unsigned int anim_length, int skybox_flags)
+{
+  if (skybox_flags & LIGHT_SKYBOX_FULL_DAY)
+    return skybox_animtime_from_tod(world_time, anim_length);
+  return world_animtime;
+}
+
+namespace OpenGL
+{
+  struct program;
+}
 
 struct OutdoorLightStats
 {
@@ -96,14 +118,14 @@ struct ZoneLight
 {
   unsigned int id = 0;
   std::string name;
-  // unsigned int mapId = 0; // map.dbc
+  unsigned int mapId = 0; // map.dbc
   unsigned int lightId = 0; // light.dbc reference
 
   std::vector< glm::vec2> points;
 
-  // added in 8.2
-  // float zMin = -64000.0f;
-  // float zMin = 64000.0f;
+  // added in 8.2: the zone only applies between these heights
+  float zMin = -64000.0f;
+  float zMax = 64000.0f;
 
   std::array<glm::vec2, 2> _extents; // 2d square corners for fast bounds check before precise polygon intersection check
   // math::aabb_2d extents;
@@ -265,6 +287,47 @@ private:
   void apply_light_data_fog(LightDataKeyframe const& kf);
   void blend_light_data_fog(LightDataKeyframe const& kf, float weight, float weight_remain);
 
+  //! Snapshot of blended outdoor atmosphere (fog + colors + water alphas).
+  struct AtmosState
+  {
+    std::array<glm::vec3, NUM_SkyColorNames> color_set{};
+    float river_shallow_alpha = 0.5f;
+    float river_deep_alpha = 1.0f;
+    float ocean_shallow_alpha = 0.75f;
+    float ocean_deep_alpha = 1.0f;
+    float glow = 0.5f;
+    float fog_distance = 6500.0f;
+    float fog_multiplier = 0.1f;
+    float light_fog_scaler = 0.1f;
+    bool has_distance_fog = true;
+    float celestial_glow = 1.0f;
+    float cloud_density = 1.0f;
+    float unknown_float_param4 = 1.0f;
+    float unknown_float_param5 = 1.0f;
+    float fog_density = 0.f;
+    glm::vec3 end_fog_color{0.f};
+    float end_fog_color_distance = 0.f;
+    glm::vec3 sun_fog_color{0.f};
+    float sun_fog_strength = 1.f;
+    bool disable_sun_fog = false;
+    glm::vec3 fog_height_color{0.f};
+    float fog_height = 0.f;
+    float fog_height_scaler = 0.f;
+    float fog_height_density = 0.f;
+    float fog_z_scalar = 0.f;
+    float main_fog_start = 0.f;
+    float main_fog_end = 0.f;
+    float fog_start_offset = 0.f;
+    float fog_height_coeff[4]{};
+    float main_fog_coeff[4]{};
+    float fog_rate = 1.5f;
+  };
+
+  void apply_atmos_state(AtmosState const& s);
+  void capture_atmos_state(AtmosState& out) const;
+  static void mix_atmos_state(AtmosState& io, AtmosState const& target, float t);
+  static bool atmos_state_near(AtmosState const& a, AtmosState const& b);
+
   int numSkies = 0;
   int cs = -1;
   ModelInstance stars;
@@ -272,6 +335,16 @@ private:
   bool _force_update = true;
   int _last_time = -1;
   glm::vec3 _last_pos;
+  float _last_animtime_ms = -1.f;
+  float _last_recalc_animtime_ms = -1.f;
+  bool _atmos_initialized = false;
+  bool _atmos_blending = false;
+  AtmosState _atmos_target{};
+  AtmosState _atmos_from{};
+  int _closest_light_id = -1;
+  float _atmos_blend_elapsed = 0.f;
+  float _atmos_blend_duration = 3.f;
+  float _camera_speed_yds = 0.f;
 
   // active render settings after blending between active lights
   // Look at Sky for individual light settings
@@ -288,6 +361,10 @@ private:
   // float params
   float _fog_distance = 6500.0f;
   float _fog_multiplier = 0.1f;
+  //! LightData FogScaler, clamped. FogEnd==0 still ramps to the far clip.
+  float _light_fog_scaler = 0.1f;
+  //! Classic distance fog is always on for modern lights (FogEnd==0 uses a clip-sized end).
+  bool _has_distance_fog = true;
   float _celestial_glow = 1.0f;
   float _cloud_density = 1.0f;
   float _unknown_float_param4 = 1.0f;
@@ -296,10 +373,17 @@ private:
   float _fog_density = 0.f;
   glm::vec3 _end_fog_color{0.f};
   float _end_fog_color_distance = 0.f;
+  glm::vec3 _sun_fog_color{0.f};
+  float _sun_fog_strength = 1.f;
+  bool _disable_sun_fog = false;
   glm::vec3 _fog_height_color{0.f};
   float _fog_height = 0.f;
   float _fog_height_scaler = 0.f;
   float _fog_height_density = 0.f;
+  float _fog_z_scalar = 0.f;
+  float _main_fog_start = 0.f;
+  float _main_fog_end = 0.f;
+  float _fog_start_offset = 0.f;
   float _fog_height_coeff[4]{};
   float _main_fog_coeff[4]{};
 
@@ -329,7 +413,10 @@ public:
   Sky* findClosestSkyByDistance(glm::vec3 pos);
 
   void setCurrentParam(int param_id);
-  bool update_sky_colors(glm::vec3 pos, int time, bool global_only);
+  //! \param animtime_ms World::animtime (milliseconds) for temporal fog/light easing.
+  bool update_sky_colors(glm::vec3 pos, int time, bool global_only, float animtime_ms = 0.f);
+  //! Diagnostic: log the resolved fog state for this recalc.
+  void dump_fog_state(int time, glm::vec3 const& pos) const;
 
   bool draw ( glm::mat4x4 const& model_view
             , glm::mat4x4 const& projection
@@ -342,6 +429,9 @@ public:
             /*, bool draw_particles*/
             , bool draw_skybox
             , OutdoorLightStats const& light_stats
+            , bool draw_fog = true
+            , OpenGL::program* particles_program = nullptr
+            , OpenGL::program* ribbons_program = nullptr
             );
 
   void drawLightingSpheres (glm::mat4x4 const& model_view
@@ -367,25 +457,36 @@ public:
   float ocean_shallow_alpha() const;
   float ocean_deep_alpha() const;
 
-  float fog_distance_end() const;;
-  float fog_distance_start() const;;
-  float fog_distance_multiplier() const;;
+  float fog_distance_end() const;
+  float fog_distance_start() const;
+  float fog_distance_multiplier() const;
+  bool has_distance_fog() const;
+  //! FogStart/FogEnd written to the lighting UBO from LightData FogEnd/FogScaler.
+  //! FogEnd==0 still uses the camera far clip (wowdev CalcColors).
+  void shading_fog_range(bool draw_fog, float view_distance, float& start, float& end) const;
+  float light_fog_scaler() const;
 
-  float celestial_glow() const;;
-  float cloud_density() const;;
-  float unknown_float_param4() const;;
-  float unknown_float_param5() const;;
+  float celestial_glow() const;
+  float cloud_density() const;
+  float unknown_float_param4() const;
+  float unknown_float_param5() const;
 
-  float glow() const;;
+  float glow() const;
 
   float fogRate() const;
+  glm::vec3 atmosphere_fog_color() const;
+  float atmosphere_sky_amount() const;
   float fog_density() const;
   glm::vec3 end_fog_color() const;
   float end_fog_color_distance() const;
+  glm::vec3 sun_fog_color() const;
+  float sun_fog_strength() const;
+  bool sun_fog_enabled() const;
   glm::vec3 fog_height_color() const;
   float fog_height() const;
   float fog_height_scaler() const;
   float fog_height_density() const;
+  float fog_z_scalar() const;
   std::array<float, 4> fog_height_coeff() const;
   std::array<float, 4> main_fog_coeff() const;
 
