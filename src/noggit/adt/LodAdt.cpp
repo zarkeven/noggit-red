@@ -586,6 +586,7 @@ namespace
     auto const bytes = lod.serialize();
     std::string const path = lod_adt_archive_path(
       map_basename, static_cast<int>(tile->index.x), static_cast<int>(tile->index.z));
-    Noggit::Adt::write_overlay_file(path, bytes.data(), bytes.size(), client_data, verbose);
+    // _lod is derived data; a failed write is logged and does not fail the tile save.
+    (void)Noggit::Adt::write_overlay_file(path, bytes.data(), bytes.size(), client_data, verbose);
   }
 }

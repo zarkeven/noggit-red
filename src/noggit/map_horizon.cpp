@@ -506,27 +506,18 @@ void map_horizon::save_wdl(World* world, bool regenerate)
             TileIndex index(x, y);
 
             bool has_tile = world->mapIndex.hasTile(index);
-            // write offset in MAOF entry
-            *(wdlFile.GetPointer<uint>(curPos)) = has_tile ? mareoffset : 0;
+            Noggit::map_horizon_tile* horizon_tile = nullptr;
 
             if (has_tile)
             {
-                // MARE Header
-                //  {
-                wdlFile.Extend(8);
-                SetChunkHeader(wdlFile, mareoffset, 'MARE', (2 * (17 * 17)) + (2 * (16 * 16))); // outer heights+inner heights
-                mareoffset += 8;
-
                 // this might be invalid if map had no WDL
-                Noggit::map_horizon_tile* horizon_tile = get_horizon_tile(y, x);
+                horizon_tile = get_horizon_tile(y, x);
 
                 // laod tile and extract WDL data
                 if (!horizon_tile || regenerate)
                 {
                     bool unload = !world->mapIndex.tileLoaded(index) && !world->mapIndex.tileAwaitingLoading(index);
                     MapTile* mTile = world->mapIndex.loadTile(index, false, false, false);
-
-                    auto nloadedtiles = world->mapIndex.getNLoadedTiles();
 
                     if (mTile)
                     {
@@ -540,9 +531,21 @@ void map_horizon::save_wdl(World* world, bool regenerate)
                 }
                 if (!horizon_tile)
                 {
+                    // No MARE for this tile: offset stays 0 instead of pointing at a missing chunk.
                     LogError << "Failed to generate WDL data for tile " << x << "," << y << std::endl;
-                    continue;
                 }
+            }
+
+            // write offset in MAOF entry
+            *(wdlFile.GetPointer<uint>(curPos)) = horizon_tile ? mareoffset : 0;
+
+            if (horizon_tile)
+            {
+                // MARE Header
+                //  {
+                wdlFile.Extend(8);
+                SetChunkHeader(wdlFile, mareoffset, 'MARE', (2 * (17 * 17)) + (2 * (16 * 16))); // outer heights+inner heights
+                mareoffset += 8;
 
                 wdlFile.Insert(mareoffset, sizeof(Noggit::map_horizon_tile::height_17), reinterpret_cast<char*>(&horizon_tile->height_17));
                 mareoffset += sizeof(Noggit::map_horizon_tile::height_17);

@@ -34,7 +34,7 @@ class World;
 
 namespace Noggit::Adt
 {
-  void save_split_tile(MapTile* tile, World* world, bool save_using_mclq_liquids, bool quiet);
+  bool save_split_tile(MapTile* tile, World* world, bool save_using_mclq_liquids, bool quiet);
 }
 
 
@@ -44,7 +44,7 @@ class MapTile : public AsyncObject
   friend class Noggit::Rendering::FlightBoundsRender;
   friend class MapChunk;
   friend class TextureSet;
-  friend void Noggit::Adt::save_split_tile(MapTile*, World*, bool, bool);
+  friend bool Noggit::Adt::save_split_tile(MapTile*, World*, bool, bool);
 
 public:
 	MapTile( int x0
@@ -111,11 +111,12 @@ public:
   void getVertexInternal(float x, float z, glm::vec3* v);
 
 	void CropWater();
-  void saveTile(World* world);
-  void saveTile(World* world, bool save_using_mclq_liquids, bool quiet);
+  //! Returns true only when the tile was actually written (false if blocked by checkout or a write failed).
+  bool saveTile(World* world);
+  bool saveTile(World* world, bool save_using_mclq_liquids, bool quiet);
 
 private:
-  void save(World* world, bool save_using_mclq_liquids, bool quiet);
+  bool save(World* world, bool save_using_mclq_liquids, bool quiet);
 
 public:
 

@@ -28,7 +28,8 @@ namespace Noggit::Adt
   [[nodiscard]] std::string split_adt_path(std::string const& root_adt_path, char const* suffix);
 
   //! Write overlay bytes without ClientFile copies or stdout chatter.
-  void write_overlay_file ( std::string const& archive_path
+  //! Writes to a temp file then replaces the target; returns false (target untouched) on failure.
+  [[nodiscard]] bool write_overlay_file ( std::string const& archive_path
                           , char const* bytes
                           , std::size_t size
                           , BlizzardArchive::ClientData* client_data

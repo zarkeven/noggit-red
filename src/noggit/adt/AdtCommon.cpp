@@ -22,21 +22,21 @@ namespace Noggit::Adt
     return root_adt_path.substr(0, dot) + suffix + root_adt_path.substr(dot);
   }
 
-  void write_overlay_file ( std::string const& archive_path
+  bool write_overlay_file ( std::string const& archive_path
                           , char const* bytes
                           , std::size_t size
                           , BlizzardArchive::ClientData* client_data
                           , bool verbose)
   {
     if (!client_data || !bytes)
-      return;
+      return false;
 
     BlizzardArchive::Listfile::FileKey const key (archive_path);
     std::filesystem::path const disk (client_data->getDiskPath (key));
     if (disk.empty())
     {
       LogError << "Cannot resolve overlay path for \"" << archive_path << "\"." << std::endl;
-      return;
+      return false;
     }
 
     if (verbose)
@@ -50,16 +50,37 @@ namespace Noggit::Adt
                 << "\" failed: " << ec << ". Saving is highly likely to fail." << std::endl;
     }
 
-    std::ofstream output (disk.string(), std::ios_base::binary | std::ios_base::out);
-    if (!output.is_open())
+    // Write next to the target and swap in, so a failed/partial write never truncates the old file.
+    std::filesystem::path tmp = disk;
+    tmp += ".noggit_tmp";
     {
-      if (verbose)
-        std::cout << "Error saving file to: " << disk << std::endl;
-      LogError << "Failed to write overlay file \"" << disk.string() << "\"." << std::endl;
-      return;
+      std::ofstream output (tmp.string(), std::ios_base::binary | std::ios_base::out | std::ios_base::trunc);
+      if (!output.is_open())
+      {
+        if (verbose)
+          std::cout << "Error saving file to: " << disk << std::endl;
+        LogError << "Failed to write overlay file \"" << disk.string() << "\"." << std::endl;
+        return false;
+      }
+
+      output.write (bytes, static_cast<std::streamsize> (size));
+      output.close();
+      if (!output)
+      {
+        LogError << "Failed to write overlay file \"" << disk.string() << "\" (disk full?)." << std::endl;
+        std::filesystem::remove (tmp, ec);
+        return false;
+      }
     }
 
-    output.write (bytes, static_cast<std::streamsize> (size));
+    std::filesystem::rename (tmp, disk, ec);
+    if (ec)
+    {
+      LogError << "Failed to replace overlay file \"" << disk.string() << "\": " << ec.message() << std::endl;
+      std::filesystem::remove (tmp, ec);
+      return false;
+    }
+    return true;
   }
 
   std::uint32_t collapse_holes_8x8_to_4x4(std::uint64_t holes_8x8)

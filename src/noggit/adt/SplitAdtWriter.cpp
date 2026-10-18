@@ -41,14 +41,18 @@ namespace noggit_split_adt_detail
     int filenamePosition = 0;
   };
 
-  void write_adt_file (std::string const& path
-                      , util::sExtendableArray& data
-                      , int size
-                      , BlizzardArchive::ClientData* client_data
-                      , bool verbose)
+  struct PendingFile
   {
-    auto buf = data.take_up_to (static_cast<std::size_t> (size));
-    Noggit::Adt::write_overlay_file (path, buf.data(), buf.size(), client_data, verbose);
+    std::string path;
+    std::vector<char> bytes;
+  };
+
+  void stage_adt_file (std::vector<PendingFile>& pending
+                      , std::string const& path
+                      , util::sExtendableArray& data
+                      , int size)
+  {
+    pending.push_back ({path, data.take_up_to (static_cast<std::size_t> (size))});
   }
 
   void preserve_split_sibling (BlizzardArchive::ClientData* client_data, std::string const& path)
@@ -135,20 +139,22 @@ namespace noggit_split_adt_detail
 
 namespace Noggit::Adt
 {
-  void save_split_tile (MapTile* tile, World* world, bool /*save_using_mclq_liquids*/, bool quiet)
+  bool save_split_tile (MapTile* tile, World* world, bool /*save_using_mclq_liquids*/, bool quiet)
   {
     using namespace noggit_split_adt_detail;
     if (!tile || !world)
     {
-      return;
+      return false;
     }
 
     auto* client_data = Noggit::Application::NoggitApplication::instance()->clientData();
     if (!client_data)
     {
       LogError << "Cannot save split ADT: no client data." << std::endl;
-      return;
+      return false;
     }
+
+    std::vector<PendingFile> pending;
 
     std::string const root_path = tile->_file_key.filepath();
     if (!quiet)
@@ -313,7 +319,7 @@ namespace Noggit::Adt
         pos += 12;
       }
 
-      write_adt_file (root_path, file, pos, client_data, !quiet);
+      stage_adt_file (pending, root_path, file, pos);
     }
 
     // --- {stem}_tex0.adt ---
@@ -416,7 +422,7 @@ namespace Noggit::Adt
         pos += 8 + mtxp_size;
       }
 
-      write_adt_file (split_adt_path (root_path, "_tex0"), file, pos, client_data, !quiet);
+      stage_adt_file (pending, split_adt_path (root_path, "_tex0"), file, pos);
     }
 
     // --- {stem}_obj0.adt ---
@@ -499,8 +505,8 @@ namespace Noggit::Adt
           auto found = models.find (model->model->file_key().filepath());
           if (found == models.end())
           {
-            LogError << "Split ADT save lost an M2 name while writing MDDF." << std::endl;
-            return;
+            LogError << "Split ADT save lost an M2 name while writing MDDF; tile not written." << std::endl;
+            return false;
           }
           mddf[id].nameID = found->second.nameID;
           mddf[id].uniqueID = model->uid;
@@ -531,8 +537,8 @@ namespace Noggit::Adt
           auto found = objects.find (object->wmo->file_key().filepath());
           if (found == objects.end())
           {
-            LogError << "Split ADT save lost a WMO name while writing MODF." << std::endl;
-            return;
+            LogError << "Split ADT save lost a WMO name while writing MODF; tile not written." << std::endl;
+            return false;
           }
           auto const& extents = object->getExtents();
           auto const exclusive = object->exclusive_doodad_sets();
@@ -616,7 +622,17 @@ namespace Noggit::Adt
         }
       }
 
-      write_adt_file (split_adt_path (root_path, "_obj0"), file, pos, client_data, !quiet);
+      stage_adt_file (pending, split_adt_path (root_path, "_obj0"), file, pos);
+    }
+
+    // All three built; now write them. Stop at the first failure so the caller keeps the tile dirty.
+    for (auto const& out : pending)
+    {
+      if (!Noggit::Adt::write_overlay_file (out.path, out.bytes.data(), out.bytes.size(), client_data, !quiet))
+      {
+        LogError << "Split ADT save failed writing \"" << out.path << "\"." << std::endl;
+        return false;
+      }
     }
 
     preserve_split_sibling (client_data, split_adt_path (root_path, "_obj1"));
@@ -629,5 +645,6 @@ namespace Noggit::Adt
     {
       preserve_split_sibling (client_data, split_adt_path (root_path, "_lod"));
     }
+    return true;
   }
 }

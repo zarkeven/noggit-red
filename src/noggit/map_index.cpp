@@ -904,8 +904,11 @@ void MapIndex::saveall (World* world)
   for (MapTile* tile : loaded_tiles())
   {
     world->horizon.update_horizon_tile(tile);
-    tile->saveTile(world, use_mclq, false);
-    tile->changed = false;
+    // keep the tile dirty when the write was blocked (checkout) or failed
+    if (tile->saveTile(world, use_mclq, false))
+    {
+      tile->changed = false;
+    }
   }
 
   savePointLightsToLgtWdt(basename, _world);
@@ -1360,8 +1363,10 @@ void MapIndex::saveChanged (World* world, bool save_unloaded)
           file.close();
 
           mTiles[i][j].tile->initEmptyChunks();
-          mTiles[i][j].tile->saveTile(world, use_mclq, false);
-          mTiles[i][j].tile->changed = false;
+          if (mTiles[i][j].tile->saveTile(world, use_mclq, false))
+          {
+            mTiles[i][j].tile->changed = false;
+          }
           ++_n_loaded_tiles;
         }
         else
@@ -1381,8 +1386,10 @@ void MapIndex::saveChanged (World* world, bool save_unloaded)
     if (tile->changed.load())
     {
       world->horizon.update_horizon_tile(tile);
-      tile->saveTile(world, use_mclq, false);
-      tile->changed = false;
+      if (tile->saveTile(world, use_mclq, false))
+      {
+        tile->changed = false;
+      }
     }
   }
 
@@ -1403,7 +1410,9 @@ int MapIndex::saveChangedForLivePreview(World* world)
   {
     if (!tile || !tile->changed.load())
       continue;
-    tile->saveTile(world, use_mclq, true);
+    // blocked/failed tiles stay dirty so a later Save still writes them
+    if (!tile->saveTile(world, use_mclq, true))
+      continue;
     tile->changed = false;
     ++written;
   }

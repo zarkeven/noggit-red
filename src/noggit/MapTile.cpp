@@ -997,20 +997,20 @@ void MapTile::setAdtPointLightCap(std::uint32_t cap_wow_style)
   changed = true;
 }
 
-void MapTile::saveTile(World* world)
+bool MapTile::saveTile(World* world)
 {
   QSettings settings;
   bool use_mclq = settings.value("use_mclq_liquids_export", false).toBool();
 
-  save(world, use_mclq, false);
+  return save(world, use_mclq, false);
 }
 
-void MapTile::saveTile(World* world, bool save_using_mclq_liquids, bool quiet)
+bool MapTile::saveTile(World* world, bool save_using_mclq_liquids, bool quiet)
 {
-  save(world, save_using_mclq_liquids, quiet);
+  return save(world, save_using_mclq_liquids, quiet);
 }
 
-void MapTile::save(World* world, bool save_using_mclq_liquids, bool quiet)
+bool MapTile::save(World* world, bool save_using_mclq_liquids, bool quiet)
 {
   auto& checkout_mgr = Noggit::Integrations::MapCheckoutManager::instance();
   if (!checkout_mgr.canSaveTile(index))
@@ -1019,16 +1019,18 @@ void MapTile::save(World* world, bool save_using_mclq_liquids, bool quiet)
     {
       checkout_mgr.recordBlockedSave(index, *owner);
     }
-    return;
+    return false;
   }
-
-  checkout_mgr.recordSuccessfulSave(index);
 
   auto* client_data = Noggit::Application::NoggitApplication::instance()->clientData();
   if (client_data && client_data->version() != BlizzardArchive::ClientVersion::WOTLK)
   {
-    Noggit::Adt::save_split_tile(this, world, save_using_mclq_liquids, quiet);
-    return;
+    bool const written = Noggit::Adt::save_split_tile(this, world, save_using_mclq_liquids, quiet);
+    if (written)
+    {
+      checkout_mgr.recordSuccessfulSave(index);
+    }
+    return written;
   }
 
   if (!quiet)
@@ -1282,7 +1284,7 @@ void MapTile::save(World* world, bool save_using_mclq_liquids, bool quiet)
     if (filename_to_offset_and_name == lModels.end())
     {
       LogError << "There is a problem with saving the doodads. We have a doodad that somehow changed the name during the saving function. However this got produced, you can get a reward from schlumpf by pasting him this line." << std::endl;
-      return;
+      return false;
     }
 
     lMDDF_Data[lID].nameID = filename_to_offset_and_name->second.nameID;
@@ -1316,7 +1318,7 @@ void MapTile::save(World* world, bool save_using_mclq_liquids, bool quiet)
     if (filename_to_offset_and_name == lObjects.end())
     {
       LogError << "There is a problem with saving the objects. We have an object that somehow changed the name during the saving function. However this got produced, you can get a reward from schlumpf by pasting him this line." << std::endl;
-      return;
+      return false;
     }
 
     lMODF_Data[lID].nameID = filename_to_offset_and_name->second.nameID;
@@ -1414,15 +1416,22 @@ void MapTile::save(World* world, bool save_using_mclq_liquids, bool quiet)
   }
 #endif
 
+  bool written = false;
   {
     auto* const cd = Noggit::Application::NoggitApplication::instance()->clientData();
     auto buf = lADTFile.take_up_to(static_cast<std::size_t>(lCurrentPosition));
-    Noggit::Adt::write_overlay_file(_file_key.filepath(), buf.data(), buf.size(), cd, !quiet);
+    written = Noggit::Adt::write_overlay_file(_file_key.filepath(), buf.data(), buf.size(), cd, !quiet);
   }
 
   lObjectInstances.clear();
   lModelInstances.clear();
   lModels.clear();
+
+  if (written)
+  {
+    checkout_mgr.recordSuccessfulSave(index);
+  }
+  return written;
 }
 
 

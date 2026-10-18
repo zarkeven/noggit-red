@@ -7,5 +7,7 @@ class World;
 
 namespace Noggit::Adt
 {
-  void save_split_tile(MapTile* tile, World* world, bool save_using_mclq_liquids, bool quiet = false);
+  //! Builds root/_tex0/_obj0 in memory and only writes once all three are valid.
+  //! Returns true when every file was written.
+  [[nodiscard]] bool save_split_tile(MapTile* tile, World* world, bool save_using_mclq_liquids, bool quiet = false);
 }
