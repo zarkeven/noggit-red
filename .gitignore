@@ -5,6 +5,12 @@
 !/cmake/**
 !/docs/
 !/docs/**
+!/dist/
+!/dist/**
+# liquid BLPs now resolve from CASC; keep the local 400 MB copy out of git
+/dist/noggit-definitions/xtextures/
+!/scripts/
+!/scripts/**
 !/etc/
 !/etc/**
 !/include/
@@ -28,6 +34,7 @@
 !COPYING
 !Doxyfile
 !README.md
+!RELEASE_NOTES.md
 !TO_DO.md
 !uid_fix_concept.md
 !CLAUDE.md
