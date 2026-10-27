@@ -96,7 +96,7 @@ namespace Noggit
       generate_hotkey_row({FontNoggit::ctrl, FontNoggit::s}, "\a+\a Save all changed ADT tiles", files_layout);
       generate_hotkey_row({FontNoggit::ctrl, FontNoggit::shift, FontNoggit::s}, "\a+\a+\aSave ADT tile at camera position", files_layout);
       generate_hotkey_row({FontNoggit::ctrl, FontNoggit::shift, FontNoggit::a}, "\a+\a+\aSave all loaded ADT tiles", files_layout);
-      generate_hotkey_row({}, "Editor → Semi-live in-game preview (auto-save dirty ADTs for MapUpconverter)", files_layout);
+      generate_hotkey_row({}, "File → Semi-live in-game preview (write changed ADTs as you edit for MapUpconverter)", files_layout);
       generate_hotkey_row({FontNoggit::g}, "\aSave port commands to ports.txt", files_layout);
 
       auto adjust_layout(new QFormLayout(this));

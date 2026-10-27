@@ -176,6 +176,9 @@ public:
   //! Write `{map}_lights.json` and `_lgt.wdt` immediately (used by point-light auto-save).
   bool savePointLights(World* world);
 
+  //! Re-read point/spot lights from `_lgt.wdt` on disk (e.g. after restoring a backup).
+  void reloadPointLightsFromDisk();
+
   //! True if dirty loaded ADTs or unsaved light edits need a live-preview flush.
   bool hasLivePreviewWork() const;
 
@@ -185,8 +188,9 @@ public:
 
   void saveTile(const TileIndex& tile, World*, bool save_unloaded = false);
   void saveChanged (World*, bool save_unloaded = false);
-  //! Dirty ADTs plus lights JSON/_lgt when lights changed. Skips WDT, UID, horizon, git.
-  int saveChangedForLivePreview(World* world);
+  //! Dirty ADTs plus lights JSON/_lgt when lights changed. Skips WDT, UID, horizon, minimap, git.
+  //! Returns the tiles written; they stay unsaved for Ctrl+S, which still does that skipped work.
+  std::vector<TileIndex> saveChangedForLivePreview(World* world);
   void reloadTile(const TileIndex& tile);
   void unloadTiles(const TileIndex& tile);  // unloads all tiles more then x adts away from given
   void unloadTile(const TileIndex& tile);  // unload given tile
@@ -279,6 +283,8 @@ private:
   bool mHasAGlobalWMO;
   bool changed;
   bool _lights_dirty = false;
+  //! Written by live preview since the last real save, indexed [z][x]. Counts as unsaved.
+  bool _live_saved[64][64] = {};
 
   bool _sort_models_by_size_class;
 

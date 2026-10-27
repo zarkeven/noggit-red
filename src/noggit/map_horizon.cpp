@@ -359,6 +359,21 @@ Noggit::map_horizon_tile* map_horizon::get_horizon_tile(int y, int x)
     return _tiles[y][x].get();
 }
 
+void map_horizon::reload_from_disk(std::string const& basename)
+{
+  map_horizon fresh(basename, _index);
+  for (int y = 0; y < 64; ++y)
+  {
+    for (int x = 0; x < 64; ++x)
+    {
+      _tiles[y][x] = std::move(fresh._tiles[y][x]);
+    }
+  }
+  mWMOFilenames = std::move(fresh.mWMOFilenames);
+  _qt_minimap = fresh._qt_minimap;
+  _gpu_dirty = true;
+}
+
 bool map_horizon::take_gpu_dirty()
 {
   bool const dirty = _gpu_dirty;

@@ -895,6 +895,12 @@ MapIndex::MapIndex (const std::string &pBasename, int map_id, World* world,
   loadPointLightsFromLgtWdt(basename, _world, mphd.lgtFileDataID);
 }
 
+void MapIndex::reloadPointLightsFromDisk()
+{
+  loadPointLightsFromLgtWdt(basename, _world, mphd.lgtFileDataID);
+  _lights_dirty = false;
+}
+
 void MapIndex::saveall (World* world)
 {
   world->wait_for_all_tile_updates();
@@ -909,6 +915,7 @@ void MapIndex::saveall (World* world)
     if (tile->saveTile(world, use_mclq, false))
     {
       tile->changed = false;
+      _live_saved[tile->index.z][tile->index.x] = false;
     }
   }
 
@@ -1184,7 +1191,7 @@ void MapIndex::unsetChanged(const TileIndex& tile)
 
 bool MapIndex::has_unsaved_changes(const TileIndex& tile) const
 {
-  return (tileLoaded(tile) ? getTile(tile)->changed.load() : false);
+  return tileLoaded(tile) && (getTile(tile)->changed.load() || _live_saved[tile.z][tile.x]);
 }
 
 void MapIndex::setFlag(bool to, glm::vec3 const& pos, uint32_t flag)
@@ -1323,12 +1330,21 @@ void MapIndex::saveTile(const TileIndex& tile, World* world, bool save_unloaded)
     auto filepath = std::filesystem::path (Noggit::Project::CurrentProject::get()->ProjectPath)
                     / BlizzardArchive::ClientData::normalizeFilenameInternal (mTiles[tile.z][tile.x].tile->file_key().filepath());
 
-    QFile file(filepath.string().c_str());
-    file.open(QIODevice::WriteOnly);
-    file.close();
+    // only create a placeholder when missing: truncating an existing ADT before a save that may be
+    // blocked by checkout would leave a 0-byte tile
+    if (!QFile::exists(filepath.string().c_str()))
+    {
+      QFile file(filepath.string().c_str());
+      file.open(QIODevice::WriteOnly);
+      file.close();
+    }
 
     mTiles[tile.z][tile.x].tile->initEmptyChunks();
-    mTiles[tile.z][tile.x].tile->saveTile(world);
+    if (mTiles[tile.z][tile.x].tile->saveTile(world))
+    {
+      mTiles[tile.z][tile.x].tile->changed = false;
+      _live_saved[tile.z][tile.x] = false;
+    }
     ++_n_loaded_tiles;
     savePointLightsToLgtWdt(basename, _world);
     _lights_dirty = false;
@@ -1339,7 +1355,11 @@ void MapIndex::saveTile(const TileIndex& tile, World* world, bool save_unloaded)
 	{
     saveMaxUID();
     world->horizon.update_horizon_tile(mTiles[tile.z][tile.x].tile.get());
-		mTiles[tile.z][tile.x].tile->saveTile(world);
+		if (mTiles[tile.z][tile.x].tile->saveTile(world))
+		{
+			mTiles[tile.z][tile.x].tile->changed = false;
+			_live_saved[tile.z][tile.x] = false;
+		}
 	}
 
   savePointLightsToLgtWdt(basename, _world);
@@ -1366,7 +1386,7 @@ void MapIndex::saveChanged (World* world, bool save_unloaded)
     {
       for (int j = 0; j < 64; ++j)
       {
-        if (!(mTiles[i][j].tile && mTiles[i][j].tile->changed.load()))
+        if (!(mTiles[i][j].tile && (mTiles[i][j].tile->changed.load() || _live_saved[i][j])))
         {
           continue;
         }
@@ -1376,14 +1396,18 @@ void MapIndex::saveChanged (World* world, bool save_unloaded)
 
         if (mTiles[i][j].flags & 0x1)
         {
-          QFile file(filepath.string().c_str());
-          file.open(QIODevice::WriteOnly);
-          file.close();
+          if (!QFile::exists(filepath.string().c_str()))
+          {
+            QFile file(filepath.string().c_str());
+            file.open(QIODevice::WriteOnly);
+            file.close();
+          }
 
           mTiles[i][j].tile->initEmptyChunks();
           if (mTiles[i][j].tile->saveTile(world, use_mclq, false))
           {
             mTiles[i][j].tile->changed = false;
+            _live_saved[i][j] = false;
           }
           ++_n_loaded_tiles;
         }
@@ -1401,12 +1425,14 @@ void MapIndex::saveChanged (World* world, bool save_unloaded)
   bool const use_mclq = QSettings().value("use_mclq_liquids_export", false).toBool();
   for (MapTile* tile : loaded_tiles())
   {
-    if (tile->changed.load())
+    bool& live_saved = _live_saved[tile->index.z][tile->index.x];
+    if (tile->changed.load() || live_saved)
     {
       world->horizon.update_horizon_tile(tile);
       if (tile->saveTile(world, use_mclq, false))
       {
         tile->changed = false;
+        live_saved = false;
       }
     }
   }
@@ -1415,15 +1441,15 @@ void MapIndex::saveChanged (World* world, bool save_unloaded)
   _lights_dirty = false;
 }
 
-int MapIndex::saveChangedForLivePreview(World* world)
+std::vector<TileIndex> MapIndex::saveChangedForLivePreview(World* world)
 {
+  std::vector<TileIndex> written;
   if (!world)
-    return 0;
+    return written;
 
   world->wait_for_all_tile_updates();
 
   bool const use_mclq = QSettings().value("use_mclq_liquids_export", false).toBool();
-  int written = 0;
   for (MapTile* tile : loaded_tiles())
   {
     if (!tile || !tile->changed.load())
@@ -1431,13 +1457,16 @@ int MapIndex::saveChangedForLivePreview(World* world)
     // blocked/failed tiles stay dirty so a later Save still writes them
     if (!tile->saveTile(world, use_mclq, true))
       continue;
+    // `changed` only tracks edits since the last live write; Ctrl+S still owes this tile
+    // its horizon, minimap and checkout commit
     tile->changed = false;
-    ++written;
+    _live_saved[tile->index.z][tile->index.x] = true;
+    written.push_back(tile->index);
   }
 
   if (_lights_dirty)
   {
-    if (savePointLightsToLgtWdt(basename, world, false, false, written == 0))
+    if (savePointLightsToLgtWdt(basename, world, false, false, written.empty()))
       _lights_dirty = false;
   }
 

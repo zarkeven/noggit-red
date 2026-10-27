@@ -54,8 +54,16 @@ namespace Noggit::Integrations
         return true;
       }
 
-      return filename.startsWith(basename, Qt::CaseInsensitive)
-             && filename.endsWith(QStringLiteral(".adt"), Qt::CaseInsensitive);
+      if (!filename.startsWith(basename, Qt::CaseInsensitive))
+      {
+        return false;
+      }
+
+      // ADTs (root/_tex0/_obj0/_obj1/_lod) plus the sibling WDTs (_lgt, _occ, _fogs, _mpv) so
+      // point lights and other per-map data restore together with the terrain.
+      return filename.endsWith(QStringLiteral(".adt"), Qt::CaseInsensitive)
+          || (filename.startsWith(basename + QStringLiteral("_"), Qt::CaseInsensitive)
+              && filename.endsWith(QStringLiteral(".wdt"), Qt::CaseInsensitive));
     }
 
     std::vector<std::filesystem::path> collectLiveMapFiles(std::filesystem::path const& map_dir
@@ -477,6 +485,10 @@ namespace Noggit::Integrations
     {
       world->reload_tile(tile);
     }
+
+    // Refresh in-memory WDL/lights too; otherwise the next save writes the pre-restore state back.
+    world->horizon.reload_from_disk(world->basename);
+    world->mapIndex.reloadPointLightsFromDisk();
 
     for (TileIndex const& tile : world->mapIndex.existingTiles())
     {

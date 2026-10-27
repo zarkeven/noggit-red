@@ -100,7 +100,8 @@ namespace Noggit::Project
     bool skip_project_listfile_path (std::filesystem::path const& relative)
     {
       auto const ext = relative.extension().string();
-      if (ext == ".noggitproj" || ext == ".json" || ext == ".ini")
+      // .noggit_tmp / .tmp: in-flight atomic saves (ADT/DB2) left behind by a crash.
+      if (ext == ".noggitproj" || ext == ".json" || ext == ".ini" || ext == ".noggit_tmp" || ext == ".tmp")
         return true;
 
       auto const filename = relative.filename().string();
@@ -110,6 +111,27 @@ namespace Noggit::Project
         return true;
 
       return false;
+    }
+
+    //! Project-assigned rows (FileDataID >= kCustomListfileFileDataIdBase) from an existing CSV,
+    //! each newline-prefixed, so a fresh download can keep them (e.g. the `_lgt.wdt` id the WDT uses).
+    QByteArray preserved_custom_rows (std::filesystem::path const& csv)
+    {
+      QByteArray rows;
+      std::ifstream in (csv, std::ios::binary);
+      std::string line;
+      while (in && std::getline (in, line))
+      {
+        if (!line.empty() && line.back() == '\r')
+          line.pop_back();
+        if (line.find (';') == std::string::npos)
+          continue;
+        if (std::strtoul (line.c_str(), nullptr, 10) < kCustomListfileFileDataIdBase)
+          continue;
+        rows.append ('\n');
+        rows.append (line.c_str(), static_cast<int> (line.size()));
+      }
+      return rows;
     }
 
     bool listfile_looks_populated (std::filesystem::path const& path)
@@ -216,6 +238,7 @@ namespace Noggit::Project
         *error_message = QStringLiteral("Cannot write %1").arg(dest_q);
       return false;
     }
+    data.append (preserved_custom_rows (dest_csv));
     if (out.write (data) != data.size())
     {
       if (error_message)
@@ -702,6 +725,17 @@ namespace Noggit::Project
         return;
       }
       _header_buf.clear();
+    }
+
+    // Keep project-assigned FileDataIDs from the file being replaced (QSaveFile has not swapped yet).
+    {
+      QByteArray const keep = preserved_custom_rows (_dest);
+      if (!keep.isEmpty() && _save->write (keep) != keep.size())
+      {
+        fail (QStringLiteral("Short write to %1")
+                .arg (QString::fromStdString (_dest.generic_string())));
+        return;
+      }
     }
 
     if (!_save->commit())

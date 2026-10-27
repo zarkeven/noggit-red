@@ -13,7 +13,7 @@
 #include <QtCore/QSettings>
 #include <QtWidgets/QCheckBox>
 #include <QtWidgets/QComboBox>
-#include <QtWidgets/QGridLayout>
+#include <QtWidgets/QFormLayout>
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QFileDialog>
 #include <QtWidgets/QPushButton>
@@ -88,16 +88,25 @@ namespace Noggit
       // dev QOL, selecting another tab when editing the UI file makes it the default
       ui->tabWidget->setCurrentWidget(ui->tab_appearance);
 
-      // Asset hot-reload (off by default): sits under the MCLQ export row in the same grid.
-      if (auto* grid = qobject_cast<QGridLayout*>(ui->_use_mclq_liquids_export->parentWidget()->layout()))
+      // Asset hot-reload (off by default): inserted right under the MCLQ export row of the same form.
       {
-        int const row = grid->rowCount();
-        auto* label = new QLabel(tr("Hot-reload edited M2/WMO/BLP files"), ui->_use_mclq_liquids_export->parentWidget());
-        _asset_hot_reload = new QCheckBox(ui->_use_mclq_liquids_export->parentWidget());
-        _asset_hot_reload->setToolTip(tr("Watch project overlay files and reload models/textures when they change on disk. "
-                                         "Experimental; leave off unless you are iterating on assets."));
-        grid->addWidget(label, row, 0);
-        grid->addWidget(_asset_hot_reload, row, 1);
+        QWidget* const mclq = ui->_use_mclq_liquids_export;
+        for (auto* form : mclq->parentWidget()->findChildren<QFormLayout*>())
+        {
+          int row = -1;
+          QFormLayout::ItemRole role;
+          form->getWidgetPosition(mclq, &row, &role);
+          if (row < 0)
+            continue;
+
+          _asset_hot_reload = new QCheckBox(mclq->parentWidget());
+          _asset_hot_reload->setToolTip(tr("Watch project overlay files and reload models/textures when they change on disk. "
+                                           "Experimental; leave off unless you are iterating on assets."));
+          form->insertRow(row + 1, new QLabel(tr("Hot-reload edited M2/WMO/BLP files"), mclq->parentWidget()), _asset_hot_reload);
+          break;
+        }
+        if (!_asset_hot_reload)
+          LogError << "Settings: could not place the asset hot-reload checkbox." << std::endl;
       }
 
       auto titlebar = new QWidget(this);
@@ -200,7 +209,7 @@ namespace Noggit
       connect(ui->_ingame_live_preview_idle_sec, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
               [&](double value)
               {
-                _settings->setValue("map_view/ingame_live_preview_idle_sec", value);
+                _settings->setValue("map_view/ingame_live_preview_stroke_sec", value);
               }
       );
 
@@ -387,7 +396,7 @@ namespace Noggit
 
       ui->_mapupconverter_path_field->setText(_settings->value("integrations/mapupconverter_path").toString());
       ui->_ingame_live_preview_idle_sec->setValue(
-        _settings->value("map_view/ingame_live_preview_idle_sec", 2.0).toDouble());
+        _settings->value("map_view/ingame_live_preview_stroke_sec", 0.5).toDouble());
 
       ui->_checkout_integration_cb->setChecked(_settings->value("integrations/checkout_enabled", false).toBool());
       ui->_checkout_offline_mode_cb->setChecked(_settings->value("integrations/checkout_offline_mode", false).toBool());
@@ -512,7 +521,7 @@ namespace Noggit
       _settings->setValue("integrations/epsilon_starting_fdid", ui->_epsilon_starting_fdid_field->value());
       _settings->setValue("integrations/epsilon_wdt_fdid", ui->_epsilon_wdt_fdid_field->value());
       _settings->setValue("integrations/mapupconverter_path", ui->_mapupconverter_path_field->text().trimmed());
-      _settings->setValue("map_view/ingame_live_preview_idle_sec", ui->_ingame_live_preview_idle_sec->value());
+      _settings->setValue("map_view/ingame_live_preview_stroke_sec", ui->_ingame_live_preview_idle_sec->value());
 
       _settings->setValue("integrations/checkout_enabled", ui->_checkout_integration_cb->isChecked());
       _settings->setValue("integrations/checkout_offline_mode", ui->_checkout_offline_mode_cb->isChecked());

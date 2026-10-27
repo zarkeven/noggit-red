@@ -74,13 +74,6 @@ namespace Noggit::Integrations
       return tiles;
     }
 
-    std::set<TileIndex> intersectTileSets(std::set<TileIndex> const& a, std::set<TileIndex> const& b)
-    {
-      std::set<TileIndex> result;
-      std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::inserter(result, result.begin()));
-      return result;
-    }
-
     QString mapDirectoryRelativePath(std::string const& basename)
     {
       std::stringstream filename;
@@ -859,21 +852,28 @@ namespace Noggit::Integrations
       }
     }
 
-    auto const conflicts = intersectTileSets(remote_changed, local_at_risk);
-    if (!conflicts.empty() && parent)
+    // reset --hard discards every local commit and uncommitted file in the repo, not only tiles the
+    // remote changed, so warn about any local work.
+    auto const worktree_status = GitCommandRunner::statusPorcelain(root);
+    bool const dirty_worktree = worktree_status.success && !worktree_status.standard_output.trimmed().isEmpty();
+    if ((!local_at_risk.empty() || dirty_worktree) && parent)
     {
       QStringList conflict_lines;
-      for (TileIndex const& tile : conflicts)
+      for (TileIndex const& tile : local_at_risk)
       {
         conflict_lines.append(QStringLiteral("tile %1,%2").arg(tile.x).arg(tile.z));
+      }
+      if (dirty_worktree)
+      {
+        conflict_lines.append(QStringLiteral("uncommitted files in the project folder"));
       }
 
       QMessageBox dialog(parent);
       dialog.setIcon(QMessageBox::Warning);
       dialog.setWindowTitle(QStringLiteral("Force Pull"));
       dialog.setText(QStringLiteral(
-        "There are unpushed changes on %1.\n\n"
-        "If you pull from the repo, those changes will be overwritten.\n\n"
+        "There are local changes that are not on the remote: %1.\n\n"
+        "Force pull resets the whole project to the remote and these changes will be lost.\n\n"
         "Proceed?")
         .arg(conflict_lines.join(QStringLiteral(", "))));
       dialog.setStandardButtons(QMessageBox::Yes | QMessageBox::No);

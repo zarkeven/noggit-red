@@ -103,6 +103,10 @@ public:
 
   void save_wdl(World* world, bool regenerate = false);
 
+  //! Re-read the WDL from disk (e.g. after restoring a backup) so the next save_wdl does not
+  //! write the old in-memory horizon back over it.
+  void reload_from_disk(std::string const& basename);
+
   [[nodiscard]] bool take_gpu_dirty();
 
 private:

@@ -1269,32 +1269,32 @@
                <item row="1" column="0">
                 <widget class="QLabel" name="label_ingame_live_preview_idle">
                  <property name="text">
-                  <string>Semi-live save delay (sec)</string>
+                  <string>Live preview interval while editing (sec)</string>
                  </property>
                  <property name="toolTip">
-                  <string>After you pause editing, wait this long then write dirty ADTs so MapUpconverter convertOnSave can update the game. Enable from Editor → Semi-live in-game preview. Does not hook Wow.exe.</string>
+                  <string>Live preview writes changed ADTs as soon as an edit ends. During a brush stroke it also writes them this often, so the client updates while you work. Lower is closer to real time but costs more frame time. Enable from File → Semi-live in-game preview.</string>
                  </property>
                 </widget>
                </item>
                <item row="1" column="1">
                 <widget class="QDoubleSpinBox" name="_ingame_live_preview_idle_sec">
                  <property name="decimals">
-                  <number>1</number>
+                  <number>2</number>
                  </property>
                  <property name="minimum">
-                  <double>0.5</double>
+                  <double>0.1</double>
                  </property>
                  <property name="maximum">
-                  <double>15.0</double>
+                  <double>5.0</double>
                  </property>
                  <property name="singleStep">
-                  <double>0.5</double>
+                  <double>0.1</double>
                  </property>
                  <property name="value">
-                  <double>2.0</double>
+                  <double>0.5</double>
                  </property>
                  <property name="toolTip">
-                  <string>Idle delay before auto-saving dirty tiles for MapUpconverter convertOnSave.</string>
+                  <string>How often changed tiles are written and reloaded in the client during a stroke.</string>
                  </property>
                 </widget>
                </item>
