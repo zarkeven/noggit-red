@@ -2,11 +2,22 @@
 
 Fork of Noggit Red, a World of Warcraft map editor (C++ / Qt / OpenGL), built with CMake/MSVC on Windows.
 
+## Save tokens
+
+- Start from `docs/CODE_MAP.md`: it says which file owns each subsystem. Don't explore the tree to find out.
+- `MapView.cpp`, `World.cpp`, `WorldRender.cpp`, `MapChunk.cpp` and others are 2.5k–7.5k lines.
+  Grep for the symbol, then Read only that line range (`offset`/`limit`), never the whole file.
+- `.ignore` hides `src/external/`, `dist/`, `src/db2/*.csv` and `docs/cursor-history/` from repo-wide Grep/Glob.
+  To search them, pass the folder as `path`. Never Read `dist/listfile/` or the DB2 CSVs whole (MBs each).
+- Prefer Grep `output_mode: "files_with_matches"` or `count` first; ask for `content` once you know where to look.
+- Let the Stop hook do routine builds; it prints only de-duplicated compiler errors. If you build mid-task,
+  filter the output (e.g. `| Select-String ' error '`) instead of reading the full MSBuild log.
+
 ## Past work (from Cursor)
 
 `docs/cursor-history/` holds every earlier Cursor agent conversation for this repo, converted to Markdown.
 `docs/cursor-history/README.md` is the index (date, topic, size). Before starting on a feature or bug, grep
-that folder for related work (e.g. fog, liquid/MH2O, LOD, particles, point lights, doodad sets, split ADTs,
+that folder (pass it as the Grep `path`; it is excluded from repo-wide searches) for related work (e.g. fog, liquid/MH2O, LOD, particles, point lights, doodad sets, split ADTs,
 multi-user editing) to pick up earlier decisions, plans and dead ends instead of rediscovering them.
 Note: Cursor did not save tool output, so those files show what was asked, planned and said, plus which
 files were read or edited, but not command results.

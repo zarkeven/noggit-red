@@ -76,8 +76,15 @@ if ($exitCode -eq 0) {
   exit 0
 }
 
-$errors = $output | Where-Object { $_ -match "error|FAILED" } | Select-Object -Last 40
-if (-not $errors) { $errors = $output | Select-Object -Last 40 }
+# Keep only real compiler/linker diagnostics, shortened (repo-relative paths, no "[...vcxproj]" suffix)
+# and de-duplicated: MSBuild repeats each error in its summary, and long lists cost the agent tokens.
+$rootPrefix = [regex]::Escape($repoRoot.TrimEnd('\') + '\')
+$errors = $output |
+  Where-Object { $_ -match '(fatal )?error [A-Z]+\d+|: error:|LINK : fatal' } |
+  ForEach-Object { ($_ -replace $rootPrefix, '' -replace '\s*\[[^\]]+\.vcxproj\]\s*$', '').Trim() } |
+  Select-Object -Unique |
+  Select-Object -First 25
+if (-not $errors) { $errors = $output | Select-Object -Last 30 }
 [Console]::Error.WriteLine("Auto-build: Build $buildNumber FAILED (exit $exitCode). The number was not used. Errors:")
 $errors | ForEach-Object { [Console]::Error.WriteLine($_) }
 

@@ -28,6 +28,16 @@ Supports WotLK 3.3.5 (monolithic ADT) and Shadowlands 9.2.7 (split ADT) projects
 - Maps with point/spot lights get a FileDataID for `_lgt.wdt` reserved in the project `listfile.csv`
   when none exists, so the client actually loads the lights.
 
+- Saving only the current tile now clears its unsaved marker.
+- DB2 overlays (Map.db2, Light.db2) are written to a temp file and swapped in.
+- Re-downloading the community listfile keeps the project's own FileDataIDs (27000000+).
+
+**Git and backups**
+- Force Pull warns about any local work it would discard (unpushed commits, uncommitted files),
+  not only tiles the remote also changed.
+- Map backups include `_lgt.wdt`, `_occ.wdt`, `_fogs.wdt` and `_mpv.wdt`; Revert to Backup also
+  reloads the WDL and point lights so the next save doesn't write the old state back.
+
 **Format accuracy (checked against wowlib)**
 - MH2O liquids keep their retail LiquidObject id on save; the vertex layout is always read from the
   real data size; exists masks are written at their exact size.

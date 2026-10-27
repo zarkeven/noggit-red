@@ -39,6 +39,7 @@
 !uid_fix_concept.md
 !CLAUDE.md
 !/build_number.txt
+!/.ignore
 !/.claude/
 !/.claude/**
 /.claude/settings.local.json

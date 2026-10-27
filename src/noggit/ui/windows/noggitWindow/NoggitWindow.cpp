@@ -72,10 +72,8 @@ namespace Noggit::Ui::Windows
       , _project(project)
   {
 
-    std::stringstream title;
-    title << Noggit::Branding::product_name << " - " << Noggit::BuildInfo::label() << " - Data "
-          << Noggit::Project::ClientVersionFactory::MapToClientDataVersion(project->projectVersion);
-    setWindowTitle(QString::fromStdString(title.str()));
+    setWindowTitle(QString::fromStdString(Noggit::BuildInfo::window_title(
+      Noggit::Project::ClientVersionFactory::MapToClientDataVersion(project->projectVersion))));
     setWindowIcon(QIcon(":/icon"));
 
     Log << "Project version : " << Noggit::Project::ClientVersionFactory::MapToStringVersion(project->projectVersion).c_str() << std::endl;

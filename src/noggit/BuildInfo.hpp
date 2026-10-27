@@ -11,4 +11,6 @@ namespace Noggit::BuildInfo
 
   // "Build 4000", or "Dev build" when unnumbered.
   std::string label();
+  // Window title: "Noggit Slop - Build 4000 - Data 9.2.7.45745".
+  std::string window_title(std::string const& data_version);
 }
