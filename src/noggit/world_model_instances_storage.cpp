@@ -196,7 +196,19 @@ namespace Noggit
       return;
     }
 
-    if (--_instance_count_per_uid.at(uid) == 0)
+    --_instance_count_per_uid.at(uid);
+
+    // The per-uid count only tracks how many adt files loaded this uid, but an instance
+    // placed or moved in the editor is referenced by every tile its extents touch.
+    // Only free it once no loaded tile still holds a pointer to it.
+    if (auto instance = get_instance(uid, false))
+    {
+      if (!std::get<selected_object_type>(instance.value())->getTiles().empty())
+      {
+        return;
+      }
+    }
+
     {
       _world->remove_from_selection(uid, false, false);
 
