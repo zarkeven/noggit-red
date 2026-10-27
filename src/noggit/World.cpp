@@ -135,7 +135,13 @@ World::World(const std::string& name, int map_id, Noggit::NoggitRenderContext co
   _chunk_clipboard = std::make_unique<Noggit::Ui::Tools::ChunkManipulator::ChunkClipboard>(this);
 }
 
-World::~World() = default;
+World::~World()
+{
+  // Tiles are destroyed with mapIndex, after members declared below it are already gone.
+  // Unloading their instances from there would touch the selection state and free instances
+  // other tiles still point to; the storage frees everything itself once the tiles are gone.
+  _is_being_destroyed = true;
+}
 
 void World::LoadSavedSelectionGroups()
 {
@@ -2697,7 +2703,7 @@ void World::remove_models_if_needed(std::vector<uint32_t> const& uids)
   // todo: manage instances properly
   // don't unload anything during the uid fix all,
   // otherwise models spanning several adts will be unloaded too soon
-  if (mapIndex.uid_fix_all_in_progress())
+  if (mapIndex.uid_fix_all_in_progress() || _is_being_destroyed)
   {
     return;
   }

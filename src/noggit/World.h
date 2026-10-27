@@ -128,6 +128,7 @@ protected:
   // std::unordered_map<std::string, std::vector<ModelInstance*>> _models_by_filename;
   Noggit::world_model_instances_storage _model_instance_storage;
   Noggit::world_tile_update_queue _tile_update_queue;
+  bool _is_being_destroyed = false;
 
   std::vector<PointLight> _point_lights;
   std::vector<VolumetricFogEntry> _volumetric_fogs;
