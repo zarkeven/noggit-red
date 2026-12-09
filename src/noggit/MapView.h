@@ -166,6 +166,7 @@ public:
   Noggit::BoolToggleProperty _draw_lod_adt = {true};
   Noggit::BoolToggleProperty _draw_wmo = {true};
   Noggit::BoolToggleProperty _draw_water = {true};
+  Noggit::BoolToggleProperty _draw_ground_effects = {true};
   // Client WaterSpec vs WaterNoSpec (specular cvar); live toggle for A/B.
   Noggit::BoolToggleProperty _water_specular = {true};
   Noggit::BoolToggleProperty _auto_water_opacity_on_terrain_edit = {true};
@@ -284,7 +285,7 @@ private:
   Noggit::Ui::Tools::ViewToolbar::Ui::ViewToolbar* _left_sec_toolbar;
 
   void save(save_mode mode);
-  void refreshIngameLivePreviewIdleSec();
+  void refreshIngameLivePreviewStrokeSec();
   void tickIngameLivePreview(float dt);
   void saveChangedTilesForIngamePreview();
 
@@ -432,8 +433,10 @@ private:
 
   QTimer _update_every_event_loop;
   Noggit::AssetHotReloader _asset_hot_reloader;
-  float _ingame_live_preview_idle = 0.f;
-  float _ingame_live_preview_idle_sec = 2.f;
+  //! Seconds since the last live write; set negative to back off after a write that made no progress.
+  float _ingame_live_preview_since_save = 0.f;
+  //! Live write interval while a stroke/action is in progress. After it ends, writes happen at once.
+  float _ingame_live_preview_stroke_sec = 0.5f;
   bool _ingame_live_preview_busy = false;
   bool _ingame_live_preview_warned_models = false;
   QTimer _point_light_property_undo_timer;

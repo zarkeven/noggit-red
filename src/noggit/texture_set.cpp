@@ -14,6 +14,7 @@
 #include <QSettings>
 
 #include <algorithm>    // std::min
+#include <cmath>
 #include <sstream>
 
 TextureSet::TextureSet(MapChunk* chunk, Noggit::NoggitRenderContext context)
@@ -1676,6 +1677,63 @@ void TextureSet::updateDoodadMapping()
 
     _doodadMapping = new_doodad_mapping;
     _doodad_mapping_dirty = false;
+}
+
+void TextureSet::refreshLiveDoodadMapping()
+{
+  if (!_doodad_mapping_dirty && !_need_lod_texture_map_update)
+    return;
+
+  std::array<std::uint16_t, 8> mapping{};
+  if (nTextures > 1)
+  {
+    // same dominant-layer rule as updateDoodadMapping, but reading the paint buffer when a
+    // stroke is in progress so the alphamaps are not quantized mid-edit
+    auto const alpha_at = [&](int layer, int index) -> int
+    {
+      if (tmp_edit_values)
+        return static_cast<int>(std::round((*tmp_edit_values)[layer + 1][index]));
+      return static_cast<int>(alphamaps[layer]->getAlpha(index));
+    };
+
+    for (int unit_x = 0; unit_x < 8; unit_x++)
+    {
+      for (int unit_y = 0; unit_y < 8; unit_y++)
+      {
+        int layer_totals[4]{ 0,0,0,0 };
+        for (int x = 0; x < 8; x++)
+        {
+          for (int y = 0; y < 8; y++)
+          {
+            int base_alpha = 255;
+            int const index = (unit_y * 8 + y) * 64 + (unit_x * 8 + x);
+            for (int alpha_layer = 0; alpha_layer < static_cast<int>(nTextures) - 1; ++alpha_layer)
+            {
+              int const alpha = alpha_at(alpha_layer, index);
+              layer_totals[alpha_layer + 1] += alpha;
+              base_alpha -= alpha;
+            }
+            layer_totals[0] += base_alpha;
+          }
+        }
+
+        int max = layer_totals[0];
+        int max_layer_index = 0;
+        for (int i = 1; i < static_cast<int>(nTextures); i++)
+        {
+          float adjusted_weight = layer_totals[i] * (1 + 0.01 * i);
+          if (adjusted_weight >= max)
+          {
+            max = layer_totals[i];
+            max_layer_index = i;
+          }
+        }
+        mapping[unit_y] |= ((max_layer_index & 3) << (unit_x * 2));
+      }
+    }
+  }
+
+  _doodadMapping = mapping;
 }
 
 uint8_t TextureSet::sum_alpha(size_t offset) const

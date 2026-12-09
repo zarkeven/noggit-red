@@ -4,6 +4,7 @@
 #include <noggit/Branding.hpp>
 #include <noggit/MapHeaders.h>
 #include <noggit/application/NoggitApplication.hpp>
+#include <noggit/rendering/GroundEffectQuality.hpp>
 #include <noggit/ui/FramelessWindow.hpp>
 #include <noggit/ui/windows/settingsPanel/SettingsPanel.h>
 
@@ -14,6 +15,7 @@
 #include <QtWidgets/QCheckBox>
 #include <QtWidgets/QComboBox>
 #include <QtWidgets/QFormLayout>
+#include <QtWidgets/QHBoxLayout>
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QFileDialog>
 #include <QtWidgets/QPushButton>
@@ -107,6 +109,28 @@ namespace Noggit
         }
         if (!_asset_hot_reload)
           LogError << "Settings: could not place the asset hot-reload checkbox." << std::endl;
+      }
+
+      // Ground clutter quality: a label / stretch / combo row right under "View Distance",
+      // laid out like the rows around it.
+      {
+        QWidget* const parent = ui->_view_distance->parentWidget();
+        int const index = ui->verticalLayout_31->indexOf(ui->horizontalLayout_53);
+
+        _ground_effect_quality = new QComboBox(parent);
+        for (auto const& quality : Noggit::Rendering::ground_effect_qualities)
+        {
+          _ground_effect_quality->addItem(
+            tr("%1 (density %2, %3 yards)").arg(tr(quality.name)).arg(quality.density).arg(quality.distance));
+        }
+        _ground_effect_quality->setToolTip(tr("How dense ground effects (grass and other detail doodads) are and how far "
+                                              "they reach, using the client's graphics presets."));
+
+        auto* row = new QHBoxLayout;
+        row->addWidget(new QLabel(tr("Ground Clutter"), parent));
+        row->addStretch();
+        row->addWidget(_ground_effect_quality);
+        ui->verticalLayout_31->insertLayout(index >= 0 ? index + 1 : ui->verticalLayout_31->count(), row);
       }
 
       auto titlebar = new QWidget(this);
@@ -351,6 +375,9 @@ namespace Noggit
       ui->wmvLogPathField->setText(_settings->value("project/wmv_log_file").toString());
       ui->_view_distance->setValue(_settings->value("view_distance", kModernViewDistanceYards).toFloat());
       ui->_fov->setValue(_settings->value("fov", 54.f).toFloat());
+      if (_ground_effect_quality)
+        _ground_effect_quality->setCurrentIndex(
+          _settings->value("ground_effect_quality", Noggit::Rendering::default_ground_effect_quality).toInt());
       ui->_undock_tool_properties->setChecked(
           _settings->value("undock_tool_properties/enabled", true).toBool());
       ui->_undock_small_texture_palette->setChecked(
@@ -479,6 +506,8 @@ namespace Noggit
       _settings->setValue("project/wmv_log_file", ui->wmvLogPathField->text());
       _settings->setValue("view_distance", ui->_view_distance->value());
       _settings->setValue("fov", ui->_fov->value());
+      if (_ground_effect_quality)
+        _settings->setValue("ground_effect_quality", _ground_effect_quality->currentIndex());
       _settings->setValue("undock_tool_properties/enabled", ui->_undock_tool_properties->isChecked());
       _settings->setValue("undock_small_texture_palette/enabled",
                           ui->_undock_small_texture_palette->isChecked());

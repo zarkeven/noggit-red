@@ -714,6 +714,7 @@ WorldRender::WorldRender(World* world)
 , _cull_distance(0.f)
 , directional_lightning(world->_settings->value("directional_lightning", true).toBool())
 , local_lightning(world->_settings->value("local_lightning", true).toBool())
+, ground_effects(ground_effect_quality(world->_settings->value("ground_effect_quality", default_ground_effect_quality).toInt()))
 {
 }
 
@@ -1518,6 +1519,16 @@ void WorldRender::draw (glm::mat4x4 const& model_view
   , models_to_draw
   , wmos_to_draw
   );
+
+  // Ground clutter joins this frame's models, so the regular M2 passes draw it with the same
+  // materials, lighting and fog as everything else.
+  if (render_settings.draw_ground_effects && render_settings.draw_models && !render_settings.minimap_render
+      && render_settings.display_mode == display_mode::in_3D)
+  {
+    ZoneScopedN("World::draw() : Ground effects");
+    _ground_effects.collect(*_world, camera_pos, frustum, ground_effects.distance, ground_effects.density,
+                            models_to_draw);
+  }
 
   if (render_settings.draw_water)
   {
@@ -3986,6 +3997,7 @@ void WorldRender::unload()
   _mfbo_program.reset();
   _m2_program.reset();
   _m2_instanced_program.reset();
+  _ground_effects.clear();
   _m2_particles_program.reset();
   _m2_ribbons_program.reset();
   _m2_box_program.reset();

@@ -130,6 +130,11 @@ public:
 
   void updateDoodadMapping();
 
+  //! Recompute the doodad mapping from the in-progress paint values so ground effects can
+  //! follow texture painting. Only for chunks edited since load (unedited chunks keep the
+  //! file's mapping); leaves the save-time recompute (updateDoodadMapping) pending.
+  void refreshLiveDoodadMapping();
+
 private:
 
   uint8_t sum_alpha(size_t offset) const;

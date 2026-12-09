@@ -18,6 +18,8 @@
 #include <noggit/rendering/LightCookieAtlas.hpp>
 #include <noggit/rendering/PointLightSphereBatch.hpp>
 #include <noggit/rendering/LodAdtRender.hpp>
+#include <noggit/rendering/GroundEffectQuality.hpp>
+#include <noggit/rendering/GroundEffects.hpp>
 
 #include <QOpenGLFramebufferObject>
 
@@ -72,6 +74,7 @@ struct WorldRenderParams
   bool draw_lod_adt = true;
   bool draw_wmo;
   bool draw_water;
+  bool draw_ground_effects = false;
   bool draw_wmo_doodads;
   bool draw_models;
   bool draw_model_animations;
@@ -182,6 +185,8 @@ namespace Noggit::Rendering
 
     bool directional_lightning;
     bool local_lightning;
+    // Settings > "Ground Clutter" (QSettings "ground_effect_quality").
+    GroundEffectQuality ground_effects = ground_effect_quality (default_ground_effect_quality);
     // WaterSpec vs WaterNoSpec, the client's `specular` cvar split (chosen at
     // map load there, live here so the two can be compared side by side)
     bool water_specular = true;
@@ -216,6 +221,8 @@ namespace Noggit::Rendering
     std::unique_ptr<OpenGL::program> _mfbo_program;
     std::unique_ptr<OpenGL::program> _m2_program;
     std::unique_ptr<OpenGL::program> _m2_instanced_program;
+    //! Ground clutter: placed per chunk, drawn by the regular instanced M2 pass.
+    GroundEffects _ground_effects;
     std::unique_ptr<OpenGL::program> _m2_particles_program;
     std::unique_ptr<OpenGL::program> _m2_ribbons_program;
     std::unique_ptr<OpenGL::program> _m2_box_program;

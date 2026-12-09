@@ -46,6 +46,7 @@
 #include <noggit/ui/MinimapCreator.hpp>
 #include <noggit/project/CurrentProject.hpp>
 #include <noggit/Branding.hpp>
+#include <noggit/BuildInfo.hpp>
 #include <noggit/integrations/DiscordRichPresence.hpp>
 #include <noggit/integrations/ClientTileRefresh.hpp>
 #include <noggit/integrations/EpsilonPatchExporter.hpp>
@@ -1420,8 +1421,8 @@ void MapView::setupFileMenu()
     action->setCheckable (true);
     action->setChecked (_ingame_live_preview.get());
     action->setToolTip (QStringLiteral(
-      "After you pause editing, write dirty ADTs to the project so MapUpconverter convertOnSave "
-      "can update a running Epsilon/Arctium client. Does not hook Wow.exe."));
+      "Write changed ADTs after every edit (and periodically during a stroke) so MapUpconverter "
+      "convertOnSave + clientRefresh update the running client. Minimap, WDL and checkout wait for Ctrl+S."));
     action->setStatusTip (action->toolTip());
     file_menu->addAction (action);
     connect ( action, &QAction::toggled
@@ -2354,6 +2355,7 @@ void MapView::setupViewMenu()
   ADD_TOGGLE (view_menu, "WMO doodads", Qt::Key_F2, _draw_wmo_doodads);
   ADD_TOGGLE (view_menu, "Terrain",     Qt::Key_F3, _draw_terrain);
   ADD_TOGGLE_NS (view_menu, "Terrain LOD", _draw_lod_adt);
+  ADD_TOGGLE_NS (view_menu, "Ground effects", _draw_ground_effects);
   ADD_TOGGLE (view_menu, "Water",       Qt::Key_F4, _draw_water);
   ADD_TOGGLE_NS (view_menu, "Water specular (glint)", _water_specular);
   connect(&_water_specular, &Noggit::BoolToggleProperty::changed, this,
@@ -3373,11 +3375,9 @@ MapView::MapView( math::degrees camera_yaw0
     setFormat(fmt);
   }
 
-  setWindowTitle (QString("%1 - Data %2")
-                    .arg(QString::fromUtf8(Noggit::Branding::product_name))
-                    .arg(QString::fromStdString(
-                      Noggit::Project::ClientVersionFactory::MapToClientDataVersion(
-                        _project->projectVersion))));
+  setWindowTitle (QString::fromStdString(Noggit::BuildInfo::window_title(
+                    Noggit::Project::ClientVersionFactory::MapToClientDataVersion(
+                      _project->projectVersion))));
   setFocusPolicy (Qt::StrongFocus);
   setMouseTracking (true);
   setMinimumHeight(200);
@@ -3483,18 +3483,18 @@ MapView::MapView( math::degrees camera_yaw0
   );
 
   _ingame_live_preview.set(_settings->value("map_view/ingame_live_preview", false).toBool());
-  refreshIngameLivePreviewIdleSec();
+  refreshIngameLivePreviewStrokeSec();
   connect(&_ingame_live_preview, &Noggit::BoolToggleProperty::changed, this,
           [this](bool on)
           {
             _settings->setValue("map_view/ingame_live_preview", on);
-            _ingame_live_preview_idle = 0.f;
+            _ingame_live_preview_since_save = 0.f;
             _ingame_live_preview_warned_models = false;
             if (on)
             {
-              refreshIngameLivePreviewIdleSec();
+              refreshIngameLivePreviewStrokeSec();
               _main_window->statusBar()->showMessage(
-                QStringLiteral("Semi-live preview: dirty tiles save after you pause. Keep MapUpconverter running with convertOnSave (clientRefresh for in-game reload)."),
+                QStringLiteral("Live preview: changed tiles are written as you edit. Keep MapUpconverter running with convertOnSave and clientRefresh. Minimap, WDL and checkout wait for Ctrl+S."),
                 10000);
             }
           });
@@ -5531,6 +5531,7 @@ void MapView::draw_map()
   renderParams.draw_lod_adt = _draw_lod_adt.get();
   renderParams.draw_wmo = _draw_wmo.get();
   renderParams.draw_water = _draw_water.get();
+  renderParams.draw_ground_effects = _draw_ground_effects.get();
   _world->renderer()->water_specular = _water_specular.get();
   renderParams.draw_wmo_doodads = _draw_wmo_doodads.get();
   renderParams.draw_models = _draw_models.get();
@@ -6454,10 +6455,10 @@ void MapView::save(save_mode mode)
   }
 }
 
-void MapView::refreshIngameLivePreviewIdleSec()
+void MapView::refreshIngameLivePreviewStrokeSec()
 {
-  float const sec = _settings->value("map_view/ingame_live_preview_idle_sec", 2.0).toFloat();
-  _ingame_live_preview_idle_sec = std::clamp(sec, 0.5f, 15.f);
+  float const sec = _settings->value("map_view/ingame_live_preview_stroke_sec", 0.5).toFloat();
+  _ingame_live_preview_stroke_sec = std::clamp(sec, 0.1f, 5.f);
 }
 
 void MapView::tickIngameLivePreview(float dt)
@@ -6465,24 +6466,18 @@ void MapView::tickIngameLivePreview(float dt)
   if (!_ingame_live_preview.get() || !_world || _ingame_live_preview_busy)
     return;
 
-  bool const editing = leftMouse || rightMouse || middleMouse || NOGGIT_CUR_ACTION != nullptr;
-  if (editing)
-  {
-    _ingame_live_preview_idle = 0.f;
-    return;
-  }
+  _ingame_live_preview_since_save += dt;
 
   if (!_world->mapIndex.hasLivePreviewWork())
-  {
-    _ingame_live_preview_idle = 0.f;
-    return;
-  }
-
-  _ingame_live_preview_idle += dt;
-  if (_ingame_live_preview_idle < _ingame_live_preview_idle_sec)
     return;
 
-  _ingame_live_preview_idle = 0.f;
+  // Once an edit ends, write on the next tick. Mid-stroke, stream at the configured interval.
+  bool const editing = leftMouse || rightMouse || middleMouse || NOGGIT_CUR_ACTION != nullptr;
+  float const wait = editing ? _ingame_live_preview_stroke_sec : 0.f;
+  if (_ingame_live_preview_since_save < wait)
+    return;
+
+  _ingame_live_preview_since_save = 0.f;
   _ingame_live_preview_busy = true;
   QTimer::singleShot(0, this, [this] { saveChangedTilesForIngamePreview(); });
 }
@@ -6522,20 +6517,26 @@ void MapView::saveChangedTilesForIngamePreview()
   makeCurrent();
   OpenGL::context::scoped_setter const _ (::gl, context());
 
-  int const written = _world->mapIndex.saveChangedForLivePreview(_world.get());
+  std::vector<TileIndex> const written = _world->mapIndex.saveChangedForLivePreview(_world.get());
 
-  if (written > 0)
+  if (!written.empty())
   {
-    Log << "Semi-live preview: wrote " << written << " dirty ADT(s) for MapUpconverter." << std::endl;
+    // No tile refresh from here: the client reads the Epsilon patch, which MapUpconverter
+    // updates after converting these files. Its clientRefresh fires once the patch is current;
+    // a request now would reload the stale tile.
     _main_window->statusBar()->showMessage(
-      QStringLiteral("Semi-live preview: saved %1 tile(s)").arg(written),
+      QStringLiteral("Live preview: wrote %1 tile(s) for MapUpconverter").arg(written.size()),
       2500);
+  }
+  else if (_world->mapIndex.hasLivePreviewWork())
+  {
+    // Nothing could be written (checkout-blocked or failed tiles): don't retry every frame.
+    _ingame_live_preview_since_save = -5.f;
   }
   else
   {
-    Log << "Semi-live preview: wrote map lights for MapUpconverter." << std::endl;
     _main_window->statusBar()->showMessage(
-      QStringLiteral("Semi-live preview: saved map lights"),
+      QStringLiteral("Live preview: saved map lights"),
       2500);
   }
 
@@ -7224,7 +7225,7 @@ void MapView::onSettingsSave()
 {
   _classic_ui = _settings->value("classicUI", false).toBool();
   _tablet_pressure_strength = _settings->value("tablet/pressure_strength", true).toBool();
-  refreshIngameLivePreviewIdleSec();
+  refreshIngameLivePreviewStrokeSec();
 
   OpenGL::TerrainParamsUniformBlock* params = _world->renderer()->getTerrainParamsUniformBlock();
   params->draw_tileset = _draw_tileset.get();
@@ -7251,6 +7252,8 @@ void MapView::onSettingsSave()
 
   _world->renderer()->directional_lightning = _settings->value("directional_lightning", true).toBool();
   _world->renderer()->local_lightning = _settings->value("local_lightning", true).toBool();
+  _world->renderer()->ground_effects = Noggit::Rendering::ground_effect_quality(
+    _settings->value("ground_effect_quality", Noggit::Rendering::default_ground_effect_quality).toInt());
 
   // refresh rendering
   _world->renderer()->markTerrainParamsUniformBlockDirty();

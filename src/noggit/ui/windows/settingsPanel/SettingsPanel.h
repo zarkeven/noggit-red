@@ -10,6 +10,7 @@ namespace Ui
 }
 
 class QCheckBox;
+class QComboBox;
 class QSettings;
 
 namespace Noggit
@@ -22,6 +23,7 @@ namespace Noggit
       QSettings* _settings;
       ::Ui::SettingsPanel* ui;
       QCheckBox* _asset_hot_reload = nullptr;
+      QComboBox* _ground_effect_quality = nullptr;
     public:
       settings(QWidget* parent = nullptr);
       void discard_changes();
