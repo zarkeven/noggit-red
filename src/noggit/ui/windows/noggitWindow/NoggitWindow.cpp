@@ -6,6 +6,7 @@
 #include <noggit/Log.h>
 #include <noggit/MapView.h>
 #include <noggit/project/ApplicationProject.h>
+#include <noggit/project/WowExportListfileDownload.hpp>
 #include <noggit/ui/FontAwesome.hpp>
 #include <noggit/ui/FramelessWindow.hpp>
 #include <noggit/ui/minimap_widget.hpp>
@@ -57,6 +58,8 @@
 #include "revision.h"
 
 #include "ui_TitleBar.h"
+#include <noggit/Branding.hpp>
+#include <noggit/BuildInfo.hpp>
 #include <noggit/ui/tools/ViewportManager/ViewportManager.hpp>
 
 namespace Noggit::Ui::Windows
@@ -69,9 +72,8 @@ namespace Noggit::Ui::Windows
       , _project(project)
   {
 
-    std::stringstream title;
-    title << "Noggit - " << STRPRODUCTVER;
-    setWindowTitle(QString::fromStdString(title.str()));
+    setWindowTitle(QString::fromStdString(Noggit::BuildInfo::window_title(
+      Noggit::Project::ClientVersionFactory::MapToClientDataVersion(project->projectVersion))));
     setWindowIcon(QIcon(":/icon"));
 
     Log << "Project version : " << Noggit::Project::ClientVersionFactory::MapToStringVersion(project->projectVersion).c_str() << std::endl;
@@ -82,7 +84,12 @@ namespace Noggit::Ui::Windows
     }
     else
     {
-        LogError << "NoggitWindow() : Unsupported project version, skipping loading DBCs." << std::endl;
+        // Retail / Shadowlands use DB2 via ClientDatabase + WoWDBDefs, not classic OpenDBs().
+        Log << "Skipping classic DBC OpenDBs() for project version "
+            << Noggit::Project::ClientVersionFactory::MapToStringVersion(project->projectVersion)
+            << " (client data "
+            << Noggit::Project::ClientVersionFactory::MapToClientDataVersion(project->projectVersion)
+            << ")." << std::endl;
     }
 
     setCentralWidget(_null_widget);
@@ -107,7 +114,7 @@ namespace Noggit::Ui::Windows
 
     _menuBar->setNativeMenuBar(settings.value("nativeMenubar", true).toBool());
 
-    auto file_menu(_menuBar->addMenu("&Noggit"));
+    auto file_menu(_menuBar->addMenu(QString("&%1").arg(QString::fromUtf8(Noggit::Branding::product_name))));
 
     auto settings_action(file_menu->addAction("Settings"));
     QObject::connect(settings_action, &QAction::triggered, [&]
@@ -493,7 +500,7 @@ namespace Noggit::Ui::Windows
 
     _minimap = new minimap_widget(this);
     _minimap->draw_boundaries(true);
-    //_minimap->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+    _minimap->set_resizeable(true);
 
     QObject::connect(_minimap, &minimap_widget::map_clicked, [this](::glm::vec3 const& pos)
                      {
@@ -569,7 +576,15 @@ namespace Noggit::Ui::Windows
         project_selection->show();
       }
       else
+      {
+        if (!Noggit::Project::ListfileDownloadManager::instance().promptAbortIfExiting(this))
+        {
+          event->ignore();
+          exit_to_project_selection = false;
+          return;
+        }
         event->accept();
+      }
     }
     exit_to_project_selection = false;
   }
@@ -630,6 +645,12 @@ namespace Noggit::Ui::Windows
       }
       case QMessageBox::DestructiveRole:
       {
+        if (!exit_to_project_selection
+            && !Noggit::Project::ListfileDownloadManager::instance().promptAbortIfExiting(this))
+        {
+          event->ignore();
+          break;
+        }
         auto const push_result = Noggit::Integrations::MapCheckoutManager::instance().pushPendingChanges();
         if (!push_result.success && !push_result.message.isEmpty())
         {

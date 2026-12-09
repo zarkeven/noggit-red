@@ -6,9 +6,11 @@
 #include <noggit/Selection.h>
 #include <noggit/map_horizon.h>
 #include <noggit/map_index.hpp>
+#include <noggit/TileIndex.hpp>
 #include <noggit/world_tile_update_queue.hpp>
 #include <noggit/world_model_instances_storage.hpp>
 #include <noggit/ContextObject.hpp>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -40,7 +42,6 @@ namespace BlizzardDatabaseLib::Structures
   struct BlizzardDatabaseRow;
 }
 
-struct TileIndex;
 struct flatten_mode;
 
 class Model;
@@ -128,6 +129,7 @@ protected:
   // std::unordered_map<std::string, std::vector<ModelInstance*>> _models_by_filename;
   Noggit::world_model_instances_storage _model_instance_storage;
   Noggit::world_tile_update_queue _tile_update_queue;
+  bool _is_being_destroyed = false;
 
   std::vector<PointLight> _point_lights;
   std::vector<VolumetricFogEntry> _volumetric_fogs;
@@ -208,6 +210,7 @@ protected:
 public:
 
   Noggit::Rendering::WorldRender* renderer();
+  [[nodiscard]] Noggit::NoggitRenderContext renderContext() const { return _context; }
 
   [[nodiscard]] Noggit::Ui::Tools::ChunkManipulator::ChunkClipboard* chunkClipboard() const noexcept
   {
@@ -235,8 +238,9 @@ public:
   //! ADT tile indices (0..63) and MCNK indices (0..15) for a world position.
   static void worldPosToAdtMcnk(glm::vec3 const& pos, std::uint16_t& out_adt_x, std::uint16_t& out_adt_z, int& out_mcnk_x, int& out_mcnk_z);
 
-  //! MPL3/MSLT on-disk position is ADT-local; editor uses world coordinates.
-  static glm::vec3 pointLightDiskToWorld(glm::vec3 const& local, std::uint16_t tile_x, std::uint16_t tile_y);
+  //! MPL2/MPL3/MSLT on-disk position is absolute server/GPS on modern clients; legacy
+  //! projects may still use absolute client or ADT-local. Save always writes server/GPS.
+  static glm::vec3 pointLightDiskToWorld(glm::vec3 const& disk, std::uint16_t tile_x, std::uint16_t tile_y);
   static glm::vec3 pointLightWorldToDisk(glm::vec3 const& world, std::uint16_t tile_x, std::uint16_t tile_y);
   static void syncPointLightTileFromPosition(PointLight& light);
   //! Fill sane cone angles, reach, and downward aim when converting a point light to spot.
@@ -355,11 +359,15 @@ public:
   void stampShader(glm::vec3 const& pos, glm::vec4 const& color, float change, float radius, bool editMode, QImage* img, bool paint, bool use_image_colors);
   void replaceShader(glm::vec3 const& pos, glm::vec4 const& color, float radius, QImage* img, bool use_image_mask, bool use_image_colors);
   glm::vec3 pickShaderColor(glm::vec3 const& pos);
+  //! Nearest terrain vertex inside \a radius (XZ), matching MCCV Alt visualization balls.
+  glm::vec3 pickNearestShaderColor(glm::vec3 const& pos, float radius);
   void flattenTerrain(glm::vec3 const& pos, float remain, float radius, int BrushType, flatten_mode const& mode, const glm::vec3& origin, math::degrees angle, math::degrees orientation,
                         Noggit::BrushFalloffCurve const* radial_falloff = nullptr);
   void flattenTerrainFast(glm::vec3 const& pos, float remain, float radius, int BrushType, flatten_mode const& mode, const glm::vec3& origin, math::degrees angle, math::degrees orientation,
                           Noggit::BrushFalloffCurve const* radial_falloff = nullptr);
-  void applyTerrainRamp(glm::vec3 const& A, glm::vec3 const& B, float radius, float cap_len, float blend_strength);
+  //! \a record_undo registers vertex undo when an action is open. Live ramp preview passes false.
+  void applyTerrainRamp(glm::vec3 const& A, glm::vec3 const& B, float radius, float cap_len, float blend_strength,
+                        bool record_undo = true);
   std::vector<std::pair<SceneObject*, float>> getObjectsGroundDistance(glm::vec3 const& pos, float radius, bool iter_wmos_, bool iter_m2s);
   void blurTerrain(glm::vec3 const& pos, float remain, float radius, int BrushType, flatten_mode const& mode,
                    Noggit::BrushFalloffCurve const* radial_falloff = nullptr);
@@ -403,6 +411,32 @@ public:
   void importADTVertexColorMap(glm::vec3 const& pos, int mode, bool tiledEdges);
   void importADTVertexColorMap(glm::vec3 const& pos, QImage const& image, int mode, bool tiledEdges);
 
+  enum class ImportMapKind : std::uint8_t
+  {
+    Height = 0,
+    VertexColor = 1,
+    Alphamap = 2,
+  };
+
+  struct ImportMapPasteResult
+  {
+    int applied_tiles = 0;
+    int skipped_tiles = 0;
+  };
+
+  //! Paste a 128-px-per-ADT image onto a tile rectangle. Image should be tiles_x*128 by tiles_z*128.
+  ImportMapPasteResult pasteImportImageOnTiles ( TileIndex origin
+                                               , int tiles_x
+                                               , int tiles_z
+                                               , QImage const& image
+                                               , ImportMapKind kind
+                                               , float min_height
+                                               , float max_height
+                                               , int mode
+                                               , unsigned alpha_layer
+                                               , bool alpha_cleanup
+                                               );
+
   void importAllADTsAlphamaps(QProgressDialog* progress_dialog);
   void importAllADTsHeightmaps(QProgressDialog* progress_dialog, float min_height, float max_height, unsigned mode, bool tiledEdges);
   void importAllADTVertexColorMaps(unsigned mode, bool tiledEdges);
@@ -444,6 +478,12 @@ public:
   , float radiusInner, int BrushType, bool sculpt) -> void;
 
   // add a m2 instance to the world (needs to be positioned already), return the uid
+  //! Called with the uid of every M2/WMO placed through addM2/addWMO(AndGetInstance), whether
+  //! or not it goes into undo history (paste, scripts, node editor, detail doodads, ...).
+  //! Not called for instances loaded from ADTs. Used by Live Session to send new objects.
+  void setObjectAddedListener(std::function<void(std::uint32_t)> listener) { _object_added_listener = std::move(listener); }
+  void notifyObjectAdded(std::uint32_t uid);
+
   std::uint32_t add_model_instance(ModelInstance model_instance, bool from_reloading, bool action);
   // add a wmo instance to the world (needs to be positioned already), return the uid
   std::uint32_t add_wmo_instance(WMOInstance wmo_instance, bool from_reloading, bool action);
@@ -526,6 +566,7 @@ public:
   void setVertexSelectionCache(Noggit::VertexSelectionCache& cache);
 
   bool need_model_updates = false;
+  std::function<void(std::uint32_t)> _object_added_listener;
 
   void loadAllTiles(glm::vec3& camera_pos);
   unsigned getNumLoadedTiles() const;;

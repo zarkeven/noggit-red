@@ -96,8 +96,11 @@ namespace math
   // if a point is in a rectangle in 2D space
   inline bool is_inside_of_aabb_2d(const glm::vec2& pos, const glm::vec2& a, const glm::vec2& b)
   {
-    return a.x < pos.x && b.x > pos.x
-      && a.y < pos.y && b.y > pos.y;
+    float const minx = (a.x < b.x) ? a.x : b.x;
+    float const maxx = (a.x < b.x) ? b.x : a.x;
+    float const miny = (a.y < b.y) ? a.y : b.y;
+    float const maxy = (a.y < b.y) ? b.y : a.y;
+    return pos.x >= minx && pos.x <= maxx && pos.y >= miny && pos.y <= maxy;
   }
 
   // check if a rectangle intersects with another in 2D space

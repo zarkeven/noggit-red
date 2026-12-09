@@ -2,7 +2,6 @@
 
 #include "ActionManager.hpp"
 #include <noggit/MapView.h>
-#include <cmath>
 
 using namespace Noggit;
 
@@ -18,7 +17,10 @@ Action* ActionManager::getCurrentAction() const
 
 void ActionManager::setCurrentAction(unsigned index)
 {
-  int index_diff = index - _undo_index;
+  if (_cur_action || _action_stack.empty())
+    return;
+
+  int const index_diff = static_cast<int>(index) - static_cast<int>(_undo_index);
 
   if (!index_diff)
     return;
@@ -30,7 +32,7 @@ void ActionManager::setCurrentAction(unsigned index)
   }
   else
   {
-    for (int i = 0; i < std::abs(index_diff); ++i)
+    for (int i = 0; i < -index_diff; ++i)
       redo();
   }
 }
@@ -48,6 +50,7 @@ unsigned ActionManager::limit() const
 
 void ActionManager::purge()
 {
+  _cur_action = nullptr;
   for (auto& action : _action_stack)
   {
     delete action;
@@ -66,11 +69,16 @@ Action* ActionManager::beginAction(MapView* map_view
 
   if (!(flags & eDO_NOT_WRITE_HISTORY))
   {
-    // clean canceled actions
+    // clean canceled actions (do not pop more than we have)
     if (_undo_index)
     {
-      for (unsigned i = 0; i < _undo_index; ++i)
+      unsigned const n = _undo_index < _action_stack.size()
+                       ? _undo_index
+                       : static_cast<unsigned>(_action_stack.size());
+      for (unsigned i = 0; i < n; ++i)
       {
+        if (_action_stack.empty())
+          break;
         delete _action_stack.back();
         _action_stack.pop_back();
         emit popBack();
@@ -103,14 +111,15 @@ Action* ActionManager::beginAction(MapView* map_view
 
 void ActionManager::endAction()
 {
-  assert(_cur_action && "ActionStack Error: endAction() called with no action running.");
+  if (!_cur_action)
+    return;
 
   _cur_action->finish();
   if (!(_cur_action->getFlags() & eDO_NOT_WRITE_HISTORY))
   {
     emit addedAction(_cur_action);
   }
-  else
+  else if (!_action_stack.empty())
   {
     _action_stack.pop_back();
   }
@@ -135,10 +144,12 @@ void ActionManager::endActionOnModalityMismatch(unsigned modality_controls)
     {
       emit addedAction(_cur_action);
     }
-    else
+    else if (!_action_stack.empty())
     {
       _action_stack.pop_back();
     }
+    // same contract as endAction(): listeners (Live Session) rely on seeing every finished action
+    emit onActionEnd(_cur_action);
     _cur_action = nullptr;
     emit currentActionChanged(_undo_index);
   }
@@ -146,18 +157,18 @@ void ActionManager::endActionOnModalityMismatch(unsigned modality_controls)
 
 void ActionManager::undo()
 {
-  assert(!_cur_action && "ActionStack Error: undo initiated while action is running.");
-
-  if (_action_stack.empty())
+  // No history, already at the oldest entry, or a stroke is still open.
+  if (_cur_action || _action_stack.empty() || _undo_index >= _action_stack.size())
     return;
 
-  int index = static_cast<int>(_action_stack.size()) - static_cast<int>(_undo_index) - 1;
-
-  if (index < 0)
+  std::size_t const index = _action_stack.size() - _undo_index - 1;
+  Action* action = _action_stack[index];
+  if (!action)
     return;
 
-  Action* action = _action_stack.at(index);
+  emit aboutToReplayAction(action);
   action->undo();
+  emit actionReplayed(action, false);
 
   _undo_index++;
   emit currentActionChanged(_undo_index);
@@ -165,18 +176,23 @@ void ActionManager::undo()
 
 void ActionManager::redo()
 {
-  assert(!_cur_action && "ActionStack Error: redo initiated while action is running.");
-
-  if (_action_stack.empty())
+  if (_cur_action || _action_stack.empty() || !_undo_index)
     return;
 
-  if (!_undo_index)
+  if (_undo_index > _action_stack.size())
     return;
 
-  unsigned index = static_cast<int>(_action_stack.size()) - static_cast<int>(_undo_index);
+  std::size_t const index = _action_stack.size() - _undo_index;
+  if (index >= _action_stack.size())
+    return;
 
-  Action* action = _action_stack.at(index);
+  Action* action = _action_stack[index];
+  if (!action)
+    return;
+
+  emit aboutToReplayAction(action);
   action->undo(true);
+  emit actionReplayed(action, true);
 
   _undo_index--;
   emit currentActionChanged(_undo_index);

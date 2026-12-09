@@ -3,6 +3,8 @@
 #include <noggit/AsyncLoader.h>
 #include <noggit/Model.h>
 #include <noggit/ModelInstance.h>
+#include <noggit/ModelManager.h>
+#include <noggit/rendering/ModelRender.hpp>
 #include <noggit/rendering/Primitives.hpp>
 #include <noggit/TextureManager.h>
 #include <noggit/Log.h>
@@ -11,6 +13,9 @@
 #include <noggit/WMOInstance.h>
 
 #include <math/frustum.hpp>
+#include <opengl/scoped.hpp>
+#include <opengl/shader.hpp>
+#include <opengl/texture.hpp>
 
 #include <cmath>
 #include <limits>
@@ -127,6 +132,9 @@ void PreviewRenderer::setModel(std::string const &filename)
   {
     auto& instance = _wmo_instances.emplace_back(filename, _context);
     instance.wmo->wait_until_loaded();
+    // Set 0 (DefaultGlobal) is often empty; pick the first MODS range with doodads
+    // so preview/offscreen thumbs actually instance WMO doodads.
+    instance.apply_suggested_doodad_set();
     instance.recalcExtents();
 
   }
@@ -232,7 +240,7 @@ void PreviewRenderer::draw()
   gl.blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
   // draw WMOs
-  std::unordered_map<std::string, std::vector<ModelInstance*>> _wmo_doodads;
+  std::unordered_map<Model*, std::vector<wmo_doodad_instance*>> _wmo_doodads;
 
   if (_draw_wmo.get() && !_wmo_instances.empty())
   {
@@ -259,6 +267,7 @@ void PreviewRenderer::draw()
       wmo_program.uniform("model_view", mv);
       wmo_program.uniform("projection", proj);
       wmo_program.uniform("camera", glm::vec3(_camera.position.x, _camera.position.y, _camera.position.z));
+      wmo_program.uniform("animtime", _animtime);
 
 
       for (auto& wmo_instance : _wmo_instances)
@@ -269,7 +278,7 @@ void PreviewRenderer::draw()
         wmo_instance.draw(
             wmo_program, model_view(), projection(), frustum, culldistance,
             _camera.position, _draw_boxes.get(), _draw_models.get() 
-            , false, false, 0, false, display_mode::in_3D
+            , false, false, static_cast<int>(_animtime), false, display_mode::in_3D
             , true, true, false, false
         );
 
@@ -280,7 +289,13 @@ void PreviewRenderer::draw()
           for (auto& pair : *doodads)
           {
             for (auto& doodad : pair.second)
-              _wmo_doodads[doodad.model->file_key().filepath()].push_back(&doodad);
+            {
+              if (doodad.need_matrix_update())
+              {
+                doodad.update_transform_matrix_wmo(&wmo_instance);
+              }
+              _wmo_doodads[doodad.model.get()].push_back(&doodad);
+            }
           }
         }
 
@@ -320,6 +335,44 @@ void PreviewRenderer::draw()
     std::vector<ModelInstance*> instance{ nullptr };
     std::vector<glm::mat4x4> instance_mtx{ glm::mat4x4(1)};
 
+    auto const draw_model_fx = [&](Model* model, std::vector<glm::mat4x4> const& fx_instances)
+    {
+      if (!model || !_draw_particles.get() || !_draw_animated.get())
+      {
+        return;
+      }
+
+      if (_m2_particles_program && model->renderer()->hasParticles())
+      {
+        OpenGL::Scoped::bool_setter<GL_CULL_FACE, GL_FALSE> const cull;
+        OpenGL::Scoped::depth_mask_setter<GL_FALSE> const depth_mask;
+        OpenGL::Scoped::use_program particles_shader {*_m2_particles_program.get()};
+        particles_shader.uniform("model_view_projection", mvp);
+        particles_shader.uniform("tex", 0);
+        particles_shader.uniform("tex1", 1);
+        particles_shader.uniform("tex2", 2);
+        OpenGL::texture::set_active_texture(0);
+        model->renderer()->drawParticles(mv, particles_shader, fx_instances);
+      }
+
+      if (_m2_ribbons_program && model->renderer()->hasRibbons())
+      {
+        OpenGL::Scoped::bool_setter<GL_CULL_FACE, GL_FALSE> const cull;
+        OpenGL::Scoped::depth_mask_setter<GL_FALSE> const depth_mask;
+        OpenGL::Scoped::use_program ribbon_shader {*_m2_ribbons_program.get()};
+        ribbon_shader.uniform("model_view_projection", mvp);
+        ribbon_shader.uniform("tex", 0);
+        OpenGL::texture::set_active_texture(0);
+        gl.blendFunc(GL_SRC_ALPHA, GL_ONE);
+        model->renderer()->drawRibbons(ribbon_shader, fx_instances);
+      }
+
+      gl.blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+      gl.disable(GL_BLEND);
+      gl.depthMask(GL_TRUE);
+      gl.enable(GL_DEPTH_TEST);
+    };
+
     for (auto& model_instance : _model_instances)
     {
       model_instance.model->wait_until_loaded();
@@ -344,18 +397,25 @@ void PreviewRenderer::draw()
         , true
         , false
       );
+
+      draw_model_fx(model_instance.model.get(), instance_mtx);
     }
 
     for (auto& it : _wmo_doodads)
     {
+      if (!it.first || it.second.empty())
+      {
+        continue;
+      }
+
       instance_mtx.clear();
       
-      for (auto& instance : it.second)
+      for (auto* instance : it.second)
       {
         instance_mtx.push_back(instance->transformMatrix());
       }
 
-      it.second[0]->model->renderer()->draw(
+      it.first->renderer()->draw(
           mv
           , instance_mtx
           , m2_shader
@@ -372,6 +432,8 @@ void PreviewRenderer::draw()
           , false
           , false
       );
+
+      draw_model_fx(it.first, instance_mtx);
     }
 
 
@@ -387,7 +449,9 @@ void PreviewRenderer::draw()
 
       for (auto& it : model_boxes_to_draw)
       {
-        glm::vec4 color = it.first->is_hidden()
+        glm::vec4 color = it.first->loading_failed()
+                          ? glm::vec4(1.f, 0.f, 1.f, 1.f)
+                          : it.first->is_hidden()
                                 ? glm::vec4(0.f, 0.f, 1.f, 1.f)
                                 : ( it.first->use_fake_geometry()
                                     ? glm::vec4(1.f, 0.f, 0.f, 1.f)
@@ -404,46 +468,6 @@ void PreviewRenderer::draw()
 
   gl.bindVertexArray(0);
   gl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-
-  // model particles
-
-  /*
-  if (_draw_animated.get() && !model_with_particles.empty())
-  {
-    OpenGL::Scoped::bool_setter<GL_CULL_FACE, GL_FALSE> const cull;
-    OpenGL::Scoped::depth_mask_setter<GL_FALSE> const depth_mask;
-
-    OpenGL::Scoped::use_program particles_shader {*_m2_particles_program.get()};
-
-    particles_shader.uniform("model_view_projection", mvp);
-    particles_shader.uniform("tex", 0);
-    OpenGL::texture::set_active_texture(0);
-
-    for (auto& it : model_with_particles)
-    {
-      it.first->draw_particles(model_view().transposed(), particles_shader, it.second);
-    }
-  }
-
-  if (_draw_animated.get() && !model_with_particles.empty())
-  {
-    OpenGL::Scoped::bool_setter<GL_CULL_FACE, GL_FALSE> const cull;
-    OpenGL::Scoped::depth_mask_setter<GL_FALSE> const depth_mask;
-
-    OpenGL::Scoped::use_program ribbon_shader {*_m2_ribbons_program.get()};
-
-    ribbon_shader.uniform("model_view_projection", mvp);
-    ribbon_shader.uniform("tex", 0);
-
-    gl.blendFunc(GL_SRC_ALPHA, GL_ONE);
-
-    for (auto& it : model_with_particles)
-    {
-      it.first->draw_ribbons(ribbon_shader, it.second);
-    }
-  }
-
-  */
 
   gl.enable(GL_BLEND);
   gl.blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -669,17 +693,12 @@ void PreviewRenderer::upload()
     OpenGL::Scoped::use_program m2_box_shader{ *_m2_box_program.get() };
   }
 
-
-  /*
-  
-
   _m2_ribbons_program.reset
   (new OpenGL::program
     { { GL_VERTEX_SHADER,   OpenGL::shader::src_from_qrc("ribbon_vs") }
         , { GL_FRAGMENT_SHADER, OpenGL::shader::src_from_qrc("ribbon_fs") }
     }
   );
-  
 
   _m2_particles_program.reset
   (new OpenGL::program
@@ -687,8 +706,6 @@ void PreviewRenderer::upload()
         , { GL_FRAGMENT_SHADER, OpenGL::shader::src_from_qrc("particle_fs") }
     }
   );
-
-  */
 
   // wmo
   
@@ -716,25 +733,43 @@ void PreviewRenderer::upload()
 
   // liquid
   _liquid_texture_manager.upload();
-  _liquid_program.reset
-    (new OpenGL::program
-      { { GL_VERTEX_SHADER,   OpenGL::shader::src_from_qrc("liquid_vs") }
-          , { GL_FRAGMENT_SHADER, OpenGL::shader::src_from_qrc("liquid_fs") }
-      }
-    );
+  _liquid_program.reset();
+  try
+  {
+    _liquid_program.reset
+      (new OpenGL::program
+        { { GL_VERTEX_SHADER,   OpenGL::shader::src_from_qrc("liquid_vs") }
+            , { GL_FRAGMENT_SHADER, OpenGL::shader::src_from_qrc("liquid_fs") }
+        }
+      );
+  }
+  catch (std::exception const& e)
+  {
+    LogError << "PreviewRenderer: liquid shader failed to compile: " << e.what() << std::endl;
+    _liquid_program.reset();
+  }
 
+  if (_liquid_program)
   {
     OpenGL::Scoped::use_program liquid_render{ *_liquid_program.get() };
 
     //setupLiquidChunkBuffers();
     //setupLiquidChunkVAO(liquid_render);
 
-    static std::vector<int> samplers{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    static std::vector<int> samplers{ 2, 3, 4, 5, 6, 7 };
 
+    liquid_render.bind_uniform_block("matrices", 0);
     liquid_render.bind_uniform_block("lighting", 1);
     liquid_render.bind_uniform_block("liquid_layers_params", 4);
     liquid_render.uniform("vertex_data", 0);
+    liquid_render.uniform("scene_depth", 1);
+    liquid_render.uniform("scene_color", 8);
     liquid_render.uniform("texture_samplers", samplers);
+    liquid_render.uniform("use_scene_depth", 0);
+    liquid_render.uniform("use_scene_color", 0);
+    liquid_render.uniform("depth_viewport", glm::vec4(0.f, 0.f, 1.f, 1.f));
+    liquid_render.uniform("inv_view_proj", glm::mat4x4(1.f));
+    liquid_render.uniform("camera", glm::vec3(0.f, 0.f, 0.f));
 
   }
 

@@ -12,6 +12,7 @@ class QComboBox;
 class QDoubleSpinBox;
 class QGroupBox;
 class QLabel;
+class QListWidget;
 class QSettings;
 class QSlider;
 class World;
@@ -104,7 +105,7 @@ namespace Noggit
       QDoubleSpinBox* _drag_selection_depth_spin;
 
       QGroupBox* _wmo_group;
-      QComboBox* _doodadSetSelector;
+      QListWidget* _doodadSetList;
       QComboBox* _nameSetSelector;
 
       QGroupBox* _light_group;
@@ -123,6 +124,7 @@ namespace Noggit
       std::vector<selection_type> _model_instance_created;
       
       void update_clipboard();
+      void apply_doodad_set_list_to_selection();
 
       void showImportModels();
       void SaveObjecttoTXT (World*);

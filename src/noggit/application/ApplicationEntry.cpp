@@ -51,6 +51,9 @@ int main(int argc, char *argv[])
   QApplication q_application (argc, argv);
   q_application.setApplicationName ("Noggit");
   q_application.setOrganizationName ("Noggit");
+  // Windows Qt suffixes window titles with applicationDisplayName (falling back to
+  // applicationName). Keep the product name only at the start of titles we set.
+  q_application.setApplicationDisplayName(QString());
 
   auto parser = ProcessCommandLine();
   parser->process(q_application);

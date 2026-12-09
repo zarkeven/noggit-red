@@ -3,8 +3,9 @@
 #pragma once
 
 #include <glm/vec3.hpp>
-#include <cstdint>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 
 union mcnk_flags
 {
@@ -36,8 +37,9 @@ enum eMPHDFlags
   FLAG_UPSIDEDOWN_GROUND = 0x0020,
   FLAG_UNK_0x0040 = 0x0040,
   FLAG_HEIGHT_TEXTURING = 0x0080,
-  FLAG_UNK_0X0100 = 0x0100,
-  FLAG_HAS_MAID = 0x0200
+  FLAG_LOAD_LOD_ADT = 0x0100,      // wowlib load_lod_adt: load _lod.adt (Legion+)
+  FLAG_HAS_MAID = 0x0200,
+  FLAG_LOD_ADT_RENDER = 0x8000     // wowlib unk_0x8000: required for _lod.adt / distant textures
 };
 
 enum eMCLYFlags
@@ -63,6 +65,13 @@ inline constexpr float TEXDETAILSIZE = (CHUNKSIZE / 64.0f);
 inline constexpr float ZEROPOINT = (32.0f * (TILESIZE));
 
 static constexpr double TILE_RADIUS = 754.24723326565069269423398624517; //sqrt(2 * (533.33333)^2)
+//! Camera far clip / view distance. Terrain still draws this far; distance fog
+//! reaches full opacity earlier (see kModernDistanceFogEndYards).
+inline constexpr float kModernViewDistanceYards = 10000.f;
+//! Linear distance fog hits 1.0 here. Noggit's 10000-yard far plane is much
+//! farther than those Boralus/Tiragarde peaks, so using the far clip as FogEnd
+//! left them only ~25% fogged. Past this, fragments stay fully fog-colored.
+inline constexpr float kModernDistanceFogEndYards = 3000.f;
 inline constexpr double MAPCHUNK_RADIUS = 47.140452079103168293389624140323; //sqrt((533.33333/16)^2 + (533.33333/16)^2)
 
 struct MHDR
@@ -123,6 +132,11 @@ struct ENTRY_MODF
   uint16_t  nameSet;
   uint16_t  scale;
 };
+
+//! wowlib MapObjDefFlags::entry_is_fdid — nameID is a FileDataID (Legion+).
+inline constexpr std::uint16_t k_modf_entry_is_fdid = 0x8;
+//! wowlib MapObjDefFlags::use_sets_from_mwds — doodadSet is an MWDR index (Shadowlands+).
+inline constexpr std::uint16_t k_modf_use_sets_from_mwds = 0x80;
 
 struct MapChunkHeader {
   mcnk_flags flags;
@@ -341,18 +355,23 @@ struct mclq
 
 struct MPHD
 {
-  uint32_t flags;
-  //! WotLK: second MPHD dword. Retail (≥8.1): @ref lgtFileDataID is the *second* dword on disk (no `something`).
-  uint32_t something;
-  //! `_lgt.wdt` FileDataID (retail ≥8.1). On disk immediately after `flags` for modern WDTs.
-  uint32_t lgtFileDataID;
-  uint32_t occFileDataID;
-  uint32_t fogsFileDataID;
-  uint32_t mpvFileDataID;
-  uint32_t texFileDataID;
-  uint32_t wdlFileDataID;
+  uint32_t flags = 0;
+  //! WotLK: second MPHD dword. Zeroed when loading retail ≥8.1 WDTs (wowlib SMMapHeader).
+  uint32_t something = 0;
+  //! Retail ≥8.1 FileDataIDs (on disk immediately after `flags`: lgt, occ, fogs, mpv, tex, wdl, pd4).
+  uint32_t lgtFileDataID = 0;
+  uint32_t occFileDataID = 0;
+  uint32_t fogsFileDataID = 0;
+  uint32_t mpvFileDataID = 0;
+  uint32_t texFileDataID = 0;
+  uint32_t wdlFileDataID = 0;
+  //! Retail 8th MPHD dword. Not part of the WotLK on-disk layout; omitted from WotLK writes.
+  uint32_t pd4FileDataID = 0;
 };
-static_assert(sizeof(MPHD) == 32, "MPHD must remain 32 bytes for WDT I/O");
+//! Both WotLK and retail MPHD chunks are 32 bytes on disk (wowlib `SMMapHeader`).
+inline constexpr std::uint32_t MPHD_ON_DISK_SIZE = 32;
+static_assert(offsetof(MPHD, pd4FileDataID) == MPHD_ON_DISK_SIZE,
+              "pd4FileDataID must sit after the 32-byte on-disk MPHD prefix");
 
 struct mtxf_entry
 {
@@ -365,3 +384,13 @@ struct mtxf_entry
     */
     uint32_t unused : 31;
 };
+
+//! MoP+ MTXP: one record per MTEX entry (wowlib SMTextureParams).
+struct mtxp_entry
+{
+  uint32_t flags = 0;
+  float height_scale = 0.f;
+  float height_offset = 1.f;
+  uint32_t padding = 0;
+};
+static_assert(sizeof(mtxp_entry) == 0x10);

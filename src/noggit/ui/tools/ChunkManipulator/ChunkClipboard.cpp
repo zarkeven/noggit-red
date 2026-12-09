@@ -229,7 +229,11 @@ void ChunkClipboard::copySelected(glm::vec3 const& pos)
 
     if (chunk_copy_flags_test(flags, ChunkCopyFlags::HOLES))
     {
-      chunk_cache.holes = chunk->holes;
+      chunk_cache.holes = ChunkHolesCache{
+        chunk->holes
+      , chunk->_holes_high_res
+      , chunk->header_flags.flags.high_res_holes != 0
+      };
     }
 
     if (chunk_copy_flags_test(flags, ChunkCopyFlags::FLAGS))
@@ -505,7 +509,9 @@ void ChunkClipboard::pasteSelection(glm::vec3 const& pos, ChunkPasteFlags flags,
     {
       if (undo_action)
         undo_action->registerChunkHoleChange(chunk);
-      chunk->holes = *cache.holes;
+      chunk->holes = cache.holes->holes;
+      chunk->_holes_high_res = cache.holes->holes_high_res;
+      chunk->header_flags.flags.high_res_holes = cache.holes->high_res_holes ? 1u : 0u;
       chunk->registerChunkUpdate(ChunkUpdateFlags::HOLES);
     }
 
@@ -521,6 +527,8 @@ void ChunkClipboard::pasteSelection(glm::vec3 const& pos, ChunkPasteFlags flags,
       if (undo_action)
         undo_action->registerChunkFlagChange(chunk);
       chunk->header_flags = *cache.flags;
+      if (cache.holes)
+        chunk->header_flags.flags.high_res_holes = cache.holes->high_res_holes ? 1u : 0u;
       chunk->registerChunkUpdate(ChunkUpdateFlags::FLAGS);
     }
 

@@ -147,7 +147,7 @@ if (WIN32)
   endif()
 endif()
 
-FIND_PACKAGE(Qt5 COMPONENTS Widgets OpenGLExtensions Gui Network Xml Multimedia REQUIRED)
+FIND_PACKAGE(Qt5 COMPONENTS Widgets OpenGLExtensions Gui Network Xml Multimedia Svg REQUIRED)
 
 IF(USE_SQL)
   FIND_LIBRARY(MYSQL_LIBRARY NAMES libmysql
@@ -201,11 +201,20 @@ IF(NOGGIT_LOGTOCONSOLE)
   ADD_DEFINITIONS(-DDEBUG__LOGGINGTOCONSOLE)
 ENDIF(NOGGIT_LOGTOCONSOLE)
 
-# Disable opengl error log
-OPTION(NOGGIT_OPENGL_ERROR_CHECK "Enable OpenGL error check ?" ON)
+# Checking for OpenGL errors costs two glGetError() driver round-trips around
+# every single GL call. In draw-call-heavy scenes that dominates frame time, so
+# optimized configurations opt out unless explicitly asked not to.
+OPTION(NOGGIT_OPENGL_ERROR_CHECK "Check for OpenGL errors after every GL call (Debug configuration only)" ON)
+OPTION(NOGGIT_OPENGL_ERROR_CHECK_IN_RELEASE "Also check for OpenGL errors in optimized configurations (severe slowdown)" OFF)
+
 IF(NOT NOGGIT_OPENGL_ERROR_CHECK)
-  MESSAGE(STATUS "OpenGL error check disabled.")
-  ADD_DEFINITIONS(-DNOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS)
+  MESSAGE(STATUS "OpenGL error check disabled in all configurations.")
+  ADD_COMPILE_DEFINITIONS(NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS)
+ELSEIF(NOGGIT_OPENGL_ERROR_CHECK_IN_RELEASE)
+  MESSAGE(STATUS "OpenGL error check enabled in all configurations (expect a severe slowdown).")
+ELSE()
+  MESSAGE(STATUS "OpenGL error check enabled for the Debug configuration only.")
+  ADD_COMPILE_DEFINITIONS($<$<NOT:$<CONFIG:Debug>>:NOGGIT_DO_NOT_CHECK_FOR_OPENGL_ERRORS>)
 ENDIF()
 
 includePlatform("postfind")
@@ -380,6 +389,7 @@ TARGET_LINK_LIBRARIES (noggit
   Qt5::Xml
   Qt5::Network
   Qt5::Multimedia
+  Qt5::Svg
   ColorWidgets-qt5
   FramelessHelper
   qt_imgui_widgets
@@ -443,6 +453,16 @@ ENDIF()
 
 SET_PROPERTY(TARGET noggit PROPERTY AUTOMOC ON)
 
+# Live Session server (VPS mode), a separate executable built with every noggit build.
+# See src/noggit-server/CMakeLists.txt (it also builds standalone, e.g. on Ubuntu).
+# Its own folder next to noggit.exe: bin/<config>/Server/ holds the server, the Qt DLLs it needs
+# and its ServerConfig/ folder, so the folder can be copied anywhere as is.
+# (the Qt DLLs are copied there by src/noggit-server/CMakeLists.txt)
+SET(NOGGIT_SERVER_OLD_EXE "${CMAKE_BINARY_DIR}/${EXECUTABLE_OUTPUT_PATH}/$<CONFIG>/noggit-server.exe")
+ADD_SUBDIRECTORY(src/noggit-server)
+ADD_DEPENDENCIES(noggit noggit-server)
+SET_TARGET_PROPERTIES(noggit-server PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/${EXECUTABLE_OUTPUT_PATH}/$<CONFIG>/Server")
+
 IF(APPLE)
   TARGET_INCLUDE_DIRECTORIES(noggit PRIVATE /usr/local/Cellar/llvm/13.0.0_2/include/c++/v1/)
   TARGET_LINK_LIBRARIES(noggit /usr/local/Cellar/llvm/13.0.0_2/lib/libc++.1.0.dylib)
@@ -479,6 +499,18 @@ ELSE()
   SET(NOGGIT_GIT_VERSION_STRING "1.00")
   CONFIGURE_FILE("${_noggit_revision_template_file}" "${_noggit_revision_output_file}" @ONLY)
 ENDIF()
+
+# Build number: the auto-build hook (tools/auto-build.ps1) rewrites
+# noggit_build_number.h with the number from build_number.txt before every build.
+# Configure only seeds the header when it does not exist yet (0 = unnumbered build),
+# so changing the number never forces a CMake re-configure.
+SET(_noggit_build_number_dir "${CMAKE_BINARY_DIR}/build_number_output")
+SET(_noggit_build_number_header "${_noggit_build_number_dir}/noggit_build_number.h")
+IF(NOT EXISTS "${_noggit_build_number_header}")
+  FILE(WRITE "${_noggit_build_number_header}" "#pragma once\n#define NOGGIT_BUILD_NUMBER 0\n")
+ENDIF()
+TARGET_INCLUDE_DIRECTORIES(noggit PRIVATE "${_noggit_build_number_dir}")
+TARGET_INCLUDE_DIRECTORIES(noggit-server PRIVATE "${_noggit_build_number_dir}")
 
 IF(APPLE)
   TARGET_LINK_LIBRARIES (noggit "-framework Cocoa" "-framework AppKit" "-framework Foundation")

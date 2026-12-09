@@ -53,7 +53,7 @@ namespace Noggit
       void syncVertexColorPaletteWithMap();
 
       void changeShader (World*, glm::vec3 const& pos, float dt, bool add);
-      void pickColor(World* world, glm::vec3 const& pos);
+      void pickColor(World* world, glm::vec3 const& pos, float nearest_in_radius = 0.f);
       void addColorToPalette();
 
       void changeRadius(float change);

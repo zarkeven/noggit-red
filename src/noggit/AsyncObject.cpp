@@ -55,6 +55,13 @@
   }
 }
 
+void AsyncObject::begin_reload()
+{
+  std::lock_guard<std::mutex> const lock(_mutex);
+  finished.store(false);
+  _loading_failed.store(false, std::memory_order_release);
+}
+
  void AsyncObject::error_on_loading()
 {
   // Make this idempotent so repeated failures (e.g. draw exceptions every frame) don't spam logs

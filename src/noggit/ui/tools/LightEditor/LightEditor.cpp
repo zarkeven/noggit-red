@@ -268,17 +268,19 @@ LightEditor::LightEditor(MapView* map_view, QWidget* parent)
 	GetSelectedSkyButton->setIcon(Noggit::Ui::FontAwesomeIcon(Noggit::Ui::FontAwesome::cog));
 	light_selection_layout->addWidget(GetSelectedSkyButton);
 
-	QPushButton* addNewSkyButton = new QPushButton("(IN DEV) Duplicate selected(create new)", this);
+	QPushButton* addNewSkyButton = new QPushButton("Duplicate selected (experimental)", this);
 	addNewSkyButton->setIcon(Noggit::Ui::FontAwesomeIcon(Noggit::Ui::FontAwesome::plus));
 	light_selection_layout->addWidget(addNewSkyButton);
 
 	QPushButton* deleteSkyButton = new QPushButton("(IN DEV) delete light", this);
 	deleteSkyButton->setIcon(Noggit::Ui::FontAwesomeIcon(Noggit::Ui::FontAwesome::times));
 	light_selection_layout->addWidget(deleteSkyButton);
+	deleteSkyButton->setVisible(false); // handler not implemented yet
 
 	QPushButton* portToSkyButton = new QPushButton("(IN DEV) port to light", this);
 	portToSkyButton->setIcon(Noggit::Ui::FontAwesomeIcon(Noggit::Ui::FontAwesome::running));
 	light_selection_layout->addWidget(portToSkyButton);
+	portToSkyButton->setVisible(false); // handler not implemented yet
 
 	light_selection_layout->addStretch();
 
@@ -1039,12 +1041,12 @@ void Noggit::Ui::Tools::LightEditor::updateLightningInfo()
 	}
 	// float params
 	{
-		float fog_distance = skies->fog_distance_end();
+		float fog_distance = skies->has_distance_fog() ? skies->fog_distance_end() : 0.f;
 		_lightning_info_dialog->_current_lightning_floats_labels[SKY_FOG_DISTANCE]->setText(QString::number(fog_distance, 'f', 2));
 
 		// actual value in storage is multiplier, not start distance
-		float fog_multiplier = skies->fog_distance_multiplier();
-		float fog_start_distance = skies->fog_distance_start();
+		float fog_multiplier = skies->has_distance_fog() ? skies->fog_distance_multiplier() : 0.f;
+		float fog_start_distance = skies->has_distance_fog() ? skies->fog_distance_start() : 0.f;
 		// display format : 16000 (0.1)
 		QString formattedString = QString("%1 (%2)").arg(QString::number(fog_multiplier, 'f', 2)).arg(QString::number(fog_start_distance, 'f', 2));
 		auto debug_str = formattedString.toStdString();
@@ -1228,14 +1230,12 @@ void LightEditor::load_light_param(int param_id)
 	}
 	skybox_model_lineedit->setEnabled(true);
 	
-	skybox_flag_1->setChecked(false);
-	skybox_flag_2->setChecked(false);
-
-	if (sky_param->skyboxFlags & (1 << 0))
-	  skybox_flag_1->setChecked(true);
-
-	if (sky_param->skyboxFlags & (1 << 1))
-	  skybox_flag_1->setChecked(true);
+	skybox_flag_1->blockSignals(true);
+	skybox_flag_2->blockSignals(true);
+	skybox_flag_1->setChecked((sky_param->skyboxFlags & (1 << 0)) != 0);
+	skybox_flag_2->setChecked((sky_param->skyboxFlags & (1 << 1)) != 0);
+	skybox_flag_1->blockSignals(false);
+	skybox_flag_2->blockSignals(false);
 
 	skybox_flag_1->setEnabled(true);
 	skybox_flag_2->setEnabled(true);

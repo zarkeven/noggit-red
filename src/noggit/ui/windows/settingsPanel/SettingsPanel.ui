@@ -352,7 +352,7 @@
                           <double>100.000000000000000</double>
                          </property>
                          <property name="value">
-                          <double>2000.000000000000000</double>
+                          <double>10000.000000000000000</double>
                          </property>
                         </widget>
                        </item>
@@ -809,6 +809,9 @@
                    <property name="enabled">
                     <bool>true</bool>
                    </property>
+                   <property name="toolTip">
+                    <string>WotLK (monolithic ADT) projects only. Shadowlands split ADTs always save liquids as MH2O.</string>
+                   </property>
                    <property name="text">
                     <string/>
                    </property>
@@ -1071,7 +1074,7 @@
                <item row="3" column="1">
                 <widget class="QLineEdit" name="_discord_large_image_text_field">
                  <property name="placeholderText">
-                  <string>Noggit Red</string>
+                  <string>Noggit Slop</string>
                  </property>
                 </widget>
                </item>
@@ -1262,6 +1265,38 @@
                   </widget>
                  </item>
                 </layout>
+               </item>
+               <item row="1" column="0">
+                <widget class="QLabel" name="label_ingame_live_preview_idle">
+                 <property name="text">
+                  <string>Live preview interval while editing (sec)</string>
+                 </property>
+                 <property name="toolTip">
+                  <string>Live preview writes changed ADTs as soon as an edit ends. During a brush stroke it also writes them this often, so the client updates while you work. Lower is closer to real time but costs more frame time. Enable from File → Semi-live in-game preview.</string>
+                 </property>
+                </widget>
+               </item>
+               <item row="1" column="1">
+                <widget class="QDoubleSpinBox" name="_ingame_live_preview_idle_sec">
+                 <property name="decimals">
+                  <number>2</number>
+                 </property>
+                 <property name="minimum">
+                  <double>0.1</double>
+                 </property>
+                 <property name="maximum">
+                  <double>5.0</double>
+                 </property>
+                 <property name="singleStep">
+                  <double>0.1</double>
+                 </property>
+                 <property name="value">
+                  <double>0.5</double>
+                 </property>
+                 <property name="toolTip">
+                  <string>How often changed tiles are written and reloaded in the client during a stroke.</string>
+                 </property>
+                </widget>
                </item>
               </layout>
              </item>

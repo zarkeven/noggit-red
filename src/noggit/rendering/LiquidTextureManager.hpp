@@ -9,21 +9,9 @@
 
 #include <external/tsl/robin_map.h>
 #include <external/glm/vec2.hpp>
+#include <external/glm/vec3.hpp>
 
-#include <tuple>
-
-/*
-template<typename ... Args>
-std::string string_format(const std::string& format, Args ... args)
-{
-    int size_s = std::snprintf(nullptr, 0, format.c_str(), args ...) + 1; // Extra space for '\0'
-    if (size_s <= 0) { throw std::runtime_error("Error during formatting."); }
-    auto size = static_cast<size_t>(size_s);
-    auto buf = std::make_unique<char[]>(size);
-    std::snprintf(buf.get(), size, format.c_str(), args ...);
-    return std::string(buf.get(), buf.get() + size - 1); // We don't want the '\0' inside
-}
-*/
+#include <array>
 
 namespace Noggit::Rendering
 {
@@ -34,7 +22,21 @@ namespace Noggit::Rendering
     explicit LiquidTextureManager(Noggit::NoggitRenderContext context);
     LiquidTextureManager() = delete;
 
-    using LiquidTextureProfile = std::tuple<GLuint, glm::vec2, int, unsigned>;
+    static constexpr int k_slot_count = 6;
+
+    // Client LiquidType.texture[6] / LiquidTypeXTexture OrderIndex 0-5.
+    struct LiquidTextureProfile
+    {
+      std::array<GLuint, k_slot_count> slot {};
+      std::array<unsigned, k_slot_count> slot_frames {};
+      glm::vec2 anim {0.f, 0.f};
+      glm::vec2 anim2 {0.f, 0.f};
+      glm::vec3 param345 {0.f, 0.f, 0.f};
+      int type = 0;
+      unsigned material_id = 1;
+      unsigned color0 = 0;
+      unsigned color1 = 0;
+    };
 
     void upload();
     void unload();
@@ -44,10 +46,13 @@ namespace Noggit::Rendering
     //! Exact liquid type profile, else id 1, else any loaded profile.
     [[nodiscard]] LiquidTextureProfile const* findProfile(unsigned liquid_type_id) const;
 
+    //! 1x1 black array bound on unused slots so sampler[6] is always valid.
+    [[nodiscard]] GLuint dummySlot() const { return _dummy_slot; }
+
   private:
     bool _uploaded = false;
+    GLuint _dummy_slot = 0;
 
-    // liquidTypeRecID : (array, (animation_x, animation_y), liquid_type)
     tsl::robin_map<unsigned, LiquidTextureProfile> _texture_frames_map;
 
     Noggit::NoggitRenderContext _context;

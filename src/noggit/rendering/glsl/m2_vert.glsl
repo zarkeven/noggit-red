@@ -20,11 +20,14 @@ in uvec4 bones_indices;
 
 uniform samplerBuffer bone_matrices;
 
-out vec2 uv1;
-out vec2 uv2;
+out vec2 vary_uv1;
+out vec2 vary_uv2;
+out vec2 vary_uv3;
+out vec2 vary_uv4;
 out float camera_dist;
 out vec3 norm;
 out vec3 world_pos;
+out float edge_fade_factor;
 
 uniform mat4 model_view;
 uniform mat4 projection;
@@ -32,11 +35,18 @@ uniform mat4 projection;
 
 uniform int tex_unit_lookup_1;
 uniform int tex_unit_lookup_2;
+uniform int tex_unit_lookup_3;
+uniform int tex_unit_lookup_4;
 
 uniform mat4 tex_matrix_1;
 uniform mat4 tex_matrix_2;
+uniform mat4 tex_matrix_3;
+uniform mat4 tex_matrix_4;
 
 uniform bool anim_bones;
+
+// The batch's shader table entry uses a Diffuse_EdgeFade_* vertex shader.
+uniform int edge_fade;
 
 // Bit 0: apply chunk UV to texcoord path for texture unit 1; bit 1: for unit 2 (see ModelRender / terrain bind).
 uniform int terrain_uv_mask;
@@ -52,12 +62,25 @@ vec2 sphere_map(vec3 vert, vec3 norm)
   return ((normalize(temp).xy * 0.5) + vec2(0.5));
 }
 
+// The client's edgeScan: fades a batch out as it turns edge-on to the viewer. Both
+// arguments are in view space, where the camera sits at the origin, so -normalize(pos)
+// points back at it. Faces more than ~67 degrees off-axis reach zero.
+float edge_scan(vec3 view_pos, vec3 view_normal)
+{
+  float facing = clamp(dot(-normalize(view_pos), view_normal), 0.0, 1.0);
+  return clamp(2.7 * facing * facing - 0.4, 0.0, 1.0);
+}
+
 vec2 chunk_terrain_uv(vec3 world_pos)
 {
   return clamp((world_pos.xz - terrain_chunk_corner_xz) / vec2(kWoWChunksize), vec2(0.0), vec2(1.0));
 }
 
-vec2 get_texture_uv(int tex_unit_lookup, vec3 vert, vec3 norm, vec3 world_pos, mat4 inst_transform)
+// `tex_matrix` is the layer's own UV animation; `tex_unit_lookup` only chooses which of
+// the two vertex UV sets feeds it. Layers 2 and 3 exist for the crossfade combiners,
+// whose client vertex shader is Diffuse_T1_T1_T1_T2 — three layers sharing UV set 1 with
+// different matrices, then one on UV set 2.
+vec2 get_texture_uv(int tex_unit_lookup, mat4 tex_matrix, vec3 vert, vec3 norm, vec3 world_pos, mat4 inst_transform)
 {
   if(tex_unit_lookup == 0)
   {
@@ -69,7 +92,9 @@ vec2 get_texture_uv(int tex_unit_lookup, vec3 vert, vec3 norm, vec3 world_pos, m
     {
       return chunk_terrain_uv(world_pos);
     }
-    return (transpose(tex_matrix_1) * vec4(texcoord1, 0.0, 1.0)).xy;
+    // glm::translate stores the offset in column 3. Extra transpose moved it
+    // into the unused 4th row, so TextureAnim UV scrolls (waterfalls, etc.) froze.
+    return (tex_matrix * vec4(texcoord1, 0.0, 1.0)).xy;
   }
   else if(tex_unit_lookup == 2)
   {
@@ -77,7 +102,7 @@ vec2 get_texture_uv(int tex_unit_lookup, vec3 vert, vec3 norm, vec3 world_pos, m
     {
       return chunk_terrain_uv(world_pos);
     }
-    return (transpose(tex_matrix_2) * vec4(texcoord2, 0.0, 1.0)).xy;
+    return (tex_matrix * vec4(texcoord2, 0.0, 1.0)).xy;
   }
   else if(tex_unit_lookup == 4)
   {
@@ -111,18 +136,32 @@ mat4 get_bone_matrix(uint bone_index)
 
 void main()
 {
-  mat4 boneTransformMat = mat4(0);
+  mat4 boneTransformMat = mat4(1.0);
 
   if (anim_bones)
   {
-    boneTransformMat += (float(bones_weight.x) / 255.0) * get_bone_matrix(bones_indices.x);
-    boneTransformMat += (float(bones_weight.y) / 255.0) * get_bone_matrix(bones_indices.y);
-    boneTransformMat += (float(bones_weight.z) / 255.0) * get_bone_matrix(bones_indices.z);
-    boneTransformMat += (float(bones_weight.w) / 255.0) * get_bone_matrix(bones_indices.w);
-  }
-  else
-  {
-    boneTransformMat = mat4(1);
+    // wowlib: the four weights sum to 255. Unweighted verts (common on static
+    // canopy geosets of otherwise skinned trees) must stay in bind pose — a
+    // zero matrix makes clip-space w=0 and the vertex shader throws them off
+    // screen. Remainder goes to bone 0, matching the client.
+    float wx = float(bones_weight.x);
+    float wy = float(bones_weight.y);
+    float wz = float(bones_weight.z);
+    float ww = float(bones_weight.w);
+    float wsum = wx + wy + wz + ww;
+    if (wsum >= 0.5)
+    {
+      boneTransformMat = mat4(0.0);
+      boneTransformMat += (wx / 255.0) * get_bone_matrix(bones_indices.x);
+      boneTransformMat += (wy / 255.0) * get_bone_matrix(bones_indices.y);
+      boneTransformMat += (wz / 255.0) * get_bone_matrix(bones_indices.z);
+      boneTransformMat += (ww / 255.0) * get_bone_matrix(bones_indices.w);
+      float rem = 255.0 - wsum;
+      if (rem > 0.5)
+      {
+        boneTransformMat += (rem / 255.0) * get_bone_matrix(0u);
+      }
+    }
   }
 
   mat4 worldMatrix = transform * boneTransformMat;
@@ -131,14 +170,17 @@ void main()
 
   vec4 world_vertex = worldMatrix * vec4(pos, 1.0);
 
-  if (any(isnan(world_vertex.xyz)) || any(isinf(world_vertex.xyz)))
+  if (any(isnan(world_vertex)) || any(isinf(world_vertex)) || abs(world_vertex.w) < 1e-8)
   {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     norm = vec3(0.0, 1.0, 0.0);
     world_pos = vec3(0.0);
-    uv1 = vec2(0.0);
-    uv2 = vec2(0.0);
+    vary_uv1 = vec2(0.0);
+    vary_uv2 = vec2(0.0);
+    vary_uv3 = vec2(0.0);
+    vary_uv4 = vec2(0.0);
     camera_dist = 0.0;
+    edge_fade_factor = 1.0;
     return;
   }
 
@@ -148,8 +190,15 @@ void main()
   norm = normalize(normMatrix * normal);
   world_pos = world_vertex.xyz;
 
-  uv1 = get_texture_uv(tex_unit_lookup_1, vertex.xyz, norm, world_pos, transform);
-  uv2 = get_texture_uv(tex_unit_lookup_2, vertex.xyz, norm, world_pos, transform);
+  vary_uv1 = get_texture_uv(tex_unit_lookup_1, tex_matrix_1, vertex.xyz, norm, world_pos, transform);
+  vary_uv2 = get_texture_uv(tex_unit_lookup_2, tex_matrix_2, vertex.xyz, norm, world_pos, transform);
+  vary_uv3 = get_texture_uv(tex_unit_lookup_3, tex_matrix_3, vertex.xyz, norm, world_pos, transform);
+  vary_uv4 = get_texture_uv(tex_unit_lookup_4, tex_matrix_4, vertex.xyz, norm, world_pos, transform);
+
+  // `norm` stays in world space for lighting; edgeScan needs the view-space normal.
+  edge_fade_factor = edge_fade != 0
+    ? edge_scan(vertex.xyz, normalize(mat3(cameraMatrix) * normal))
+    : 1.0;
 
   camera_dist = -vertex.z;
   gl_Position = projection * vertex;

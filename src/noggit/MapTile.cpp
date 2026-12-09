@@ -2,6 +2,9 @@
 
 #include <noggit/Alphamap.hpp>
 #include <noggit/application/NoggitApplication.hpp>
+#include <noggit/adt/AdtCommon.hpp>
+#include <noggit/adt/AdtTileReader.hpp>
+#include <noggit/adt/SplitAdtWriter.hpp>
 #include <noggit/Log.h>
 #include <noggit/MapChunk.h>
 #include <noggit/MapTile.h>
@@ -19,7 +22,9 @@
 
 #include <math/ray.hpp>
 
+#include <ClientData.hpp>
 #include <ClientFile.hpp>
+#include <Listfile.hpp>
 
 #include <util/sExtendableArray.hpp>
 
@@ -27,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cassert>
 #include <cstring>
 #include <limits>
@@ -47,7 +53,8 @@ namespace
     return max_effective == 104u ? 0 : static_cast<std::uint8_t>(std::min<std::uint32_t>(max_effective, 255u));
   }
 
-  //! Noggit ADT extension `NGPL`: per-ADT point light cap (4-byte) or legacy per-MCNK (256-byte).
+  //! Noggit-only ADT extension `NGPL` (not in wowlib / client formats): per-ADT point light cap
+  //! (4-byte) or legacy per-MCNK (256-byte). Preserved on round-trip; never emitted by retail clients.
   void loadNgplChunkFromAdt(BlizzardArchive::ClientFile& file, std::uint8_t& out_enc)
   {
     out_enc = 0;
@@ -164,9 +171,14 @@ void MapTile::waitForChildrenLoaded()
   {
     for (int j = 0; j < 16; ++j)
     {
-      for (int k = 0; k < mChunks[i][j].get()->texture_set->num(); ++k)
+      auto* tex = mChunks[i][j] ? mChunks[i][j]->texture_set.get() : nullptr;
+      if (!tex)
       {
-        (*mChunks[i][j].get()->texture_set->getTextures())[k].get()->wait_until_loaded();
+        continue;
+      }
+      for (int k = 0; k < tex->num(); ++k)
+      {
+        (*tex->getTextures())[k].get()->wait_until_loaded();
       }
     }
   }
@@ -178,7 +190,66 @@ void MapTile::finishLoading()
   if (finished)
     return;
 
-  BlizzardArchive::ClientFile theFile(_file_key, Noggit::Application::NoggitApplication::instance()->clientData());
+  auto recover_missing_chunks = [this]()
+  {
+    for (int nextChunk = 0; nextChunk < 256; ++nextChunk)
+    {
+      unsigned const x = nextChunk / 16;
+      unsigned const z = nextChunk % 16;
+      if (!mChunks[x][z])
+      {
+        mChunks[x][z] = std::make_unique<MapChunk>(
+          this, nullptr, mBigAlpha, _mode, _context, true, nextChunk, _load_textures);
+        _renderer.initChunkData(mChunks[x][z].get());
+      }
+    }
+  };
+
+  try
+  {
+
+  auto* client_data = Noggit::Application::NoggitApplication::instance()->clientData();
+  BlizzardArchive::ClientFile theFile(_file_key, client_data);
+  noggit::adt::AdtDoodadSetTables doodad_set_tables;
+
+  // Shadowlands (and other split-ADT clients): combine root + _tex0 + _obj0 into one buffer
+  // so legacy MHDR-offset parsing sees textures, alphamaps, MTXP, and object instances.
+  if (client_data && client_data->version() != BlizzardArchive::ClientVersion::WOTLK
+      && _file_key.hasFilepath())
+  {
+    std::string const root_path = _file_key.filepath();
+    if (root_path.size() > 4 && root_path.ends_with(".adt")
+        && root_path.find("_tex") == std::string::npos
+        && root_path.find("_obj") == std::string::npos)
+    {
+      std::string const stem = root_path.substr(0, root_path.size() - 4);
+      std::vector<char> root_buf(theFile.getBuffer(), theFile.getBuffer() + theFile.getSize());
+      std::vector<char> tex0_buf;
+      std::vector<char> obj0_buf;
+      std::vector<char> obj1_buf;
+      noggit::adt::read_archive_file(client_data, BlizzardArchive::Listfile::FileKey(stem + "_tex0.adt"), tex0_buf);
+      noggit::adt::read_archive_file(client_data, BlizzardArchive::Listfile::FileKey(stem + "_obj0.adt"), obj0_buf);
+      noggit::adt::read_archive_file(client_data, BlizzardArchive::Listfile::FileKey(stem + "_obj1.adt"), obj1_buf);
+      doodad_set_tables = noggit::adt::parse_doodad_set_tables(obj0_buf);
+      if (doodad_set_tables.mwdr.empty() && doodad_set_tables.mwds.empty() && !obj1_buf.empty())
+      {
+        doodad_set_tables = noggit::adt::parse_doodad_set_tables(obj1_buf);
+      }
+      // Always merge: Cata+ roots omit MCIN (wowlib). Empty siblings still get a
+      // synthesized MCIN from the 256 root MCNKs. Skipping merge made Header.mcin
+      // stay 0 so finishLoading parsed MHDR as the chunk index.
+      auto merged = noggit::adt::merge_split_adt_tile(std::move(root_buf), tex0_buf, obj0_buf);
+      auto merged_tables = noggit::adt::parse_doodad_set_tables(merged);
+      if (!merged_tables.mwdr.empty() || !merged_tables.mwds.empty())
+      {
+        doodad_set_tables = std::move(merged_tables);
+      }
+      theFile.setBuffer(merged);
+      theFile.seek(0);
+      LogDebug << "Merged split ADT for " << root_path << " (tex0=" << tex0_buf.size()
+               << " obj0=" << obj0_buf.size() << " merged=" << merged.size() << ")." << std::endl;
+    }
+  }
 
   if (LoadTraceEnabled())
   {
@@ -225,108 +296,263 @@ void MapTile::finishLoading()
   mFlags = Header.flags;
 
   // - MCIN ----------------------------------------------
+  // Cata+ split roots omit MCIN (wowlib). Noggit merge synthesizes it; if merge
+  // was skipped, Header.mcin is 0 and 0x14 is inside MHDR — do not trust that.
 
-  theFile.seek(Header.mcin + 0x14);
-  theFile.read(&fourcc, 4);
-  theFile.seekRelative(4);
-
-  assert(fourcc == 'MCIN');
-
-  for (int i = 0; i < 256; ++i)
+  std::memset(lMCNKOffsets, 0, sizeof(lMCNKOffsets));
+  bool have_mcin = false;
+  if (Header.mcin != 0)
   {
-    theFile.read(&lMCNKOffsets[i], 4);
-    theFile.seekRelative(0xC);
+    theFile.seek(Header.mcin + 0x14);
+    theFile.read(&fourcc, 4);
+    theFile.seekRelative(4);
+    have_mcin = (fourcc == 'MCIN');
   }
 
-  // - MTEX ----------------------------------------------
+  if (have_mcin)
+  {
+    for (int i = 0; i < 256; ++i)
+    {
+      theFile.read(&lMCNKOffsets[i], 4);
+      theFile.seekRelative(0xC);
+    }
+  }
+  else
+  {
+    LogError << "MCIN missing or invalid on tile " << index.x << "," << index.z
+             << " — scanning top-level MCNKs" << std::endl;
+    std::size_t pos = 0;
+    int n = 0;
+    while (pos + 8 <= theFile.getSize() && n < 256)
+    {
+      theFile.seek(pos);
+      uint32_t cc = 0;
+      uint32_t sz = 0;
+      if (theFile.read(&cc, 4) != 4 || theFile.read(&sz, 4) != 4)
+      {
+        break;
+      }
+      if (cc == 'MCNK')
+      {
+        lMCNKOffsets[n++] = static_cast<uint32_t>(pos);
+      }
+      if (sz > theFile.getSize() - (pos + 8))
+      {
+        break;
+      }
+      pos += 8u + static_cast<std::size_t>(sz);
+    }
+  }
+
+  // - MTEX / MDID ---------------------------------------
 
   if (_load_textures)
   {
-    theFile.seek(Header.mtex + 0x14);
-    theFile.read(&fourcc, 4);
-    theFile.read(&size, 4);
+    mTextureFilenames.clear();
 
-    assert(fourcc == 'MTEX');
-
+    if (Header.mtex != 0)
     {
-      char const* lCurPos = reinterpret_cast<char const*>(theFile.getPointer());
-      char const* lEnd = lCurPos + size;
+      theFile.seek(Header.mtex + 0x14);
+      theFile.read(&fourcc, 4);
+      theFile.read(&size, 4);
 
-      while (lCurPos < lEnd)
+      if (fourcc == 'MTEX' && size > 0)
       {
-        mTextureFilenames.push_back(BlizzardArchive::ClientData::normalizeFilenameInternal(std::string(lCurPos)));
-        lCurPos += strlen(lCurPos) + 1;
+        char const* lCurPos = reinterpret_cast<char const*>(theFile.getPointer());
+        char const* lEnd = lCurPos + size;
+
+        while (lCurPos < lEnd)
+        {
+          mTextureFilenames.push_back(BlizzardArchive::ClientData::normalizeFilenameInternal(std::string(lCurPos)));
+          lCurPos += strlen(lCurPos) + 1;
+        }
+      }
+    }
+
+    // Retail ≥8.1: _tex0 stores FileDataIDs in MDID instead of MTEX paths.
+    if (mTextureFilenames.empty())
+    {
+      std::size_t const saved_pos = theFile.getPos();
+      theFile.seek(0);
+      while (theFile.getPos() + 8 <= theFile.getSize())
+      {
+        theFile.read(&fourcc, 4);
+        theFile.read(&size, 4);
+        if (fourcc == 'MDID' && size >= 4 && (size % 4) == 0)
+        {
+          auto* listfile = client_data ? client_data->listfile() : nullptr;
+          std::uint32_t const count = size / 4;
+          for (std::uint32_t i = 0; i < count; ++i)
+          {
+            std::uint32_t fdid = 0;
+            theFile.read(&fdid, 4);
+            std::string path;
+            if (listfile)
+            {
+              path = listfile->getPath(fdid);
+            }
+            if (path.empty())
+            {
+              LogError << "MDID FileDataID " << fdid << " not in listfile for tile "
+                       << index.x << "," << index.z << std::endl;
+              path = "filedataid_" + std::to_string(fdid) + ".blp";
+            }
+            // MDID FDIDs often resolve to *_s.blp (wowlib). Store the diffuse
+            // path so the picker/UI show the color map; MAP_VIEW still swaps to _s.
+            {
+              std::string lower = path;
+              for (auto& c : lower)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+              if (lower.size() > 6 && lower.ends_with("_s.blp"))
+                path = path.substr(0, path.size() - 6) + ".blp";
+            }
+            mTextureFilenames.push_back(
+              BlizzardArchive::ClientData::normalizeFilenameInternal(std::move(path)));
+          }
+          break;
+        }
+        if (theFile.getPos() + size > theFile.getSize())
+        {
+          break;
+        }
+        theFile.seekRelative(size);
+      }
+      theFile.seek(saved_pos);
+
+      if (!mTextureFilenames.empty())
+      {
+        LogDebug << "Loaded " << mTextureFilenames.size()
+                 << " textures from MDID for tile " << index.x << "," << index.z << std::endl;
       }
     }
   }
   if (_load_models)
   {
-    // - MMDX ----------------------------------------------
-
-    theFile.seek(Header.mmdx + 0x14);
-    theFile.read(&fourcc, 4);
-    theFile.read(&size, 4);
-
-    assert(fourcc == 'MMDX');
-
+    auto read_string_block = [&](std::uint32_t mh_ofs, std::uint32_t expect_fourcc
+                                 , char const* label, std::uint32_t id_mh_ofs
+                                 , std::uint32_t expect_id_fourcc, std::vector<std::string>& out)
     {
+      if (mh_ofs == 0)
+        return;
+      theFile.seek(mh_ofs + 0x14);
+      theFile.read(&fourcc, 4);
+      theFile.read(&size, 4);
+      if (fourcc != expect_fourcc)
+      {
+        LogError << label << " offset does not point at expected chunk on tile "
+                 << index.x << "," << index.z << " (got " << fourcc << ")" << std::endl;
+        return;
+      }
+      if (size == 0 || theFile.getPos() + size > theFile.getSize())
+        return;
+
       char const* lCurPos = reinterpret_cast<char const*>(theFile.getPointer());
       char const* lEnd = lCurPos + size;
+      char const* buf_end = theFile.getBuffer() + theFile.getSize();
+      if (lEnd > buf_end)
+        lEnd = buf_end;
 
+      // Remember each string's byte offset: placements index MMID/MWID, whose
+      // entries are byte offsets into this block (wowlib model_name_offsets /
+      // wmo_name_offsets), not ordinals. Empty strings (padding) are skipped.
+      std::map<std::uint32_t, std::string> by_offset;
+      char const* const lBegin = lCurPos;
       while (lCurPos < lEnd)
       {
-        mModelFilenames.push_back(BlizzardArchive::ClientData::normalizeFilenameInternal(std::string(lCurPos)));
-        lCurPos += strlen(lCurPos) + 1;
+        char const* next = lCurPos;
+        while (next < lEnd && *next)
+          ++next;
+        if (next != lCurPos)
+        {
+          by_offset.emplace(static_cast<std::uint32_t>(lCurPos - lBegin),
+                            BlizzardArchive::ClientData::normalizeFilenameInternal(
+                              std::string(lCurPos, next)));
+        }
+        lCurPos = (next < lEnd) ? next + 1 : lEnd;
       }
-    }
 
-    // - MWMO ----------------------------------------------
-
-    theFile.seek(Header.mwmo + 0x14);
-    theFile.read(&fourcc, 4);
-    theFile.read(&size, 4);
-
-    assert(fourcc == 'MWMO');
-
-    {
-      char const* lCurPos = reinterpret_cast<char const*>(theFile.getPointer());
-      char const* lEnd = lCurPos + size;
-
-      while (lCurPos < lEnd)
+      // - MMID / MWID: name_id -> byte offset into the string block --------
+      std::vector<std::uint32_t> name_offsets;
+      if (id_mh_ofs != 0)
       {
-        mWMOFilenames.push_back(BlizzardArchive::ClientData::normalizeFilenameInternal(std::string(lCurPos)));
-        lCurPos += strlen(lCurPos) + 1;
+        theFile.seek(id_mh_ofs + 0x14);
+        theFile.read(&fourcc, 4);
+        theFile.read(&size, 4);
+        if (fourcc == expect_id_fourcc && theFile.getPos() + size <= theFile.getSize())
+        {
+          name_offsets.resize(size / 4);
+          if (!name_offsets.empty())
+            theFile.read(name_offsets.data(), name_offsets.size() * 4);
+        }
       }
-    }
+
+      if (name_offsets.empty())
+      {
+        // No offset table: fall back to the strings in file order.
+        for (auto& [ofs, name] : by_offset)
+          out.push_back(std::move(name));
+        return;
+      }
+
+      out.reserve(name_offsets.size());
+      for (std::uint32_t const ofs : name_offsets)
+      {
+        auto const it = by_offset.find(ofs);
+        if (it == by_offset.end())
+        {
+          LogError << label << " name offset " << ofs << " does not start a filename on tile "
+                   << index.x << "," << index.z << std::endl;
+          out.emplace_back();
+        }
+        else
+        {
+          out.push_back(it->second);
+        }
+      }
+    };
+
+    // - MMDX / MMID ---------------------------------------
+    read_string_block(Header.mmdx, 'MMDX', "MMDX", Header.mmid, 'MMID', mModelFilenames);
+
+    // - MWMO / MWID ---------------------------------------
+    read_string_block(Header.mwmo, 'MWMO', "MWMO", Header.mwid, 'MWID', mWMOFilenames);
 
     // - MDDF ----------------------------------------------
-
-    theFile.seek(Header.mddf + 0x14);
-    theFile.read(&fourcc, 4);
-    theFile.read(&size, 4);
-
-    assert(fourcc == 'MDDF');
-
-    ENTRY_MDDF const* mddf_ptr = reinterpret_cast<ENTRY_MDDF const*>(theFile.getPointer());
-    for (unsigned int i = 0; i < size / sizeof(ENTRY_MDDF); ++i)
+    if (Header.mddf != 0)
     {
-      lModelInstances.push_back(mddf_ptr[i]);
+      theFile.seek(Header.mddf + 0x14);
+      theFile.read(&fourcc, 4);
+      theFile.read(&size, 4);
+
+      if (fourcc == 'MDDF' && size >= sizeof(ENTRY_MDDF)
+          && theFile.getPos() + size <= theFile.getSize())
+      {
+        ENTRY_MDDF const* mddf_ptr = reinterpret_cast<ENTRY_MDDF const*>(theFile.getPointer());
+        unsigned int const count = size / sizeof(ENTRY_MDDF);
+        for (unsigned int i = 0; i < count; ++i)
+          lModelInstances.push_back(mddf_ptr[i]);
+      }
     }
 
     // - MODF ----------------------------------------------
-
-    theFile.seek(Header.modf + 0x14);
-    theFile.read(&fourcc, 4);
-    theFile.read(&size, 4);
-
-    assert(fourcc == 'MODF');
-
-    ENTRY_MODF const* modf_ptr = reinterpret_cast<ENTRY_MODF const*>(theFile.getPointer());
-    for (unsigned int i = 0; i < size / sizeof(ENTRY_MODF); ++i)
+    if (Header.modf != 0)
     {
-      lWMOInstances.push_back(modf_ptr[i]);
-      if(lWMOInstances[i].scale == 0.0f)
-        lWMOInstances[i].scale = 1024.0f;
+      theFile.seek(Header.modf + 0x14);
+      theFile.read(&fourcc, 4);
+      theFile.read(&size, 4);
+
+      if (fourcc == 'MODF' && size >= sizeof(ENTRY_MODF)
+          && theFile.getPos() + size <= theFile.getSize())
+      {
+        ENTRY_MODF const* modf_ptr = reinterpret_cast<ENTRY_MODF const*>(theFile.getPointer());
+        unsigned int const count = size / sizeof(ENTRY_MODF);
+        for (unsigned int i = 0; i < count; ++i)
+        {
+          lWMOInstances.push_back(modf_ptr[i]);
+          if (lWMOInstances.back().scale == 0.0f)
+            lWMOInstances.back().scale = 1024.0f;
+        }
+      }
     }
   }
 
@@ -341,42 +567,64 @@ void MapTile::finishLoading()
     theFile.read(&size, 4);
 
     int ofsW = Header.mh2o + 0x14 + 0x8;
-    assert(fourcc == 'MH2O');
-
-    Water.readFromFile(theFile, ofsW);
-
-    // Water.update_underground_vertices_depth();
+    if (fourcc == 'MH2O')
+    {
+      try
+      {
+        Water.readFromFile(theFile, ofsW, static_cast<size_t>(size));
+      }
+      catch (std::exception const& e)
+      {
+        LogError << "MH2O parse failed for tile " << index.x << "," << index.z
+                 << ": " << e.what() << " (continuing without liquid)" << std::endl;
+      }
+    }
+    else
+    {
+      LogError << "MH2O offset does not point at MH2O chunk (got fourcc "
+               << fourcc << ") on tile " << index.x << "," << index.z << std::endl;
+    }
   }
 
   // - MFBO ----------------------------------------------
 
-  if (mFlags & 1)
+  if ((mFlags & 1) && Header.mfbo != 0)
   {
     theFile.seek(Header.mfbo + 0x14);
     theFile.read(&fourcc, 4);
     theFile.read(&size, 4);
 
-    assert(fourcc == 'MFBO');
-
     int16_t mMaximum[9], mMinimum[9];
-    theFile.read(mMaximum, sizeof(mMaximum));
-    theFile.read(mMinimum, sizeof(mMinimum));
-
-    const float xPositions[] = { this->xbase, this->xbase + 266.0f, this->xbase + 533.0f };
-    const float yPositions[] = { this->zbase, this->zbase + 266.0f, this->zbase + 533.0f };
-
-    for (int y = 0; y < 3; y++)
+    if (fourcc == 'MFBO' && size >= sizeof(mMaximum) + sizeof(mMinimum))
     {
-      for (int x = 0; x < 3; x++)
-      {
-        int pos = x + y * 3;
-        // fix bug with old noggit version inverting values
-        auto&& z{ std::minmax (mMinimum[pos], mMaximum[pos]) };
+      theFile.read(mMaximum, sizeof(mMaximum));
+      theFile.read(mMinimum, sizeof(mMinimum));
 
-        mMinimumValues[pos] = { xPositions[x], static_cast<float>(z.first), yPositions[y] };
-        mMaximumValues[pos] = { xPositions[x], static_cast<float>(z.second), yPositions[y] };
+      const float xPositions[] = { this->xbase, this->xbase + 266.0f, this->xbase + 533.0f };
+      const float yPositions[] = { this->zbase, this->zbase + 266.0f, this->zbase + 533.0f };
+
+      for (int y = 0; y < 3; y++)
+      {
+        for (int x = 0; x < 3; x++)
+        {
+          int pos = x + y * 3;
+          // fix bug with old noggit version inverting values
+          auto&& z{ std::minmax (mMinimum[pos], mMaximum[pos]) };
+
+          mMinimumValues[pos] = { xPositions[x], static_cast<float>(z.first), yPositions[y] };
+          mMaximumValues[pos] = { xPositions[x], static_cast<float>(z.second), yPositions[y] };
+        }
       }
     }
+    else
+    {
+      LogError << "MFBO missing/invalid on tile " << index.x << "," << index.z << std::endl;
+      mFlags &= ~1u;
+    }
+  }
+  else if (mFlags & 1)
+  {
+    mFlags &= ~1u;
   }
 
   // - MTXF ----------------------------------------------
@@ -404,6 +652,46 @@ void MapTile::finishLoading()
       }
   }
 
+  // - MTXP (MoP+ height-blend params; not referenced from MHDR — scan after textures) ---
+  {
+    char const* buf = theFile.getBuffer();
+    std::size_t const buflen = theFile.getSize();
+    for (std::size_t pos = 0; pos + 8 <= buflen; )
+    {
+      std::uint32_t cc = 0;
+      std::uint32_t sz = 0;
+      std::memcpy(&cc, buf + pos, 4);
+      std::memcpy(&sz, buf + pos + 4, 4);
+      std::size_t const next = pos + 8u + static_cast<std::size_t>(sz);
+      if (next > buflen)
+        break;
+      if (cc == 'MTXP' && sz >= sizeof(mtxp_entry) && !mTextureFilenames.empty())
+      {
+        std::size_t const count = sz / sizeof(mtxp_entry);
+        std::size_t const n = std::min(count, mTextureFilenames.size());
+        for (std::size_t i = 0; i < n; ++i)
+        {
+          mtxp_entry entry{};
+          std::memcpy(&entry, buf + pos + 8 + i * sizeof(mtxp_entry), sizeof(mtxp_entry));
+          texture_heightmapping_data hdata;
+          hdata.uvScale = (entry.flags >> 4) & 0xFu;
+          hdata.heightScale = entry.height_scale;
+          hdata.heightOffset = entry.height_offset;
+          _mtxp_height_data[mTextureFilenames[i]] = hdata;
+        }
+
+        if (auto* proj = Noggit::Project::CurrentProject::get())
+        {
+          for (auto const& [tex, data] : _mtxp_height_data)
+            proj->ExtraMapData.ObserveAdtHeightMapping(tex, data);
+          proj->ExtraMapData.PersistGlobalHeightMappingIfNeeded(proj->ProjectPath);
+        }
+        break;
+      }
+      pos = next;
+    }
+  }
+
   // - Done. ---------------------------------------------
 
   // - Load textures -------------------------------------
@@ -412,20 +700,129 @@ void MapTile::finishLoading()
 
   if (_load_models)
   {
+    // Legion+: MDDF flag 0x40 / MODF flag 0x8 mean nameID is a FileDataID (no MMDX/MWMO).
+    constexpr std::uint16_t k_mddf_entry_is_fdid = 0x40;
+
+    auto* listfile = client_data ? client_data->listfile() : nullptr;
+
+    auto resolve_fdid_path = [&](std::uint32_t fdid) -> std::string
+    {
+      if (!listfile || fdid == 0)
+        return {};
+      std::string path = listfile->getPath(fdid);
+      if (path.empty())
+        return {};
+      return BlizzardArchive::ClientData::normalizeFilenameInternal(std::move(path));
+    };
+
+    // Placements only ever load world models; anything else the name table or
+    // listfile hands back (e.g. interface/cinematics/*.avi) is not drawable.
+    auto has_extension = [](std::string const& path, std::initializer_list<char const*> exts)
+    {
+      for (char const* ext : exts)
+      {
+        std::size_t const n = std::strlen(ext);
+        if (path.size() >= n
+            && std::equal(path.end() - n, path.end(), ext, ext + n,
+                          [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; }))
+          return true;
+      }
+      return false;
+    };
+
     // - Load WMOs -----------------------------------------
 
     for (auto const& object : lWMOInstances)
     {
-      add_model(_world->add_wmo_instance(WMOInstance(mWMOFilenames[object.nameID],
-                                                     &object, _context), _tile_is_being_reloaded, false));
+      std::string path;
+      // wowlib MapObjDefFlags::entry_is_fdid decides the meaning of nameID. Without it
+      // nameID is an MWID index; never reinterpret an out-of-range index as a
+      // FileDataID (small indices resolve to unrelated files such as FDID 1, a .avi).
+      if ((object.flags & k_modf_entry_is_fdid) != 0)
+      {
+        path = resolve_fdid_path(object.nameID);
+        // Repair for tiles saved by older Noggit builds: they wrote MWMO/MWID name
+        // indices but kept the 0x8 flag from the original FileDataID placement, so
+        // index 1 became FDID 1 (interface/cinematics/logo_800.avi). Only when the
+        // FileDataID is not a WMO and the tile has a name table covering the index.
+        if (!has_extension(path, {".wmo"}) && object.nameID < mWMOFilenames.size()
+            && !mWMOFilenames[object.nameID].empty())
+        {
+          LogDebug << "MODF nameID " << object.nameID << " flagged as FileDataID but resolves to '"
+                   << path << "'; using MWID entry " << mWMOFilenames[object.nameID]
+                   << " on tile " << index.x << "," << index.z << std::endl;
+          path = mWMOFilenames[object.nameID];
+        }
+      }
+      else if (object.nameID < mWMOFilenames.size())
+        path = mWMOFilenames[object.nameID];
+
+      if (path.empty())
+      {
+        LogError << "MODF could not resolve nameID " << object.nameID << " (flags 0x"
+                 << std::hex << object.flags << std::dec << ") on tile "
+                 << index.x << "," << index.z << std::endl;
+        continue;
+      }
+      if (!has_extension(path, {".wmo"}))
+      {
+        LogError << "MODF nameID " << object.nameID << " resolves to non-WMO file " << path
+                 << " on tile " << index.x << "," << index.z << "; skipped" << std::endl;
+        continue;
+      }
+
+      try
+      {
+        WMOInstance instance(path, &object, _context);
+        if ((object.flags & k_modf_use_sets_from_mwds) != 0)
+        {
+          instance.set_mwds_doodad_sets(
+            doodad_set_tables.sets_for_range_index(object.doodadSet));
+        }
+        add_model(_world->add_wmo_instance(std::move(instance),
+                                           _tile_is_being_reloaded, false));
+      }
+      catch (std::exception const& e)
+      {
+        LogError << "WMO instance " << path << " failed on tile " << index.x << "," << index.z
+                 << ": " << e.what() << std::endl;
+      }
     }
 
     // - Load M2s ------------------------------------------
 
     for (auto const& model : lModelInstances)
     {
-      add_model(_world->add_model_instance(ModelInstance(mModelFilenames[model.nameID],
-                                                         &model, _context), _tile_is_being_reloaded, false));
+      std::string path;
+      if ((model.flags & k_mddf_entry_is_fdid) != 0)
+        path = resolve_fdid_path(model.nameID);
+      else if (model.nameID < mModelFilenames.size())
+        path = mModelFilenames[model.nameID];
+
+      if (path.empty())
+      {
+        LogError << "MDDF could not resolve nameID " << model.nameID << " (flags 0x"
+                 << std::hex << model.flags << std::dec << ") on tile "
+                 << index.x << "," << index.z << std::endl;
+        continue;
+      }
+      if (!has_extension(path, {".m2", ".mdx", ".mdl"}))
+      {
+        LogError << "MDDF nameID " << model.nameID << " resolves to non-model file " << path
+                 << " on tile " << index.x << "," << index.z << "; skipped" << std::endl;
+        continue;
+      }
+
+      try
+      {
+        add_model(_world->add_model_instance(ModelInstance(path, &model, _context),
+                                             _tile_is_being_reloaded, false));
+      }
+      catch (std::exception const& e)
+      {
+        LogError << "M2 instance " << path << " failed on tile " << index.x << "," << index.z
+                 << ": " << e.what() << std::endl;
+      }
     }
 
     _world->need_model_updates = true;
@@ -435,15 +832,32 @@ void MapTile::finishLoading()
 
   for (int nextChunk = 0; nextChunk < 256; ++nextChunk)
   {
-    theFile.seek(lMCNKOffsets[nextChunk]);
-
     unsigned x = nextChunk / 16;
     unsigned z = nextChunk % 16;
 
-    mChunks[x][z] = std::make_unique<MapChunk> (this, &theFile, mBigAlpha, _mode, _context, false, 0, _load_textures);
+    std::uint32_t const mcnk_ofs = lMCNKOffsets[nextChunk];
+    if (mcnk_ofs == 0 || mcnk_ofs + 8 > theFile.getSize())
+    {
+      LogError << "Invalid MCNK offset " << mcnk_ofs << " for chunk " << nextChunk
+               << " on tile " << index.x << "," << index.z << " — using empty chunk" << std::endl;
+      mChunks[x][z] = std::make_unique<MapChunk> (this, nullptr, mBigAlpha, _mode, _context, true, nextChunk, _load_textures);
+      _renderer.initChunkData(mChunks[x][z].get());
+      continue;
+    }
 
-    auto& chunk = mChunks[x][z];
-    _renderer.initChunkData(chunk.get());
+    try
+    {
+      theFile.seek(mcnk_ofs);
+      mChunks[x][z] = std::make_unique<MapChunk> (this, &theFile, mBigAlpha, _mode, _context, false, nextChunk, _load_textures);
+      _renderer.initChunkData(mChunks[x][z].get());
+    }
+    catch (std::exception const& e)
+    {
+      LogError << "MapChunk " << nextChunk << " failed on tile " << index.x << "," << index.z
+               << ": " << e.what() << " — using empty chunk" << std::endl;
+      mChunks[x][z] = std::make_unique<MapChunk> (this, nullptr, mBigAlpha, _mode, _context, true, nextChunk, _load_textures);
+      _renderer.initChunkData(mChunks[x][z].get());
+    }
   }
   // can be cleared after texture sets are loaded in chunks.
   mTextureFilenames.clear();
@@ -459,6 +873,27 @@ void MapTile::finishLoading()
   finished = true;
   _tile_is_being_reloaded = false;
   _state_changed.notify_all();
+
+  }
+  catch (std::exception const& e)
+  {
+    LogError << "Tile " << index.x << "," << index.z << " load failed: " << e.what()
+             << " — recovering so the tile still renders" << std::endl;
+    recover_missing_chunks();
+    finished = true;
+    _tile_is_being_reloaded = false;
+    _state_changed.notify_all();
+  }
+  catch (...)
+  {
+    LogError << "Tile " << index.x << "," << index.z
+             << " load failed with unknown error — recovering so the tile still renders"
+             << std::endl;
+    recover_missing_chunks();
+    finished = true;
+    _tile_is_being_reloaded = false;
+    _state_changed.notify_all();
+  }
 }
 
 bool MapTile::isTile(int pX, int pZ)
@@ -599,18 +1034,38 @@ std::vector<MapChunk*> MapTile::chunks_in_rect (glm::vec3 const& pos, float radi
 
 bool MapTile::GetVertex(float x, float z, glm::vec3 *V)
 {
+  if (loading_failed() || !finished.load() || !V)
+    return false;
+
   int xcol = (int)((x - xbase) / CHUNKSIZE);
   int ycol = (int)((z - zbase) / CHUNKSIZE);
 
-  return xcol >= 0 && xcol <= 15 && ycol >= 0 && ycol <= 15 && mChunks[ycol][xcol]->GetVertex(x, z, V);
+  if (xcol < 0 || xcol > 15 || ycol < 0 || ycol > 15)
+    return false;
+
+  MapChunk* chunk = mChunks[ycol][xcol].get();
+  if (!chunk)
+    return false;
+
+  return chunk->GetVertex(x, z, V);
 }
 
 void MapTile::getVertexInternal(float x, float z, glm::vec3* v)
 {
+  if (!v)
+    return;
+
   int xcol = (int)((x - xbase) / CHUNKSIZE);
   int ycol = (int)((z - zbase) / CHUNKSIZE);
 
-  mChunks[ycol][xcol]->getVertexInternal(x, z, v);
+  if (xcol < 0 || xcol > 15 || ycol < 0 || ycol > 15)
+    return;
+
+  MapChunk* chunk = mChunks[ycol][xcol].get();
+  if (!chunk)
+    return;
+
+  chunk->getVertexInternal(x, z, v);
 }
 
 /// --- Only saving related below this line. --------------------------
@@ -633,25 +1088,20 @@ void MapTile::setAdtPointLightCap(std::uint32_t cap_wow_style)
   changed = true;
 }
 
-void MapTile::saveTile(World* world)
+bool MapTile::saveTile(World* world)
 {
-  // if we want to save a duplicate with mclq in a separate folder
-  /*
-  save(world, false);
-
-  if (NoggitSettings.value("use_mclq_liquids_export", false).toBool())
-  {
-    save(world, true);
-  }
-  */
-
   QSettings settings;
   bool use_mclq = settings.value("use_mclq_liquids_export", false).toBool();
 
-  save(world, use_mclq);
+  return save(world, use_mclq, false);
 }
 
-void MapTile::save(World* world, bool save_using_mclq_liquids)
+bool MapTile::saveTile(World* world, bool save_using_mclq_liquids, bool quiet)
+{
+  return save(world, save_using_mclq_liquids, quiet);
+}
+
+bool MapTile::save(World* world, bool save_using_mclq_liquids, bool quiet)
 {
   auto& checkout_mgr = Noggit::Integrations::MapCheckoutManager::instance();
   if (!checkout_mgr.canSaveTile(index))
@@ -660,12 +1110,22 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
     {
       checkout_mgr.recordBlockedSave(index, *owner);
     }
-    return;
+    return false;
   }
 
-  checkout_mgr.recordSuccessfulSave(index);
+  auto* client_data = Noggit::Application::NoggitApplication::instance()->clientData();
+  if (client_data && client_data->version() != BlizzardArchive::ClientVersion::WOTLK)
+  {
+    bool const written = Noggit::Adt::save_split_tile(this, world, save_using_mclq_liquids, quiet);
+    if (written)
+    {
+      checkout_mgr.recordSuccessfulSave(index);
+    }
+    return written;
+  }
 
-  Log << "Saving ADT \"" << _file_key.stringRepr() << "\"." << std::endl;
+  if (!quiet)
+    Log << "Saving ADT \"" << _file_key.stringRepr() << "\"." << std::endl;
 
   int lID;  // This is a global counting variable. Do not store something in here you need later.
   std::vector<WMOInstance*> lObjectInstances;
@@ -773,6 +1233,7 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
 
   // Now write the file.
   util::sExtendableArray lADTFile;
+  lADTFile.Reserve (4u * 1024u * 1024u);
 
   int lCurrentPosition = 0;
 
@@ -814,11 +1275,10 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
   // MTEX data
   for (auto const& texture : lTextures)
   {
-    lADTFile.Insert(lCurrentPosition, static_cast<unsigned long>(texture.first.size() + 1), texture.first.c_str());
+    lADTFile.Append(static_cast<unsigned long>(texture.first.size() + 1), texture.first.c_str());
 
     lCurrentPosition += static_cast<int>(texture.first.size() + 1);
     lADTFile.GetPointer<sChunkHeader>(lMTEX_Position)->mSize += static_cast<int>(texture.first.size() + 1);
-    LogDebug << "Added texture \"" << texture.first << "\"." << std::endl;
   }
 
   // MMDX
@@ -833,10 +1293,10 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
   for (auto it = lModels.begin(); it != lModels.end(); ++it)
   {
     it->second.filenamePosition = lADTFile.GetPointer<sChunkHeader>(lMMDX_Position)->mSize;
-    lADTFile.Insert(lCurrentPosition, static_cast<unsigned long>(it->first.size() + 1), misc::normalize_adt_filename(it->first).c_str());
-    lCurrentPosition += static_cast<int>(it->first.size() + 1);
-    lADTFile.GetPointer<sChunkHeader>(lMMDX_Position)->mSize += static_cast<int>(it->first.size() + 1);
-    LogDebug << "Added model \"" << it->first << "\"." << std::endl;
+    auto const normalized = misc::normalize_adt_filename(it->first);
+    lADTFile.Append(static_cast<unsigned long>(normalized.size() + 1), normalized.c_str());
+    lCurrentPosition += static_cast<int>(normalized.size() + 1);
+    lADTFile.GetPointer<sChunkHeader>(lMMDX_Position)->mSize += static_cast<int>(normalized.size() + 1);
   }
 
   // MMID
@@ -870,10 +1330,10 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
   for (auto& object : lObjects)
   {
     object.second.filenamePosition = lADTFile.GetPointer<sChunkHeader>(lMWMO_Position)->mSize;
-    lADTFile.Insert(lCurrentPosition, static_cast<unsigned long>(object.first.size() + 1), misc::normalize_adt_filename(object.first).c_str());
-    lCurrentPosition += static_cast<int>(object.first.size() + 1);
-    lADTFile.GetPointer<sChunkHeader>(lMWMO_Position)->mSize += static_cast<int>(object.first.size() + 1);
-    LogDebug << "Added object \"" << object.first << "\"." << std::endl;
+    auto const normalized = misc::normalize_adt_filename(object.first);
+    lADTFile.Append(static_cast<unsigned long>(normalized.size() + 1), normalized.c_str());
+    lCurrentPosition += static_cast<int>(normalized.size() + 1);
+    lADTFile.GetPointer<sChunkHeader>(lMWMO_Position)->mSize += static_cast<int>(normalized.size() + 1);
   }
 
   // MWID
@@ -915,7 +1375,7 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
     if (filename_to_offset_and_name == lModels.end())
     {
       LogError << "There is a problem with saving the doodads. We have a doodad that somehow changed the name during the saving function. However this got produced, you can get a reward from schlumpf by pasting him this line." << std::endl;
-      return;
+      return false;
     }
 
     lMDDF_Data[lID].nameID = filename_to_offset_and_name->second.nameID;
@@ -933,8 +1393,6 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
 
   lCurrentPosition += 8 + lMDDF_Size;
 
-  LogDebug << "Added " << lID << " doodads to MDDF" << std::endl;
-
   // MODF
   int lMODF_Size = static_cast<int>(0x40 * lObjectInstances.size());
   lADTFile.Extend(8 + lMODF_Size);
@@ -951,7 +1409,7 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
     if (filename_to_offset_and_name == lObjects.end())
     {
       LogError << "There is a problem with saving the objects. We have an object that somehow changed the name during the saving function. However this got produced, you can get a reward from schlumpf by pasting him this line." << std::endl;
-      return;
+      return false;
     }
 
     lMODF_Data[lID].nameID = filename_to_offset_and_name->second.nameID;
@@ -972,14 +1430,14 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
     lMODF_Data[lID].extents[1][1] = object->getExtents()[1].y;
     lMODF_Data[lID].extents[1][2] = object->getExtents()[1].z;
 
-    lMODF_Data[lID].flags = object->mFlags;
+    // nameID below is an MWID index, so the placement must not claim to be a
+    // FileDataID (wowlib MapObjDefFlags::entry_is_fdid), even if it was loaded as one.
+    lMODF_Data[lID].flags = static_cast<uint16_t>(object->mFlags & ~k_modf_entry_is_fdid);
     lMODF_Data[lID].doodadSet = object->doodadset();
     lMODF_Data[lID].nameSet = object->mNameset;
     lMODF_Data[lID].scale = (uint16_t)(object->scale * 1024);
     lID++;
   }
-
-  LogDebug << "Added " << lID << " wmos to MODF" << std::endl;
 
   lCurrentPosition += 8 + lMODF_Size;
 
@@ -1019,7 +1477,8 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
     lCurrentPosition += static_cast<int>(8 + chunkSize);
   }
 
-  // NGPL (Noggit): per-ADT point light cap (4-byte). Omitted when using the WoW default (104).
+  // NGPL (Noggit-only, not a wowlib/client chunk): per-ADT point light cap (4-byte).
+  // Omitted when using the WoW default (104). Must not be stripped on ADT save.
   if (_adt_point_light_cap_enc != 0)
   {
     std::uint32_t const u = static_cast<std::uint32_t>(_adt_point_light_cap_enc);
@@ -1050,29 +1509,22 @@ void MapTile::save(World* world, bool save_using_mclq_liquids)
   }
 #endif
 
+  bool written = false;
   {
-    BlizzardArchive::ClientFile f(_file_key.filepath(), Noggit::Application::NoggitApplication::instance()->clientData()
-      , BlizzardArchive::ClientFile::NEW_FILE);
-    // \todo This sounds wrong. There shouldn't *be* unused nulls to
-    // begin with.
-    f.setBuffer(lADTFile.data_up_to(lCurrentPosition)); // cleaning unused nulls at the end of file
-    f.save();
-
-    // adspartan's way, save MCLQ files separately
-    /*
-        if (save_using_mclq_liquids)
-    {
-      f.save_file_to_folder(NoggitSettings.value("project/mclq_liquids_path").toString().toStdString());
-    }
-    else
-    {
-      f.save();
-    }*/
+    auto* const cd = Noggit::Application::NoggitApplication::instance()->clientData();
+    auto buf = lADTFile.take_up_to(static_cast<std::size_t>(lCurrentPosition));
+    written = Noggit::Adt::write_overlay_file(_file_key.filepath(), buf.data(), buf.size(), cd, !quiet);
   }
 
   lObjectInstances.clear();
   lModelInstances.clear();
   lModels.clear();
+
+  if (written)
+  {
+    checkout_mgr.recordSuccessfulSave(index);
+  }
+  return written;
 }
 
 
@@ -1226,10 +1678,22 @@ std::vector<uint32_t>* MapTile::get_uids()
 
 void MapTile::initEmptyChunks()
 {
+  // nextChunk is the MCIN index (iy * 16 + ix). MapChunk empty-init maps that
+  // onto px = ix, py = iy so mChunks[iy][ix] matches getChunk / TileRender.
   for (int nextChunk = 0; nextChunk < 256; ++nextChunk)
   {
-    mChunks[nextChunk / 16][nextChunk % 16] = std::make_unique<MapChunk> (this, nullptr, mBigAlpha, _mode, _context, true, nextChunk);
+    unsigned const x = nextChunk / 16;
+    unsigned const z = nextChunk % 16;
+    mChunks[x][z] = std::make_unique<MapChunk> (this, nullptr, mBigAlpha, _mode, _context, true, nextChunk, _load_textures);
+    _renderer.initChunkData(mChunks[x][z].get());
   }
+
+  // Wizard save builds tiles in-memory and then enters that World. Without
+  // finished=true TileRender skips the ADT and loadTile treats it as "already
+  // queued", so the untextured plane never appears.
+  markExtentsDirty();
+  finished = true;
+  _state_changed.notify_all();
 }
 
 QImage MapTile::getHeightmapImage(float min_height, float max_height)
@@ -1412,7 +1876,7 @@ QImage MapTile::getAlphamapImage(std::string const& filename)
   return std::move(image);
 }
 
-void MapTile::setHeightmapImage(QImage const& baseimage, float min_height, float max_height, int mode, bool tiledEdges) // image
+void MapTile::setHeightmapImage(QImage const& baseimage, float min_height, float max_height, int mode, bool tiledEdges, bool skip_transparent) // image
 {
   auto image = baseimage.convertToFormat(QImage::Format_RGBA64);
 
@@ -1446,13 +1910,19 @@ void MapTile::setHeightmapImage(QImage const& baseimage, float min_height, float
               continue;
           }
 
+          QColor const pixel = image.pixelColor((k * 16) + x, (l * 16) + y);
+          if (skip_transparent && pixel.alpha() < 8)
+          {
+            continue;
+          }
+
           switch (image.depth())
           {
             case 8:
             case 16:
             case 32:
             {
-              float const ratio = qGray(image.pixel((k * 16) + x, (l * 16) + y)) / 255.0f; // 0.0 - 1.0
+              float const ratio = qGray(pixel.rgb()) / 255.0f; // 0.0 - 1.0
               float const new_height = (height_range * ratio) + min_height;
 
               float test_newheight = (ratio + min_height) * (height_range);
@@ -1481,7 +1951,7 @@ void MapTile::setHeightmapImage(QImage const& baseimage, float min_height, float
 
             case 64:
             {
-              double const ratio = image.pixelColor((k * 16) + x, (l * 16) + y).redF(); // 0.0 - 1.0
+              double const ratio = pixel.redF(); // 0.0 - 1.0
               float new_height = height_range * ratio + min_height;
 
               switch (mode)
@@ -1590,7 +2060,7 @@ void MapTile::setHeightmapImage(QImage const& baseimage, float min_height, float
   }
 }
 
-void MapTile::setAlphaImage(QImage const& baseimage, unsigned layer, bool cleanup)
+void MapTile::setAlphaImage(QImage const& baseimage, unsigned layer, bool cleanup, bool skip_transparent)
 {
   auto image = baseimage.convertToFormat(QImage::Format_RGBA8888);
 
@@ -1612,7 +2082,12 @@ void MapTile::setAlphaImage(QImage const& baseimage, unsigned layer, bool cleanu
       {
         for (int j = 0; j < 64; ++j)
         {
-          temp_alphamaps[layer][64 * j + i] = static_cast<float>(qGray(image.pixel((k * 64) + i, (l * 64) + j)));
+          QColor const pixel = image.pixelColor((k * 64) + i, (l * 64) + j);
+          if (skip_transparent && pixel.alpha() < 8)
+          {
+            continue;
+          }
+          temp_alphamaps[layer][64 * j + i] = static_cast<float>(qGray(pixel.rgb()));
         }
       }
 
@@ -1665,9 +2140,9 @@ QImage MapTile::getVertexColorsImage()
   return std::move(image);
 }
 
-void MapTile::setVertexColorImage(QImage const& baseimage, int mode, bool tiledEdges)
+void MapTile::setVertexColorImage(QImage const& baseimage, int mode, bool tiledEdges, bool skip_transparent)
 {
-  QImage image = baseimage.convertToFormat(QImage::Format_RGBA8888);
+  QImage image = baseimage.convertToFormat(QImage::Format_ARGB32);
 
   unsigned const LONG{9}, SHORT{8}, SUM{LONG + SHORT}, DSUM{SUM * 2};
 
@@ -1677,14 +2152,25 @@ void MapTile::setVertexColorImage(QImage const& baseimage, int mode, bool tiledE
     {
       MapChunk* chunk = getChunk(k, l);
 
-      if (!chunk->hasColors())
+      glm::vec3* colors = nullptr;
+      auto ensure_colors = [&]() -> glm::vec3*
       {
+        if (!chunk->hasColors())
+        {
           chunk->initMCCV();
+        }
+        if (!colors)
+        {
+          colors = chunk->getVertexColors();
+          chunk->registerChunkUpdate(ChunkUpdateFlags::MCCV);
+        }
+        return colors;
+      };
+
+      if (!skip_transparent)
+      {
+        ensure_colors();
       }
-
-      chunk->registerChunkUpdate(ChunkUpdateFlags::MCCV);
-
-      glm::vec3* colors = chunk->getVertexColors();
 
       for (unsigned y = 0; y < SUM; ++y)
         for (unsigned x = 0; x < SUM; ++x)
@@ -1703,46 +2189,53 @@ void MapTile::setVertexColorImage(QImage const& baseimage, int mode, bool tiledE
               continue;
           }
 
+          auto const color = image.pixelColor((k * 16) + x, (l * 16) + y);
+          if (skip_transparent && color.alpha() < 8)
+          {
+            continue;
+          }
+
+          glm::vec3* dst = ensure_colors();
+
           switch (mode)
           {
             case 0: // Set
             {
-              auto color = image.pixelColor((k * 16) + x, (l * 16) + y);
-              colors[idx].x =  color.redF() * 2.f;
-              colors[idx].y =  color.greenF() * 2.f;
-              colors[idx].z =  color.blueF() * 2.f;
+              dst[idx].x =  color.redF() * 2.f;
+              dst[idx].y =  color.greenF() * 2.f;
+              dst[idx].z =  color.blueF() * 2.f;
               break;
             }
             case 1: // Add
             {
-              auto color = image.pixelColor((k * 16) + x, (l * 16) + y);
-              colors[idx].x =  std::min(2.0, std::max(0.0, colors[idx].x + color.redF() * 2.f));
-              colors[idx].y =  std::min(2.0, std::max(0.0, colors[idx].y + color.greenF() * 2.f));
-              colors[idx].z =  std::min(2.0, std::max(0.0, colors[idx].z + color.blueF() * 2.f));
+              dst[idx].x =  std::min(2.0, std::max(0.0, dst[idx].x + color.redF() * 2.f));
+              dst[idx].y =  std::min(2.0, std::max(0.0, dst[idx].y + color.greenF() * 2.f));
+              dst[idx].z =  std::min(2.0, std::max(0.0, dst[idx].z + color.blueF() * 2.f));
               break;
             }
 
             case 2: // Subtract
             {
-              auto color = image.pixelColor((k * 16) + x, (l * 16) + y);
-              colors[idx].x =  std::min(2.0, std::max(0.0, colors[idx].x - color.redF() * 2.f));
-              colors[idx].y =  std::min(2.0, std::max(0.0, colors[idx].y - color.greenF() * 2.f));
-              colors[idx].z =  std::min(2.0, std::max(0.0, colors[idx].z - color.blueF() * 2.f));
+              dst[idx].x =  std::min(2.0, std::max(0.0, dst[idx].x - color.redF() * 2.f));
+              dst[idx].y =  std::min(2.0, std::max(0.0, dst[idx].y - color.greenF() * 2.f));
+              dst[idx].z =  std::min(2.0, std::max(0.0, dst[idx].z - color.blueF() * 2.f));
               break;
             }
 
             case 3: // Multiply
             {
-              auto color = image.pixelColor((k * 16) + x, (l * 16) + y);
-              colors[idx].x =  std::min(2.0, std::max(0.0, colors[idx].x * color.redF() * 2.f));
-              colors[idx].y =  std::min(2.0, std::max(0.0, colors[idx].y * color.greenF() * 2.f));
-              colors[idx].z =  std::min(2.0, std::max(0.0, colors[idx].z * color.blueF() * 2.f));
+              dst[idx].x =  std::min(2.0, std::max(0.0, dst[idx].x * color.redF() * 2.f));
+              dst[idx].y =  std::min(2.0, std::max(0.0, dst[idx].y * color.greenF() * 2.f));
+              dst[idx].z =  std::min(2.0, std::max(0.0, dst[idx].z * color.blueF() * 2.f));
               break;
             }
           }
 
         }
-      chunk->registerChunkUpdate(ChunkUpdateFlags::MCCV);
+      if (colors)
+      {
+        chunk->registerChunkUpdate(ChunkUpdateFlags::MCCV);
+      }
     }
   }
 
@@ -1957,9 +2450,18 @@ Noggit::Rendering::FlightBoundsRender* MapTile::flightBoundsRenderer()
   return &_fl_bounds_render;
 }
 
-const texture_heightmapping_data& MapTile::GetTextureHeightMappingData(const std::string& name) const
+const texture_heightmapping_data MapTile::GetTextureHeightMappingData(const std::string& name) const
 {
-    return Noggit::Project::CurrentProject::get()->ExtraMapData.GetTextureHeightDataForADT(_world->mapIndex._map_id, index,name);
+    auto from_project = Noggit::Project::CurrentProject::get()->ExtraMapData.GetTextureHeightDataForADT(_world->mapIndex._map_id, index,name);
+    // Non-default project/extraData settings win. Otherwise use MTXP embedded in the ADT.
+    if (from_project.heightScale != 0.0f || from_project.heightOffset != 1.0f || from_project.uvScale != 0)
+      return from_project;
+
+    auto found = _mtxp_height_data.find(name);
+    if (found != _mtxp_height_data.end())
+      return found->second;
+
+    return from_project;
 }
 
 void MapTile::forceAlphaUpdate()
@@ -1970,6 +2472,10 @@ void MapTile::forceAlphaUpdate()
         {
             auto chunk = mChunks[i][j].get();
             auto texSet = chunk->getTextureSet();
+            if (!texSet)
+            {
+              continue;
+            }
             texSet->markDirty();
         }
     }
@@ -2009,6 +2515,10 @@ bool MapTile::texturesFinishedLoading()
       }
 
       auto& chunk = *mChunks[j][i];
+      if (!chunk.texture_set)
+      {
+        continue;
+      }
       auto& chunk_textures = *(chunk.texture_set->getTextures());
       for (int k = 0; k < chunk.texture_set->num(); ++k)
       {

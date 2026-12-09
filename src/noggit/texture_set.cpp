@@ -1,6 +1,7 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 
 #include <noggit/Brush.h>
+#include <noggit/Log.h>
 #include <noggit/MapChunk.h>
 #include <noggit/MapHeaders.h>
 #include <noggit/MapTile.h>
@@ -13,7 +14,18 @@
 #include <QSettings>
 
 #include <algorithm>    // std::min
+#include <cmath>
 #include <sstream>
+
+TextureSet::TextureSet(MapChunk* chunk, Noggit::NoggitRenderContext context)
+  : nTextures(0)
+  , _do_not_convert_alphamaps(false)
+  , _context(context)
+  , _chunk(chunk)
+{
+  _doodadMapping.fill(0);
+  _doodadStencil.fill(0);
+}
 
 TextureSet::TextureSet (MapChunk* chunk, BlizzardArchive::ClientFile* f, size_t base
                         , bool use_big_alphamaps, bool do_not_fix_alpha_map, bool do_not_convert_alphamaps
@@ -27,15 +39,34 @@ TextureSet::TextureSet (MapChunk* chunk, BlizzardArchive::ClientFile* f, size_t 
   std::copy(header.doodadMapping, header.doodadMapping + 8, _doodadMapping.begin());
   std::copy(header.doodadStencil, header.doodadStencil + 8, _doodadStencil.begin());
 
+  if (chunk->mt->mTextureFilenames.empty())
+  {
+    nTextures = 0;
+  }
+  else if (nTextures > 4)
+  {
+    nTextures = 4;
+  }
+
   if (nTextures)
   {
     f->seek(base + header.ofsLayer + 8);
 
     ENTRY_MCLY tmp_entry_mcly[4];
 
-    for (size_t i = 0; i<nTextures; ++i)
+    size_t valid_layers = 0;
+    for (size_t i = 0; i < nTextures; ++i)
     {
-      f->read (&tmp_entry_mcly[i], sizeof(ENTRY_MCLY)); // f->read (&_layers_info[i], sizeof(ENTRY_MCLY));
+      f->read (&tmp_entry_mcly[i], sizeof(ENTRY_MCLY));
+
+      if (tmp_entry_mcly[i].textureID >= chunk->mt->mTextureFilenames.size())
+      {
+        LogError << "MCLY textureID " << tmp_entry_mcly[i].textureID
+                 << " out of range (" << chunk->mt->mTextureFilenames.size()
+                 << " textures) on chunk [" << chunk->px << ", " << chunk->py << "]"
+                 << std::endl;
+        break;
+      }
 
       std::string const& texturefilename = chunk->mt->mTextureFilenames[tmp_entry_mcly[i].textureID];
       textures.emplace_back (texturefilename, _context);
@@ -48,17 +79,20 @@ TextureSet::TextureSet (MapChunk* chunk, BlizzardArchive::ClientFile* f, size_t 
 
       _layers_info[i].effectID = tmp_entry_mcly[i].effectID;
       _layers_info[i].flags = tmp_entry_mcly[i].flags;
+      ++valid_layers;
     }
+    nTextures = valid_layers;
 
     size_t alpha_base = base + header.ofsAlpha + 8;
 
     for (unsigned int layer = 0; layer < nTextures; ++layer)
     {
-      if (_layers_info[layer].flags & FLAG_USE_ALPHA)
-      {
-        f->seek (alpha_base + tmp_entry_mcly[layer].ofsAlpha);
-        alphamaps[layer - 1] = std::make_unique<Alphamap>(f, _layers_info[layer].flags, use_big_alphamaps, do_not_fix_alpha_map);
-      }
+      // Layer 0 is the opaque base; it has no alphamap slot (alphamaps[layer-1]).
+      if (layer == 0 || !(_layers_info[layer].flags & FLAG_USE_ALPHA))
+        continue;
+
+      f->seek (alpha_base + tmp_entry_mcly[layer].ofsAlpha);
+      alphamaps[layer - 1] = std::make_unique<Alphamap>(f, _layers_info[layer].flags, use_big_alphamaps, do_not_fix_alpha_map);
     }
 
     // always use big alpha for editing / rendering
@@ -92,6 +126,8 @@ int TextureSet::addTexture (scoped_blp_texture_reference texture)
     {
       tmp_edit_values->map[0].fill(255.f);
     }
+
+    _doodad_mapping_dirty = true;
   }
 
   _chunk->registerChunkUpdate(ChunkUpdateFlags::ALPHAMAP); 
@@ -192,6 +228,7 @@ void TextureSet::swap_layers(int layer_1, int layer_2)
 
     _chunk->registerChunkUpdate(ChunkUpdateFlags::ALPHAMAP); 
     _need_lod_texture_map_update = true;
+    _doodad_mapping_dirty = true;
   }
 }
 
@@ -216,6 +253,7 @@ void TextureSet::eraseTextures()
   nTextures = 0;
 
   std::fill(_doodadMapping.begin(), _doodadMapping.end(), 0);
+  _doodad_mapping_dirty = false;
 
   _chunk->registerChunkUpdate(ChunkUpdateFlags::ALPHAMAP); 
   _need_lod_texture_map_update = true;
@@ -266,6 +304,7 @@ void TextureSet::eraseTexture(size_t id)
 
   _chunk->registerChunkUpdate(ChunkUpdateFlags::ALPHAMAP); 
   _need_lod_texture_map_update = true;
+  _doodad_mapping_dirty = true;
 }
 
 bool TextureSet::canPaintTexture(scoped_blp_texture_reference const& texture)
@@ -500,6 +539,8 @@ layer_info* TextureSet::getMCLYEntries()
 
 void TextureSet::setNTextures(size_t n)
 {
+  if (nTextures != n)
+    _doodad_mapping_dirty = true;
   nTextures = n;
 }
 
@@ -865,7 +906,19 @@ bool TextureSet::paintTexture(float xbase, float zbase, float x, float z, Brush*
 
         double current_alpha = alpha_values[tex_layer];
         double sum_other_alphas = (total - current_alpha);
-        double alpha_change = (strength - current_alpha) * pressure * brush->getValue(dist);
+        auto const sample = brush->samplePaint(dist, strength, pressure);
+        if (sample.apply <= 0.f)
+        {
+          xPos += TEXDETAILSIZE;
+          continue;
+        }
+
+        double alpha_change = (sample.target - current_alpha) * sample.apply;
+        if (sample.additive && alpha_change < 0.)
+        {
+          xPos += TEXDETAILSIZE;
+          continue;
+        }
 
         // alpha too low, set it to 0 directly
         if (alpha_change < 0. && current_alpha + alpha_change < 1.)
@@ -873,7 +926,7 @@ bool TextureSet::paintTexture(float xbase, float zbase, float x, float z, Brush*
           alpha_change = -current_alpha;
         }
 
-        if (!misc::float_equals(current_alpha, strength))
+        if (!misc::float_equals(current_alpha, sample.target))
         {
           if (sum_other_alphas < 1.)
           {
@@ -1235,6 +1288,8 @@ void TextureSet::convertToBigAlpha()
   {
     alphamaps[k]->setAlpha(tab.data() + 4096 * k);
   }
+
+  _doodad_mapping_dirty = true;
 }
 
 // dest = tab [4096 * (nTextures - 1)]
@@ -1295,7 +1350,8 @@ void TextureSet::convertToOldAlpha()
     alphamaps[k]->setAlpha(tab + k * 4096);
   }
 
-  _chunk->registerChunkUpdate(ChunkUpdateFlags::ALPHAMAP); 
+  _chunk->registerChunkUpdate(ChunkUpdateFlags::ALPHAMAP);
+  _doodad_mapping_dirty = true;
 }
 
 void TextureSet::merge_layers(size_t id1, size_t id2)
@@ -1504,6 +1560,9 @@ void TextureSet::updateDoodadMapping()
 {
     // NOTE : tempalphamap needs to be applied first with apply_alpha_changes()
 
+    if (!_doodad_mapping_dirty && nTextures > 1)
+      return;
+
     std::array<std::uint16_t, 8> new_doodad_mapping{};
     // std::array<std::array<std::uint8_t, 8>, 8> new_doodad_mapping{};
     // for (auto& row : new_doodad_mapping) {
@@ -1514,6 +1573,7 @@ void TextureSet::updateDoodadMapping()
     {
         // 0 or 1 layer, we just use the 0 default
         _doodadMapping = new_doodad_mapping;
+        _doodad_mapping_dirty = false;
         return;
     }
 
@@ -1616,6 +1676,64 @@ void TextureSet::updateDoodadMapping()
     }
 
     _doodadMapping = new_doodad_mapping;
+    _doodad_mapping_dirty = false;
+}
+
+void TextureSet::refreshLiveDoodadMapping()
+{
+  if (!_doodad_mapping_dirty && !_need_lod_texture_map_update)
+    return;
+
+  std::array<std::uint16_t, 8> mapping{};
+  if (nTextures > 1)
+  {
+    // same dominant-layer rule as updateDoodadMapping, but reading the paint buffer when a
+    // stroke is in progress so the alphamaps are not quantized mid-edit
+    auto const alpha_at = [&](int layer, int index) -> int
+    {
+      if (tmp_edit_values)
+        return static_cast<int>(std::round((*tmp_edit_values)[layer + 1][index]));
+      return static_cast<int>(alphamaps[layer]->getAlpha(index));
+    };
+
+    for (int unit_x = 0; unit_x < 8; unit_x++)
+    {
+      for (int unit_y = 0; unit_y < 8; unit_y++)
+      {
+        int layer_totals[4]{ 0,0,0,0 };
+        for (int x = 0; x < 8; x++)
+        {
+          for (int y = 0; y < 8; y++)
+          {
+            int base_alpha = 255;
+            int const index = (unit_y * 8 + y) * 64 + (unit_x * 8 + x);
+            for (int alpha_layer = 0; alpha_layer < static_cast<int>(nTextures) - 1; ++alpha_layer)
+            {
+              int const alpha = alpha_at(alpha_layer, index);
+              layer_totals[alpha_layer + 1] += alpha;
+              base_alpha -= alpha;
+            }
+            layer_totals[0] += base_alpha;
+          }
+        }
+
+        int max = layer_totals[0];
+        int max_layer_index = 0;
+        for (int i = 1; i < static_cast<int>(nTextures); i++)
+        {
+          float adjusted_weight = layer_totals[i] * (1 + 0.01 * i);
+          if (adjusted_weight >= max)
+          {
+            max = layer_totals[i];
+            max_layer_index = i;
+          }
+        }
+        mapping[unit_y] |= ((max_layer_index & 3) << (unit_x * 2));
+      }
+    }
+  }
+
+  _doodadMapping = mapping;
 }
 
 uint8_t TextureSet::sum_alpha(size_t offset) const
@@ -1675,6 +1793,7 @@ bool TextureSet::apply_alpha_changes()
 
   _chunk->registerChunkUpdate(ChunkUpdateFlags::ALPHAMAP); 
   _need_lod_texture_map_update = true;
+  _doodad_mapping_dirty = true;
 
   tmp_edit_values.reset();
 
@@ -1711,7 +1830,8 @@ void TextureSet::create_temporary_alphamaps_if_needed()
 void TextureSet::markDirty()
 {
   _chunk->registerChunkUpdate(ChunkUpdateFlags::ALPHAMAP); 
-  _need_lod_texture_map_update = true; 
+  _need_lod_texture_map_update = true;
+  _doodad_mapping_dirty = true;
 }
 
 void TextureSet::setEffect(size_t id, int value)
@@ -1754,6 +1874,8 @@ std::array<std::uint16_t, 8> TextureSet::lod_texture_map()
     else
       alphamaps[i].reset();
   }
+
+  _doodad_mapping_dirty = true;
 }
 
 std::array<std::uint8_t, 256 * 256> TextureSet::alpha_convertion_lookup = TextureSet::make_alpha_lookup_array();

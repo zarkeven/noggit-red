@@ -1,0 +1,51 @@
+# Builds noggit-server standalone on Ubuntu (Qt 5 and Qt 6) and runs the protocol smoke test.
+name: noggit-server (Ubuntu)
+
+on:
+  push:
+    paths:
+      - 'src/noggit-server/**'
+      - 'src/noggit/collab/CollabProtocol.*'
+      - 'tools/noggit_server_smoke.py'
+      - '.github/workflows/noggit-server-ubuntu.yml'
+  pull_request:
+    paths:
+      - 'src/noggit-server/**'
+      - 'src/noggit/collab/CollabProtocol.*'
+      - 'tools/noggit_server_smoke.py'
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            qt: qtbase5-dev
+          - os: ubuntu-24.04
+            qt: qt6-base-dev
+    runs-on: ${{ matrix.os }}
+    steps:
+      # the server needs no submodules
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake ${{ matrix.qt }}
+
+      - name: Configure
+        run: cmake -S src/noggit-server -B build-server -DCMAKE_BUILD_TYPE=Release -DNOGGIT_SERVER_BUILD_NUMBER=$(cat build_number.txt)
+
+      - name: Build
+        run: cmake --build build-server -j
+
+      - name: Smoke test
+        run: python3 tools/noggit_server_smoke.py build-server/noggit-server
+
+      - name: Check setup.sh
+        run: bash -n src/noggit-server/deploy/setup.sh && shellcheck -S warning src/noggit-server/deploy/setup.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: noggit-server-${{ matrix.os }}
+          path: build-server/noggit-server

@@ -30,6 +30,7 @@ namespace Noggit
       void setMoveSensitivity(float s);;
       float getMoveSensitivity() const;;
       QStringList getDoodadSetNames(std::string const& filename);
+      int suggestedDoodadSetIndex(std::string const& filename);
       void setActiveDoodadSet(std::string const& filename, std::string const& doodadset_name);
       std::string& getLastSelectedModel();;
 

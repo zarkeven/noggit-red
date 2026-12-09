@@ -60,6 +60,9 @@ namespace Noggit
       void currentActionChanged(unsigned index);
       void onActionBegin(Action* action);
       void onActionEnd(Action* action);
+      //! Around undo()/redo() of `action` (Live Session re-broadcasts what changed).
+      void aboutToReplayAction(Action* action);
+      void actionReplayed(Action* action, bool redo);
 
 
     private:

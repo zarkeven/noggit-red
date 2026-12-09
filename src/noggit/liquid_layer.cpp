@@ -15,9 +15,66 @@
 
 namespace
 {
+  // wowlib UVMapEntry / wowdev MAGMA_SCALE_ADT:
+  //   LVF 3 (height_uv_depth, water family): stored u16 / 8 in shaders.
+  //   LVF 1 (height_uv, magma/slime): stored u16 * (3/256) as TEXCOORD0.
+  constexpr float kMh2oWaterUvDivisor = 8.f;
+  constexpr float kMh2oMagmaUvScale = 3.f / 256.f;
+
   inline glm::vec2 default_uv(int px, int pz)
   {
+    // Synthesized UVs when the instance has no UV map (height_depth / depth_only).
     return {static_cast<float>(px) / 4.f, static_cast<float>(pz) / 4.f};
+  }
+
+  inline bool lvf_uses_magma_uv_scale(int lvf)
+  {
+    return lvf == LVF_HEIGHT_UV;
+  }
+
+  inline glm::vec2 mh2o_uv_to_shader(std::uint16_t x, std::uint16_t y, int lvf)
+  {
+    if (lvf_uses_magma_uv_scale(lvf))
+    {
+      return {static_cast<float>(x) * kMh2oMagmaUvScale
+            , static_cast<float>(y) * kMh2oMagmaUvScale};
+    }
+    return {static_cast<float>(x) / kMh2oWaterUvDivisor
+          , static_cast<float>(y) / kMh2oWaterUvDivisor};
+  }
+
+  inline mh2o_uv shader_uv_to_mh2o(glm::vec2 const& uv, int lvf)
+  {
+    auto const encode = [lvf](float v) -> std::uint16_t {
+      float s = std::max(0.f, v);
+      if (lvf_uses_magma_uv_scale(lvf))
+        s /= kMh2oMagmaUvScale;
+      else
+        s *= kMh2oWaterUvDivisor;
+      return static_cast<std::uint16_t>(std::min(s, 65535.f));
+    };
+    return mh2o_uv(encode(uv.x), encode(uv.y));
+  }
+
+  // wowlib::formats::adt::detail::resolve_vertex_format — exact bytes/vertex only.
+  inline int resolve_mh2o_vertex_format(std::uint16_t stored
+    , std::size_t total_bytes
+    , std::size_t vertex_count)
+  {
+    if (vertex_count != 0 && total_bytes % vertex_count == 0)
+    {
+      switch (total_bytes / vertex_count)
+      {
+        case 5: return LVF_HEIGHT_DEPTH;     // float + byte
+        case 8: return LVF_HEIGHT_UV;        // float + 2 u16
+        case 1: return LVF_DEPTH;            // byte
+        case 9: return LVF_HEIGHT_DEPTH_UV;  // float + 2 u16 + byte
+        default: break;
+      }
+    }
+    if (stored <= 3)
+      return static_cast<int>(stored);
+    return LVF_DEPTH; // LiquidObject id with no usable vertex block → flat depth
   }
 }
 
@@ -30,7 +87,8 @@ liquid_layer::liquid_layer(ChunkWater* chunk, glm::vec3 const& base, float heigh
   , pos(base)
   , _chunk(chunk)
 {
-  if (!gLiquidTypeDB.CheckIfIdExists(_liquid_id))
+  // Only remap against classic LiquidType.dbc — empty on Shadowlands/DB2 projects.
+  if (gLiquidTypeDB.getRecordCount() > 0 && !gLiquidTypeDB.CheckIfIdExists(_liquid_id))
     _liquid_id = LIQUID_WATER;
 
   create_vertices(height);
@@ -48,7 +106,8 @@ liquid_layer::liquid_layer(ChunkWater* chunk, glm::vec3 const& base, mclq& liqui
   , pos(base)
   , _chunk(chunk)
 {
-  if (!gLiquidTypeDB.CheckIfIdExists(_liquid_id))
+  // Only remap against classic LiquidType.dbc — empty on Shadowlands/DB2 projects.
+  if (gLiquidTypeDB.getRecordCount() > 0 && !gLiquidTypeDB.CheckIfIdExists(_liquid_id))
     _liquid_id = LIQUID_WATER;
 
   changeLiquidID(_liquid_id);
@@ -74,12 +133,18 @@ liquid_layer::liquid_layer(ChunkWater* chunk, glm::vec3 const& base, mclq& liqui
       if (_liquid_vertex_format == LVF_HEIGHT_UV)
       {
         lv.depth = 1.f;
-        lv.uv = { static_cast<float>(v.magma.x) / 255.f, static_cast<float>(v.magma.y) / 255.f };
+        lv.uv = { static_cast<float>(v.magma.x) * kMh2oMagmaUvScale
+                , static_cast<float>(v.magma.y) * kMh2oMagmaUvScale };
       }
       else
       {
         lv.depth = static_cast<float>(v.water.depth) / 255.f;
         lv.uv = default_uv(x, z);
+        // wowlib SLVert: Water flow0 = flow percent; Ocean flow0 = foam.
+        if (_liquid_type == liquid_basic_types_ocean)
+          lv.foam = static_cast<float>(v.water.flow_0_pct) / 255.f;
+        else
+          lv.foam = 1.f - lv.depth;
       }
 
       // sometimes there's garbage data on unused tiles that mess things up
@@ -97,7 +162,8 @@ liquid_layer::liquid_layer(ChunkWater* chunk
                            , std::size_t base_pos
                            , glm::vec3 const& base
                            , MH2O_Information const& info
-                           , std::uint64_t infomask)
+                           , std::uint64_t infomask
+                           , std::size_t vertex_block_bytes)
   : _liquid_id(info.liquid_id)
   , _liquid_vertex_format(info.liquid_vertex_format)
   , _minimum(info.minHeight)
@@ -107,8 +173,21 @@ liquid_layer::liquid_layer(ChunkWater* chunk
   , _chunk(chunk)
 {
   // check if liquid id is valid or some downported maps will crash
-  if (!gLiquidTypeDB.CheckIfIdExists(_liquid_id))
+  // Only remap against classic LiquidType.dbc — empty on Shadowlands/DB2 projects.
+  if (gLiquidTypeDB.getRecordCount() > 0 && !gLiquidTypeDB.CheckIfIdExists(_liquid_id))
     _liquid_id = LIQUID_WATER;
+
+  // Modern MH2O stores a LiquidObject id (>= 42) in the LVF field. Always resolve via
+  // wowlib's bytes-per-vertex method (exact 1/5/8/9 only — never rest-of-file), even when
+  // the stored value is 0-3, so a header/payload mismatch decodes what is actually there.
+  {
+    std::uint16_t const stored = info.liquid_vertex_format;
+    std::size_t const n = static_cast<std::size_t>(info.width + 1) * static_cast<std::size_t>(info.height + 1);
+    std::size_t const total_bytes = info.ofsHeightMap ? vertex_block_bytes : 0;
+    _liquid_vertex_format = resolve_mh2o_vertex_format(stored, total_bytes, n);
+    if (stored > 3)
+      _liquid_object = stored;
+  }
 
   int offset = 0;
   for (int z = 0; z < info.height; ++z)
@@ -127,22 +206,29 @@ liquid_layer::liquid_layer(ChunkWater* chunk
   {
     f.seek(base_pos + info.ofsHeightMap);
 
-    if (_liquid_vertex_format == LVF_HEIGHT_DEPTH || _liquid_vertex_format == LVF_HEIGHT_UV)
-    {
+    auto const write_vertex = [&](int x, int z, auto&& fn) {
+      if (x < 0 || z < 0 || x > 8 || z > 8)
+        return;
+      fn(_vertices[z * 9 + x]);
+    };
 
+    if (_liquid_vertex_format == LVF_HEIGHT_DEPTH || _liquid_vertex_format == LVF_HEIGHT_UV
+        || _liquid_vertex_format == LVF_HEIGHT_DEPTH_UV)
+    {
       for (int z = info.yOffset; z <= info.yOffset + info.height; ++z)
       {
         for (int x = info.xOffset; x <= info.xOffset + info.width; ++x)
         {
             float h;
             f.read(&h, sizeof(float));
-
-            _vertices[z * 9 + x].position.y = std::clamp(h, _minimum, _maximum);
+            write_vertex(x, z, [&](liquid_vertex& v) {
+              v.position.y = std::clamp(h, _minimum, _maximum);
+            });
         }
       }
     }
 
-    if (_liquid_vertex_format == LVF_HEIGHT_UV)
+    if (_liquid_vertex_format == LVF_HEIGHT_UV || _liquid_vertex_format == LVF_HEIGHT_DEPTH_UV)
     {
       for (int z = info.yOffset; z <= info.yOffset + info.height; ++z)
       {
@@ -150,15 +236,15 @@ liquid_layer::liquid_layer(ChunkWater* chunk
         {
           mh2o_uv uv;
           f.read(&uv, sizeof(mh2o_uv));
-          _vertices[z * 9 + x].uv =
-            { static_cast<float>(uv.x) / 255.f
-            , static_cast<float>(uv.y) / 255.f
-            };
+          write_vertex(x, z, [&](liquid_vertex& v) {
+            v.uv = mh2o_uv_to_shader(uv.x, uv.y, _liquid_vertex_format);
+          });
         }
       }
     }
 
-    if (_liquid_vertex_format == LVF_HEIGHT_DEPTH || _liquid_vertex_format == LVF_DEPTH)
+    if (_liquid_vertex_format == LVF_HEIGHT_DEPTH || _liquid_vertex_format == LVF_DEPTH
+        || _liquid_vertex_format == LVF_HEIGHT_DEPTH_UV)
     {
       for (int z = info.yOffset; z <= info.yOffset + info.height; ++z)
       {
@@ -166,20 +252,28 @@ liquid_layer::liquid_layer(ChunkWater* chunk
         {
           std::uint8_t depth;
           f.read(&depth, sizeof(std::uint8_t));
-          _vertices[z * 9 + x].depth = static_cast<float>(depth) / 255.f;
+          write_vertex(x, z, [&](liquid_vertex& v) {
+            v.depth = static_cast<float>(depth) / 255.f;
+            v.foam = 1.f - v.depth;
+          });
         }
       }
     }
   }
 
-  changeLiquidID(_liquid_id); // to update the liquid type
+  int const resolved_lvf = _liquid_vertex_format;
+  changeLiquidID(_liquid_id, false);
+  _liquid_vertex_format = resolved_lvf;
 
   update_min_max();
 }
 
 liquid_layer::liquid_layer(liquid_layer&& other) noexcept
   : _liquid_id(other._liquid_id)
+  , _liquid_type(other._liquid_type)
   , _liquid_vertex_format(other._liquid_vertex_format)
+  , _liquid_object(other._liquid_object)
+  , _mclq_liquid_type(other._mclq_liquid_type)
   , _minimum(other._minimum)
   , _maximum(other._maximum)
   // , _center(other._center)
@@ -190,13 +284,14 @@ liquid_layer::liquid_layer(liquid_layer&& other) noexcept
   , pos(other.pos)
   , _chunk(other._chunk)
 {
-  // update liquid type and vertex format
-  changeLiquidID(_liquid_id);
 }
 
 liquid_layer::liquid_layer(liquid_layer const& other)
   : _liquid_id(other._liquid_id)
+  , _liquid_type(other._liquid_type)
   , _liquid_vertex_format(other._liquid_vertex_format)
+  , _liquid_object(other._liquid_object)
+  , _mclq_liquid_type(other._mclq_liquid_type)
   , _minimum(other._minimum)
   , _maximum(other._maximum)
   , _subchunks(other._subchunks)
@@ -206,14 +301,15 @@ liquid_layer::liquid_layer(liquid_layer const& other)
   , pos(other.pos)
   , _chunk(other._chunk)
 {
-  // update liquid type and vertex format
-  changeLiquidID(_liquid_id);
 }
 
 liquid_layer& liquid_layer::operator= (liquid_layer&& other) noexcept
 {
   std::swap(_liquid_id, other._liquid_id);
+  std::swap(_liquid_type, other._liquid_type);
   std::swap(_liquid_vertex_format, other._liquid_vertex_format);
+  std::swap(_liquid_object, other._liquid_object);
+  std::swap(_mclq_liquid_type, other._mclq_liquid_type);
   std::swap(_minimum, other._minimum);
   std::swap(_maximum, other._maximum);
   std::swap(_subchunks, other._subchunks);
@@ -223,17 +319,16 @@ liquid_layer& liquid_layer::operator= (liquid_layer&& other) noexcept
   // std::swap(_indices_by_lod, other._indices_by_lod);
   std::swap(_chunk, other._chunk);
 
-  // update liquid type and vertex format
-  changeLiquidID(_liquid_id);
-  other.changeLiquidID(other._liquid_id);
-
   return *this;
 }
 
 liquid_layer& liquid_layer::operator=(liquid_layer const& other)
 {
-
+  _liquid_id = other._liquid_id;
+  _liquid_type = other._liquid_type;
   _liquid_vertex_format = other._liquid_vertex_format;
+  _liquid_object = other._liquid_object;
+  _mclq_liquid_type = other._mclq_liquid_type;
   _minimum = other._minimum;
   _maximum = other._maximum;
   _subchunks = other._subchunks;
@@ -243,8 +338,6 @@ liquid_layer& liquid_layer::operator=(liquid_layer const& other)
   _fatigue_enabled = other._fatigue_enabled;
   _chunk = other._chunk;
 
-  // update liquid type and vertex format
-  changeLiquidID(other._liquid_id);
   return *this;
 }
 
@@ -291,7 +384,10 @@ void liquid_layer::save(util::sExtendableArray& adt, int base_pos, int& info_pos
   std::uint64_t mask = 0;
 
   info.liquid_id = _liquid_id;
-  info.liquid_vertex_format = _liquid_vertex_format;
+  // The client resolves the vertex layout from bytes-per-vertex when a vertex block is present,
+  // so the LiquidObject id can be kept as long as we write an exact 1/5/8/9 block below.
+  info.liquid_vertex_format = _liquid_object ? _liquid_object
+                                             : static_cast<std::uint16_t>(_liquid_vertex_format);
   info.minHeight = _minimum;
   info.maxHeight = _maximum;
   info.xOffset = min_x;
@@ -320,16 +416,27 @@ void liquid_layer::save(util::sExtendableArray& adt, int base_pos, int& info_pos
 
     if (mask > 0)
     {
+      // wowlib: exists mask is (width*height+7)/8 bytes, LSB first.
+      int const mask_bytes = (info.width * info.height + 7) / 8;
       info.ofsInfoMask = current_pos - base_pos;
-      adt.Insert(current_pos, 8, reinterpret_cast<char*>(&mask));
-      current_pos += 8;
+      adt.Insert(current_pos, mask_bytes, reinterpret_cast<char*>(&mask));
+      current_pos += mask_bytes;
     }
   }
 
   int vertices_count = (info.width + 1) * (info.height + 1);
   info.ofsHeightMap = current_pos - base_pos;
 
-  if (_liquid_vertex_format == LVF_HEIGHT_DEPTH || _liquid_vertex_format == LVF_HEIGHT_UV)
+  bool const has_height = _liquid_vertex_format == LVF_HEIGHT_DEPTH
+                       || _liquid_vertex_format == LVF_HEIGHT_UV
+                       || _liquid_vertex_format == LVF_HEIGHT_DEPTH_UV;
+  bool const has_uv = _liquid_vertex_format == LVF_HEIGHT_UV
+                   || _liquid_vertex_format == LVF_HEIGHT_DEPTH_UV;
+  bool const has_depth = _liquid_vertex_format == LVF_HEIGHT_DEPTH
+                      || _liquid_vertex_format == LVF_HEIGHT_DEPTH_UV
+                      || (_liquid_vertex_format == LVF_DEPTH && !_fatigue_enabled);
+
+  if (has_height)
   {
     adt.Extend(vertices_count * sizeof(float));
 
@@ -348,7 +455,7 @@ void liquid_layer::save(util::sExtendableArray& adt, int base_pos, int& info_pos
       info.ofsHeightMap = 0;
   }
 
-  if (_liquid_vertex_format == LVF_HEIGHT_UV)
+  if (has_uv)
   {
     adt.Extend(vertices_count * sizeof(mh2o_uv));
 
@@ -356,9 +463,7 @@ void liquid_layer::save(util::sExtendableArray& adt, int base_pos, int& info_pos
     {
       for (int x = info.xOffset; x <= info.xOffset + info.width; ++x)
       {
-        mh2o_uv uv;
-        uv.x = static_cast<std::uint16_t>(std::min(_vertices[z * 9 + x].uv.x * 255.f, 65535.f));
-        uv.y = static_cast<std::uint16_t>(std::min(_vertices[z * 9 + x].uv.y * 255.f, 65535.f));
+        mh2o_uv uv = shader_uv_to_mh2o(_vertices[z * 9 + x].uv, _liquid_vertex_format);
 
         memcpy(adt.GetPointer<char>(current_pos).get(), &uv, sizeof(mh2o_uv));
         current_pos += sizeof(mh2o_uv);
@@ -366,7 +471,7 @@ void liquid_layer::save(util::sExtendableArray& adt, int base_pos, int& info_pos
     }
   }
 
-  if (_liquid_vertex_format == LVF_HEIGHT_DEPTH || (_liquid_vertex_format == LVF_DEPTH && !_fatigue_enabled))
+  if (has_depth)
   {
     adt.Extend(vertices_count * sizeof(std::uint8_t));
 
@@ -385,41 +490,51 @@ void liquid_layer::save(util::sExtendableArray& adt, int base_pos, int& info_pos
   info_pos += sizeof(MH2O_Information);
 }
 
-void liquid_layer::changeLiquidID(int id)
+void liquid_layer::changeLiquidID(int id, bool update_vertex_format)
 {
+  // A LiquidObject belongs to the original liquid type; drop it when the user picks another one.
+  if (id != _liquid_id)
+    _liquid_object = 0;
   _liquid_id = id;
 
-  try
+  int type = LiquidTypeDB::getLiquidType(_liquid_id);
+  if (gLiquidTypeDB.getRecordCount() > 0 && !gLiquidTypeDB.CheckIfIdExists(_liquid_id))
   {
-    DBCFile::Record lLiquidTypeRow = gLiquidTypeDB.getByID(_liquid_id);
-
-    _liquid_type = lLiquidTypeRow.getInt(LiquidTypeDB::Type);
-
-    switch (_liquid_type)
-    {
-    case liquid_basic_types_magma:
-      _mclq_liquid_type = mclq_liquid_magma;
-      _liquid_vertex_format = LVF_HEIGHT_UV;
-      break;
-    case liquid_basic_types_slime:
-      _mclq_liquid_type = mclq_liquid_slime;
-      _liquid_vertex_format = LVF_HEIGHT_UV;
-      break;
-    case liquid_basic_types_ocean: // ocean
-      // lvf 2 is only used for flat water at height 0
-      _liquid_vertex_format = misc::float_equals(_minimum, 0.f) && misc::float_equals(_maximum, 0.f) ? LVF_DEPTH : LVF_HEIGHT_DEPTH;
-      _mclq_liquid_type = mclq_liquid_ocean;
-      break;
-    default: // river
-      _liquid_vertex_format = LVF_HEIGHT_DEPTH;
-      _mclq_liquid_type = mclq_liquid_river;
-      break;
-    }
+    LogError << "Liquid type id " << _liquid_id << " not found in LiquidType dbc" << std::endl;
+    type = liquid_basic_types_water;
   }
-  catch (LiquidTypeDB::NotFound)
+
+  _liquid_type = type;
+
+  switch (_liquid_type)
   {
-      assert(false);
-      LogError << "Liquid type id " << _liquid_type << " not found in LiquidType dbc" << std::endl;
+  case liquid_basic_types_magma:
+    _mclq_liquid_type = mclq_liquid_magma;
+    if (update_vertex_format)
+      _liquid_vertex_format = LVF_HEIGHT_UV;
+    break;
+  case liquid_basic_types_slime:
+    _mclq_liquid_type = mclq_liquid_slime;
+    if (update_vertex_format)
+      _liquid_vertex_format = LVF_HEIGHT_UV;
+    break;
+  case liquid_basic_types_ocean:
+    _mclq_liquid_type = mclq_liquid_ocean;
+    if (update_vertex_format)
+    {
+      // wowlib: depth_only (LVF 2) is a flat surface at min_height (no heightmap).
+      _liquid_vertex_format = misc::float_equals(_minimum, _maximum)
+                            ? LVF_DEPTH
+                            : LVF_HEIGHT_DEPTH;
+    }
+    break;
+  default:
+    _mclq_liquid_type = mclq_liquid_river;
+    if (update_vertex_format)
+      _liquid_vertex_format = misc::float_equals(_minimum, _maximum)
+                            ? LVF_DEPTH
+                            : LVF_HEIGHT_DEPTH;
+    break;
   }
 }
 
@@ -479,15 +594,20 @@ void liquid_layer::update_underground_vertices_depth(MapChunk* chunk)
         if (diff < 0.f)
         {
           _vertices[z * 9 + x].depth = 0.f;
+          _vertices[z * 9 + x].foam = 1.f;
         }
         else
         {
           if (x < 8 && z < 8 && !hasSubchunk(x, z))
           {
             _vertices[z * 9 + x].depth = 0.f;
+            _vertices[z * 9 + x].foam = 1.f;
             _vertices[z * 9 + x + 1].depth = 0.f;
+            _vertices[z * 9 + x + 1].foam = 1.f;
             _vertices[(z + 1) * 9 + x].depth = 0.f;
+            _vertices[(z + 1) * 9 + x].foam = 1.f;
             _vertices[(z + 1) * 9 + (x + 1)].depth = 0.f;
+            _vertices[(z + 1) * 9 + (x + 1)].foam = 1.f;
           }
         }
       }
@@ -576,6 +696,12 @@ void liquid_layer::paintLiquid( glm::vec3 const& cursor_pos
                       ? origin
                       : glm::vec3 (cursor_pos.x, cursor_pos.y + 1.0f, cursor_pos.z)
                       );
+  bool const flat_plane = misc::float_equals(angle._, 0.f);
+  bool painted_any = false;
+
+  auto vertex_height = [&](glm::vec3 const& at) {
+    return flat_plane ? ref.y : misc::angledHeight(ref, at, angle, orientation);
+  };
 
   int id = 0;
 
@@ -585,6 +711,7 @@ void liquid_layer::paintLiquid( glm::vec3 const& cursor_pos
     {
       if (misc::getShortestDist(cursor_pos, _vertices[id].position, UNITSIZE) <= radius)
       {
+        painted_any = true;
         if (add)
         {
           for (int index : {id, id + 1, id + 9, id + 10})
@@ -594,7 +721,7 @@ void liquid_layer::paintLiquid( glm::vec3 const& cursor_pos
 
             if (no_subchunk || (in_range && override_height))
             {
-              _vertices[index].position.y = misc::angledHeight(ref, _vertices[index].position, angle, orientation);
+              _vertices[index].position.y = vertex_height(_vertices[index].position);
             }
             if (no_subchunk || in_range)
             {
@@ -609,6 +736,32 @@ void liquid_layer::paintLiquid( glm::vec3 const& cursor_pos
     }
     // to go to the next row of subchunks
     id++;
+  }
+
+  if (add && flat_plane && painted_any)
+  {
+    auto vertex_used = [&](int vx, int vz) {
+      for (int dz = -1; dz <= 0; ++dz)
+      {
+        for (int dx = -1; dx <= 0; ++dx)
+        {
+          int const sx = vx + dx;
+          int const sz = vz + dz;
+          if (sx >= 0 && sx < 8 && sz >= 0 && sz < 8 && hasSubchunk(sx, sz))
+            return true;
+        }
+      }
+      return false;
+    };
+
+    for (int z = 0; z < 9; ++z)
+    {
+      for (int x = 0; x < 9; ++x)
+      {
+        if (override_height || !vertex_used(x, z))
+          _vertices[z * 9 + x].position.y = ref.y;
+      }
+    }
   }
 
   update_min_max();
@@ -635,15 +788,14 @@ void liquid_layer::update_min_max()
     }
   }
 
-  // lvf = 2 means the liquid height is 0, switch to lvf 0 when that's not the case
-  if (_liquid_vertex_format == LVF_DEPTH && (!misc::float_equals(0.f, _minimum) || !misc::float_equals(0.f, _maximum)))
+  // wowlib: depth_only (LVF 2) has no heightmap; the surface is min_height.
+  // Use it whenever every vertex shares one Z. Magma/slime keep their UV layout.
+  if (_liquid_vertex_format != LVF_HEIGHT_UV && _liquid_vertex_format != LVF_HEIGHT_DEPTH_UV)
   {
-    _liquid_vertex_format = LVF_HEIGHT_DEPTH;
-  }
-  // use lvf 2 when possible to save space
-  else if (_liquid_vertex_format == LVF_HEIGHT_DEPTH && misc::float_equals(0.f, _minimum) && misc::float_equals(0.f, _maximum))
-  {
-    _liquid_vertex_format = LVF_DEPTH;
+    if (misc::float_equals(_minimum, _maximum))
+      _liquid_vertex_format = LVF_DEPTH;
+    else if (_liquid_vertex_format == LVF_DEPTH)
+      _liquid_vertex_format = LVF_HEIGHT_DEPTH;
   }
 
   _fatigue_enabled = check_fatigue();
@@ -678,6 +830,7 @@ void liquid_layer::update_vertex_opacity(int x, int z, MapChunk* chunk, float fa
   const int  index = z * 9 + x;
   float diff = _vertices[index].position.y - chunk->mVertices[z * 17 + x].y;
   _vertices[z * 9 + x].depth = diff < 0.0f ? 0.0f : (std::min(1.0f, std::max(0.0f, (diff + 1.0f) * factor)));
+  _vertices[z * 9 + x].foam = 1.f - _vertices[z * 9 + x].depth;
 }
 
 int liquid_layer::get_lod_level(glm::vec3 const& camera_pos) const
@@ -744,15 +897,19 @@ mclq liquid_layer::to_mclq(MH2O_Attributes& attributes) const
   {
     mclq_data.vertices[i].height = _vertices[i].position.y;
 
-    // magma and slime
+    // magma and slime — wowdev MAGMA_SCALE_ADT (u16 * 3/256)
     if (_liquid_type == 2 || _liquid_type == 3)
     {
-      mclq_data.vertices[i].magma.x = static_cast<std::uint16_t>(std::min(_vertices[i].uv.x * 255.f, 65535.f));
-      mclq_data.vertices[i].magma.y = static_cast<std::uint16_t>(std::min(_vertices[i].uv.y * 255.f, 65535.f));
+      mclq_data.vertices[i].magma.x = static_cast<std::uint16_t>(
+        std::min(_vertices[i].uv.x / kMh2oMagmaUvScale, 65535.f));
+      mclq_data.vertices[i].magma.y = static_cast<std::uint16_t>(
+        std::min(_vertices[i].uv.y / kMh2oMagmaUvScale, 65535.f));
     }
     else
     {
       mclq_data.vertices[i].water.depth = static_cast<std::uint8_t>(std::clamp(_vertices[i].depth * 255.f, 0.f, 255.f));
+      if (_liquid_type == liquid_basic_types_ocean)
+        mclq_data.vertices[i].water.flow_0_pct = static_cast<std::uint8_t>(std::clamp(_vertices[i].foam * 255.f, 0.f, 255.f));
     }
   }
 
@@ -821,4 +978,7 @@ bool liquid_layer::subchunk_at_max_depth(int x, int z) const
     return true;
 }
 
-liquid_layer::liquid_vertex::liquid_vertex(glm::vec3 const& pos, glm::vec2 const& uv, float depth) : position(pos), uv(uv), depth(depth) {}
+liquid_layer::liquid_vertex::liquid_vertex(glm::vec3 const& pos, glm::vec2 const& uv, float depth)
+  : position(pos), uv(uv), depth(depth), foam(1.f - depth)
+{
+}

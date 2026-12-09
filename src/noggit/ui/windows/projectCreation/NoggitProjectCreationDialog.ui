@@ -20,7 +20,7 @@
    </sizepolicy>
   </property>
   <property name="windowTitle">
-   <string>Noggit Project Creation</string>
+   <string>Noggit Slop Project Creation</string>
   </property>
   <property name="windowIcon">
    <iconset>
@@ -376,6 +376,11 @@
            <item>
             <property name="text">
              <string>Wrath Of The Lich King</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string>Shadowlands</string>
             </property>
            </item>
           </widget>

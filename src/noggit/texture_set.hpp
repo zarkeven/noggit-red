@@ -43,6 +43,9 @@ class TextureSet
 {
 public:
   TextureSet() = delete;
+  // Zero-layer set for empty / newly created chunks (no MCLY). Renderer and
+  // alphamap upload assume a TextureSet even when nLayers == 0.
+  TextureSet(MapChunk* chunk, Noggit::NoggitRenderContext context);
   TextureSet(MapChunk* chunk, BlizzardArchive::ClientFile* f, size_t base
              , bool use_big_alphamaps, bool do_not_fix_alpha_map, bool do_not_convert_alphamaps
              , Noggit::NoggitRenderContext context, MapChunkHeader const& header);
@@ -127,6 +130,11 @@ public:
 
   void updateDoodadMapping();
 
+  //! Recompute the doodad mapping from the in-progress paint values so ground effects can
+  //! follow texture painting. Only for chunks edited since load (unedited chunks keep the
+  //! file's mapping); leaves the save-time recompute (updateDoodadMapping) pending.
+  void refreshLiveDoodadMapping();
+
 private:
 
   uint8_t sum_alpha(size_t offset) const;
@@ -154,6 +162,7 @@ private:
   // bool[8][8]
 
   bool _need_lod_texture_map_update = false;
+  bool _doodad_mapping_dirty = false;
 
   layer_info _layers_info[4];
 

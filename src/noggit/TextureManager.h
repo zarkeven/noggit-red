@@ -8,7 +8,9 @@
 #include <opengl/scoped.hpp>
 #include <opengl/shader.hpp>
 
+#include <QtGui/QImage>
 #include <QtGui/QPixmap>
+#include <functional>
 #include <optional>
 #include <map>
 #include <unordered_map>
@@ -57,6 +59,8 @@ struct blp_texture : public AsyncObject
 
   void loadFromUncompressedData(BLPHeader const* lHeader, char const* lData);
   void loadFromCompressedData(BLPHeader const* lHeader, char const* lData);
+  //! wowlib ColorEncoding::Bgra / BgraAlt: raw BGRA texels, no palette and no blocks.
+  void loadFromBgraData(BLPHeader const* lHeader, char const* lData);
 
   int width() const;
   int height() const;
@@ -65,6 +69,9 @@ struct blp_texture : public AsyncObject
   void upload();
   void uploadToArray(unsigned layer);
   void unload();
+  //! Drop the remembered hot-reload slot. Call once the texture array behind it is deleted,
+  //! or the next upload writes into (and samples from) a dead GL name another texture may own.
+  void forget_array_slot();
   bool is_uploaded() const;;
   GLuint texture_array() const;;
   int array_index() const;;
@@ -101,6 +108,16 @@ private:
   std::optional<GLint> _compression_format;
   int _array_index = -1;
   GLuint _texture_array = 0;
+  int _uploaded_mips = 0;
+
+  // Hot-reload: the array slot of the previous upload, reused when size/format/mips match
+  // so reloading never consumes a new layer.
+  GLuint _reuse_array = 0;
+  int _reuse_index = -1;
+  GLint _reuse_format = -1;
+  int _reuse_width = 0;
+  int _reuse_height = 0;
+  int _reuse_mips = 0;
 
   std::unique_ptr<blp_texture> heightMap;
 };
@@ -116,6 +133,8 @@ class TextureManager
 public:
   static void report();
   static void unload_all(Noggit::NoggitRenderContext context);
+  static void visit(Noggit::NoggitRenderContext context
+                  , std::function<void (BlizzardArchive::Listfile::FileKey const&, blp_texture&)> fun);
   static TexArrayParams& get_tex_array(int width, int height, int mip_level, Noggit::NoggitRenderContext context);
   static TexArrayParams& get_tex_array(GLint compression, int width, int height, int mip_level, std::map<int, std::vector<uint8_t>>& comp_data, Noggit::NoggitRenderContext context);
 
@@ -128,6 +147,9 @@ private:
 
 namespace Noggit
 {
+
+  //! CPU-decode mip 0 to RGBA8. Empty image if the file is missing or undecodable.
+  [[nodiscard]] QImage decode_blp_to_qimage(BlizzardArchive::Listfile::FileKey const& key);
 
   class BLPRenderer
   {

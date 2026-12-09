@@ -26,11 +26,13 @@
 #include <QtWidgets/QDoubleSpinBox>
 #include <QtWidgets/QFormLayout>
 #include <QtWidgets/QGroupBox>
+#include <QtWidgets/QLabel>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QSpinBox>
 #include <QtWidgets/QTabWidget>
 
 #define _USE_MATH_DEFINES
+#include <cmath>
 #include <math.h>
 
 namespace Noggit
@@ -81,21 +83,27 @@ namespace Noggit
       auto slider_layout_right(new QVBoxLayout(tool_widget));
       slider_layout->addLayout(slider_layout_right, 0, 1);
 
-      slider_layout_left->addWidget(new QLabel("Hardness:", tool_widget));
+      auto inner_radius_label = new QLabel("Inner Radius:", tool_widget);
+      inner_radius_label->setToolTip("0.00: original pressure falloff. Above 0: instant paint at Opacity inside this radius");
+      slider_layout_left->addWidget(inner_radius_label);
       _hardness_slider = new Noggit::Ui::Tools::UiCommon::ExtendedSlider(tool_widget);
       _hardness_slider->setPrefix("");
       _hardness_slider->setRange (0, 1);
       _hardness_slider->setDecimals(2);
       _hardness_slider->setSingleStep(0.05f);
       _hardness_slider->setValue(0.5f);
+      _hardness_slider->setToolTip("0.00: original pressure falloff. Above 0: instant paint at Opacity inside this radius");
       slider_layout_left->addWidget(_hardness_slider);
 
-      slider_layout_left->addWidget(new QLabel("Radius:", tool_widget));
+      auto outer_radius_label = new QLabel("Outer Radius:", tool_widget);
+      outer_radius_label->setToolTip("Fade to 0, or to Falloff opacity when enabled");
+      slider_layout_left->addWidget(outer_radius_label);
       _radius_slider = new Noggit::Ui::Tools::UiCommon::ExtendedSlider(tool_widget);
       _radius_slider->setPrefix("");
       _radius_slider->setRange (0, 1000);
       _radius_slider->setDecimals (2);
       _radius_slider->setValue(_texture_brush.getRadius());
+      _radius_slider->setToolTip("Fade to 0, or to Falloff opacity when enabled");
       slider_layout_left->addWidget (_radius_slider);
 
       slider_layout_left->addWidget(new QLabel("Pressure:", tool_widget));
@@ -105,6 +113,21 @@ namespace Noggit
       _pressure_slider->setDecimals (2);
       _pressure_slider->setValue (0.9f);
       slider_layout_left->addWidget (_pressure_slider);
+
+      _falloff_opacity_cb = new QCheckBox("Falloff opacity", tool_widget);
+      _falloff_opacity_cb->setChecked(false);
+      _falloff_opacity_cb->setToolTip("Paint the outer ring toward a second opacity. Additive: existing alpha is never lowered");
+      slider_layout_left->addWidget(_falloff_opacity_cb);
+
+      _falloff_opacity_slider = new Noggit::Ui::Tools::UiCommon::ExtendedSlider(tool_widget);
+      _falloff_opacity_slider->setPrefix("");
+      _falloff_opacity_slider->setRange(0, 255);
+      _falloff_opacity_slider->setDecimals(0);
+      _falloff_opacity_slider->setSingleStep(1.0);
+      _falloff_opacity_slider->setValue(0);
+      _falloff_opacity_slider->setToolTip("Target opacity at the outer radius");
+      _falloff_opacity_slider->hide();
+      slider_layout_left->addWidget(_falloff_opacity_slider);
 
       slider_layout_right->addWidget(new QLabel("Opacity:", tool_widget));
       _brush_level_slider = new OpacitySlider(Qt::Orientation::Vertical, tool_widget);
@@ -470,6 +493,26 @@ namespace Noggit
                 }
       );
 
+      connect ( _falloff_opacity_cb, &QCheckBox::toggled
+          , [this] (bool checked)
+                {
+                    _falloff_opacity_slider->setVisible(checked);
+                    update_falloff_opacity();
+                }
+      );
+
+      connect ( _falloff_opacity_slider, &Noggit::Ui::Tools::UiCommon::ExtendedSlider::valueChanged
+          , [this] (double v)
+                {
+                    update_falloff_opacity();
+                    int const outer_opacity = static_cast<int>(std::lround(v));
+                    if (outer_opacity > _brush_level)
+                    {
+                      _brush_level_spin->setValue(outer_opacity);
+                    }
+                }
+      );
+
       connect (_image_mask_group, &Noggit::Ui::Tools::ImageMaskSelector::rotationUpdated, this, &texturing_tool::updateMaskImage);
       connect (_radius_slider, &Noggit::Ui::Tools::UiCommon::ExtendedSlider::valueChanged, this, &texturing_tool::updateMaskImage);
       connect(_image_mask_group, &Noggit::Ui::Tools::ImageMaskSelector::pixmapUpdated, this, &texturing_tool::updateMaskImage);
@@ -519,6 +562,7 @@ namespace Noggit
 
       _spray_content->hide();
       update_brush_hardness();
+      update_falloff_opacity();
       update_spray_brush();
       set_radius(15.0f);
       toggle_tool(); // to disable
@@ -548,6 +592,15 @@ namespace Noggit
       _texture_brush.setHardness(static_cast<float>(_hardness_slider->value()));
       _inner_brush.setHardness(static_cast<float>(_hardness_slider->value()));
       _spray_brush.setHardness(static_cast<float>(_hardness_slider->value()));
+    }
+
+    void texturing_tool::update_falloff_opacity()
+    {
+      bool const enabled = _falloff_opacity_cb->isChecked();
+      float const opacity = static_cast<float>(_falloff_opacity_slider->value());
+      _texture_brush.setFalloffOpacity(enabled, opacity);
+      _inner_brush.setFalloffOpacity(enabled, opacity);
+      _spray_brush.setFalloffOpacity(enabled, opacity);
     }
 
     void texturing_tool::set_radius(float radius)
@@ -730,6 +783,8 @@ namespace Noggit
         update_brush_hardness();
       }
 
+      update_falloff_opacity();
+
       switch(getTexturingMode())
       {
         case (texturing_mode::swap):
@@ -880,6 +935,8 @@ namespace Noggit
       json["pressure"] = _pressure_slider->rawValue();
       json["radius"] = _radius_slider->rawValue();
       json["brush_level"] = _brush_level_spin->value();
+      json["falloff_opacity_enabled"] = _falloff_opacity_cb->isChecked();
+      json["falloff_opacity"] = static_cast<int>(_falloff_opacity_slider->rawValue());
       json["texturing_mode"] = static_cast<int>(_texturing_mode);
       json["show_unpaintable_chunks"] = _show_unpaintable_chunks_cb->isChecked();
 
@@ -914,6 +971,8 @@ namespace Noggit
       _pressure_slider->setValue(json["pressure"].toDouble());
       _radius_slider->setValue(json["radius"].toDouble());
       _brush_level_spin->setValue(json["brush_level"].toInt());
+      _falloff_opacity_cb->setChecked(json["falloff_opacity_enabled"].toBool());
+      _falloff_opacity_slider->setValue(json["falloff_opacity"].toInt());
 
       tabs->setCurrentIndex(json["texturing_mode"].toInt());
       _show_unpaintable_chunks_cb->setChecked(json["show_unpaintable_chunks"].toBool());

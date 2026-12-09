@@ -148,6 +148,75 @@ namespace
     static QIcon const cached(new SeaLevelPlaneIconEngine());
     return cached;
   }
+
+  /// Fog cloud glyph + "V" badge (volumetric fog toggle).
+  class VolumetricFogIconEngine final : public QIconEngine
+  {
+  public:
+    QIconEngine* clone() const override
+    {
+      return new VolumetricFogIconEngine();
+    }
+
+    void paint(QPainter* painter, QRect const& rect, QIcon::Mode mode, QIcon::State state) override
+    {
+      painter->save();
+      painter->setRenderHint(QPainter::Antialiasing, true);
+      painter->setRenderHint(QPainter::TextAntialiasing, true);
+
+      auto* temp_btn = new FontNoggitButtonStyle();
+      temp_btn->ensurePolished();
+      QColor const label_color =
+        (mode == QIcon::Disabled)
+          ? temp_btn->palette().color(QPalette::Disabled, QPalette::WindowText)
+          : (state == QIcon::On)
+              ? temp_btn->palette().color(QPalette::WindowText)
+              : temp_btn->palette().color(QPalette::Disabled, QPalette::WindowText);
+      delete temp_btn;
+
+      QRectF const R(rect);
+      qreal const m = qMax(1.0, qreal(qMin(rect.width(), rect.height())) / 14.0);
+
+      // Same cloud as "Fog"; leave room for the V badge at bottom-right.
+      QRect const fog_rect(
+        static_cast<int>(R.left() + m * 0.4),
+        static_cast<int>(R.top() + m * 0.2),
+        static_cast<int>(R.width() * 0.78),
+        static_cast<int>(R.height() * 0.78));
+      static FontNoggitIcon const fog_icon(FontNoggit::VISIBILITY_FOG);
+      fog_icon.paint(painter, fog_rect, Qt::AlignCenter, mode, state);
+
+      QRectF const v_rect(
+        R.left() + R.width() * 0.52,
+        R.top() + R.height() * 0.52,
+        R.width() * 0.48,
+        R.height() * 0.48);
+      QFont f = painter->font();
+      f.setPixelSize(qMax(6, int(qMin(v_rect.width(), v_rect.height()) * 0.85)));
+      f.setBold(true);
+      f.setStyleStrategy(QFont::PreferAntialias);
+      painter->setFont(f);
+      painter->setPen(label_color);
+      painter->drawText(v_rect, Qt::AlignBottom | Qt::AlignRight, QStringLiteral("V"));
+
+      painter->restore();
+    }
+
+    QPixmap pixmap(QSize const& size, QIcon::Mode mode, QIcon::State state) override
+    {
+      QPixmap pm(size);
+      pm.fill(Qt::transparent);
+      QPainter p(&pm);
+      paint(&p, QRect(QPoint(0, 0), size), mode, state);
+      return pm;
+    }
+  };
+
+  QIcon volumetric_fog_tool_icon()
+  {
+    static QIcon const cached(new VolumetricFogIconEngine());
+    return cached;
+  }
 }
 
 class SliderAction : public QWidgetAction
@@ -217,11 +286,13 @@ ViewToolbar::ViewToolbar(MapView* mapView)
               mapView->getWorld()->renderer()->markTerrainParamsUniformBlockDirty();
           });
 
-  SliderAction* climb_value = new SliderAction(tr("Climb maximum value"), 0, 1570, 856, tr("degrees"),
+  // Milliradians. 820/1000 rad = 46.98 degrees, the closest slider step to 47.
+  constexpr int kDefaultClimbMilliRadians = 820;
+  SliderAction* climb_value = new SliderAction(tr("Climb maximum value"), 0, 1570, kDefaultClimbMilliRadians, tr("degrees"),
       std::function<int(int v)>() = [&](int v) {
           float radian = float(v) / 1000.f;
           float degrees = radian * (180.0 / 3.141592653589793238463);
-          return int(degrees);
+          return static_cast<int>(degrees + 0.5f);
       });
 
   connect(climb_value->slider(), &QSlider::valueChanged, [mapView](int value)
@@ -234,7 +305,7 @@ ViewToolbar::ViewToolbar(MapView* mapView)
   PushButtonAction* climb_reset_slider = new PushButtonAction(tr("Reset"));
   connect(climb_reset_slider->pushbutton(), &QPushButton::clicked, [climb_value]()
           {
-              climb_value->slider()->setValue(856);
+              climb_value->slider()->setValue(kDefaultClimbMilliRadians);
           });
 
   _climb_secondary_tool.push_back(climb_icon);
@@ -280,6 +351,7 @@ ViewToolbar::ViewToolbar(MapView *mapView, ViewToolbar *tb)
     add_tool_icon(mapView, &mapView->_draw_wmo_doodads, tr("WMO doodads"), FontNoggit::VISIBILITY_WMO_DOODADS, tb);
     add_tool_icon(mapView, &mapView->_draw_wmo_exterior, tr("WMO exterior"), FontNoggit::UI_TOGGLE, tb);
     add_tool_icon(mapView, &mapView->_draw_terrain, tr("Terrain"), FontNoggit::VISIBILITY_TERRAIN, tb);
+    add_tool_icon(mapView, &mapView->_draw_ground_effects, tr("Ground effects"), FontNoggit::VISIBILITY_GROUNDEFFECTS, tb);
     add_tool_icon(mapView, &mapView->_draw_water, tr("Water"), FontNoggit::VISIBILITY_WATER, tb);
     add_tool_icon(mapView, &mapView->_draw_sea_level_plane, tr("Sea level plane (y = 0)"), sea_level_plane_tool_icon(), tb);
 
@@ -300,6 +372,7 @@ ViewToolbar::ViewToolbar(MapView *mapView, ViewToolbar *tb)
 
     add_tool_icon(mapView, &mapView->_draw_model_animations, tr("Animations"), FontNoggit::VISIBILITY_ANIMATION, tb);
     add_tool_icon(mapView, &mapView->_draw_fog, tr("Fog"), FontNoggit::VISIBILITY_FOG, tb);
+    add_tool_icon(mapView, &mapView->_draw_volumetric_fog, tr("Volumetric fog"), volumetric_fog_tool_icon(), tb);
     add_tool_icon(mapView, &mapView->_draw_mfbo, tr("Flight bounds\nCurrently doesn't work !"), FontNoggit::VISIBILITY_FLIGHT_BOUNDS, tb);
     // add_tool_icon(mapView, &mapView->_draw_lights_zones, tr("Light zones"), FontNoggit::VISIBILITY_LIGHT, tb);
     add_tool_icon(mapView, &mapView->_draw_point_lights, tr("Point/Spot Lights"), FontNoggit::VISIBILITY_LIGHT, tb);
@@ -319,7 +392,7 @@ ViewToolbar::ViewToolbar(MapView *mapView, ViewToolbar *tb)
    */
 
     // some unused icons : 
-    // VISIBILITY_LIGHT VISIBILITY_GROUNDEFFECTS CAMERA_TURN CAMERA_SPEED_FASTER.. INFO TIME_NORMAL VIEW_AXIS VISIBILITY_UNUSED SETTINGS
+    // VISIBILITY_LIGHT CAMERA_TURN CAMERA_SPEED_FASTER.. INFO TIME_NORMAL VIEW_AXIS VISIBILITY_UNUSED SETTINGS
 
     // normal view mode icon, and make them only 1 at a time out of the 3 view modes? 
     // add_tool_icon(mapView, &mapView->_game_mode_camera, tr("Normal view"), FontNoggit::VIEW_AXIS, tb);

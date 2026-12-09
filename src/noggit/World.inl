@@ -15,7 +15,7 @@ void World::for_all_chunks_on_tile (glm::vec3 const& pos, Fun&& fun)
 {
   MapTile* tile (mapIndex.getTile (pos));
 
-  if (tile && tile->finishedLoading())
+  if (tile && tile->finishedLoading() && !mapIndex.editLocked(tile->index))
   {
     mapIndex.setChanged(tile);
 
@@ -32,7 +32,7 @@ void World::for_all_chunks_on_tile (glm::vec3 const& pos, Fun&& fun)
 template<typename Fun>
 void World::for_all_chunks_on_tile(MapTile* tile, Fun&& fun)
 {
-    if (tile && tile->finishedLoading())
+    if (tile && tile->finishedLoading() && !mapIndex.editLocked(tile->index))
     {
         mapIndex.setChanged(tile);
 
@@ -118,7 +118,7 @@ bool World::for_all_chunks_in_range (glm::vec3 const& pos, float radius, Fun&& f
 
   for (MapTile* tile : mapIndex.tiles_in_range (pos, radius))
   {
-    if (!tile->finishedLoading())
+    if (!tile->finishedLoading() || mapIndex.editLocked(tile->index))
     {
       continue;
     }
@@ -170,7 +170,7 @@ bool World::for_all_chunks_in_rect (glm::vec3 const& pos, float radius, Fun&& fu
 
   for (MapTile* tile : mapIndex.tiles_in_rect (pos, radius))
   {
-    if (!tile->finishedLoading())
+    if (!tile->finishedLoading() || mapIndex.editLocked(tile->index))
     {
       continue;
     }

@@ -4,6 +4,7 @@
 #include <noggit/ModelHeaders.h>
 #include <math/interpolation.hpp>
 #include <cassert>
+#include <cstdint>
 #include <map>
 #include <vector>
 #include <memory>
@@ -14,6 +15,7 @@
 
 namespace Animation
 {
+  using M2AnimFileList = std::vector<std::unique_ptr<BlizzardArchive::ClientFile>>;
   namespace Interpolation
   {
     //! \todo C++0x: Change namespace to "enum class Type : int16_t", remove typedef.
@@ -84,6 +86,28 @@ namespace Animation
     std::map<AnimationIdType, AnimatedTypeVectorType> out;
 
   public:
+    bool has_keys(AnimationIdType anim) const
+    {
+      auto const it = data.find(anim);
+      return it != data.end() && !it->second.empty();
+    }
+
+    //! WotLK+ tracks are per-sequence. A timeline with only slot 0 (static
+    //! RGB on itk_lightning, etc.) is used for every sequence; missing slots
+    //! fall back to 0 rather than evaluating as "no keys".
+    AnimationIdType resolve_track_sequence(AnimationIdType anim) const
+    {
+      if (has_keys(anim))
+      {
+        return anim;
+      }
+      if (anim != AnimationIdType() && has_keys(AnimationIdType()))
+      {
+        return AnimationIdType();
+      }
+      return anim;
+    }
+
     bool uses(AnimationIdType anim)
     {
       if (_globalSequenceID != NO_GLOBAL_SEQUENCE)
@@ -91,22 +115,29 @@ namespace Animation
         anim = AnimationIdType();
       }
 
-      return !data[anim].empty();
+      return has_keys(resolve_track_sequence(anim));
     }
 
     AnimatedType getValue (AnimationIdType anim, TimestampType time, int animtime)
     {
       if (_globalSequenceID != NO_GLOBAL_SEQUENCE)
       {
-        if (_globalSequences[_globalSequenceID])
+        // wowdev: duration 0 means the global clock does not wrap. Using t=0
+        // froze UV scrolls (waterfalls) whose loop timestamp is 0.
+        int32_t const loop = _globalSequences[_globalSequenceID];
+        if (loop > 0)
         {
-          time = animtime % _globalSequences[_globalSequenceID];
+          time = static_cast<TimestampType>(animtime % loop);
         }
         else
         {
-          time = TimestampType();
+          time = static_cast<TimestampType>(animtime);
         }
         anim = AnimationIdType();
+      }
+      else
+      {
+        anim = resolve_track_sequence(anim);
       }
 
       TimestampTypeVectorType& timestampVector = times[anim];
@@ -183,12 +214,32 @@ namespace Animation
       return result;
     }
 
-    //! \todo Use a vector of BlizzardArchive::ClientFile& for the anim files instead for safety.
+    template<typename T>
+    static T const* try_get_array(BlizzardArchive::ClientFile const& f
+                                , std::uint32_t ofs
+                                , std::uint32_t count
+                                , std::uint32_t elems_per_entry = 1)
+    {
+      if (count == 0 || elems_per_entry == 0)
+      {
+        return nullptr;
+      }
+      std::uint64_t const bytes = static_cast<std::uint64_t>(count) * elems_per_entry * sizeof(T);
+      if (ofs > f.getSize() || bytes > f.getSize() - ofs)
+      {
+        return nullptr;
+      }
+      return f.get<T>(ofs);
+    }
+
+    //! wowlib AnimCache::sequence_base: a non-null animation_files[j] is the
+    //! exclusive source for that sequence (AFM2/AFSB window). Empty/missing
+    //! windows stay empty — never fall back to the M2 with .anim-relative
+    //! offsets (that painted FX as frozen solid cards).
     M2Value (const AnimationBlock& animationBlock
              , const BlizzardArchive::ClientFile& file
              , int32_t* globalSequences
-             , const std::vector<std::unique_ptr<BlizzardArchive::ClientFile>>& animation_files
-             = std::vector<std::unique_ptr<BlizzardArchive::ClientFile>>())
+             , const M2AnimFileList& animation_files = M2AnimFileList())
     {
       assert(animationBlock.nTimes == animationBlock.nKeys);
 
@@ -201,26 +252,56 @@ namespace Animation
         assert(_globalSequences && "Animation said to have global sequence, but pointer to global sequence data is nullptr");
       }
 
-      const AnimationBlockHeader* timestampHeaders = file.get<AnimationBlockHeader>(animationBlock.ofsTimes);
-      const AnimationBlockHeader* keyHeaders = file.get<AnimationBlockHeader>(animationBlock.ofsKeys);
+      if (animationBlock.nTimes == 0)
+      {
+        return;
+      }
+
+      AnimationBlockHeader const* timestampHeaders = try_get_array<AnimationBlockHeader>(
+        file, animationBlock.ofsTimes, animationBlock.nTimes);
+      AnimationBlockHeader const* keyHeaders = try_get_array<AnimationBlockHeader>(
+        file, animationBlock.ofsKeys, animationBlock.nKeys);
+      if (!timestampHeaders || !keyHeaders)
+      {
+        return;
+      }
+
+      auto sequence_source = [&](std::uint32_t j) -> BlizzardArchive::ClientFile const*
+      {
+        if (j < animation_files.size() && animation_files[j])
+        {
+          return animation_files[j].get();
+        }
+        return &file;
+      };
 
       for (std::uint32_t j = 0; j < animationBlock.nTimes; ++j)
       {
-        const TimestampType* timestamps = j < animation_files.size() && animation_files[j] ?
-          animation_files[j]->get<TimestampType>(timestampHeaders[j].ofsEntries) :
-          file.get<TimestampType>(timestampHeaders[j].ofsEntries);
-
+        BlizzardArchive::ClientFile const* src = sequence_source(j);
+        TimestampType const* timestamps = try_get_array<TimestampType>(
+          *src, timestampHeaders[j].ofsEntries, timestampHeaders[j].nEntries);
+        if (!timestamps)
+        {
+          continue;
+        }
         for (std::uint32_t i = 0; i < timestampHeaders[j].nEntries; ++i)
         {
           times[j].push_back(timestamps[i]);
         }
       }
 
+      std::uint32_t const key_stride =
+        (_interpolationType == Animation::Interpolation::Type::HERMITE) ? 3u : 1u;
+
       for (std::uint32_t j = 0; j < animationBlock.nKeys; ++j)
       {
-        const DataType* keys = j < animation_files.size() && animation_files[j] ?
-          animation_files[j]->get<DataType>(keyHeaders[j].ofsEntries) :
-          file.get<DataType>(keyHeaders[j].ofsEntries);
+        BlizzardArchive::ClientFile const* src = sequence_source(j);
+        DataType const* keys = try_get_array<DataType>(
+          *src, keyHeaders[j].ofsEntries, keyHeaders[j].nEntries, key_stride);
+        if (!keys)
+        {
+          continue;
+        }
 
         switch (_interpolationType)
         {

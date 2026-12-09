@@ -2,6 +2,19 @@
 This software is open source software licensed under GPL3, as found in
 the COPYING file.
 
+# QUICK BUILD (this fork, Windows) #
+Noggit Slop targets WotLK 3.3.5 and Shadowlands 9.2.7 clients.
+
+1. Install Visual Studio 2022 (C++ workload), CMake 3.16+ and Qt 5.15.2 (msvc2019_64) with the
+   **Svg** and **Multimedia** modules (`FIND_PACKAGE(Qt5 COMPONENTS Widgets OpenGLExtensions Gui Network Xml Multimedia Svg)`).
+2. `git submodule update --init --recursive`
+3. `cmake -S . -B build -DCMAKE_PREFIX_PATH=<Qt-install>`
+4. `cmake --build build --target noggit --config Release`
+
+The build output in `build/bin/Release` already has the Qt DLLs (`windeployqt` runs as a post-build step)
+plus `definitions/` and `noggit-definitions/` copied from `dist/`. The older instructions below describe the
+upstream Noggit Red setup and are kept for reference.
+
 # BUILDING #
 This project requires CMake to be built. 
 

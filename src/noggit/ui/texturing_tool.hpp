@@ -135,6 +135,7 @@ namespace Noggit
 
       // slider functions
       void update_brush_hardness();
+      void update_falloff_opacity();
       void set_radius (float radius);
       void update_spray_brush();
 
@@ -163,7 +164,9 @@ namespace Noggit
       Noggit::Ui::Tools::UiCommon::ExtendedSlider* _hardness_slider;
       Noggit::Ui::Tools::UiCommon::ExtendedSlider* _radius_slider;
       Noggit::Ui::Tools::UiCommon::ExtendedSlider* _pressure_slider;
+      Noggit::Ui::Tools::UiCommon::ExtendedSlider* _falloff_opacity_slider;
       QSpinBox* _brush_level_spin;
+      QCheckBox* _falloff_opacity_cb;
 
       QCheckBox* _show_unpaintable_chunks_cb;
 

@@ -1,0 +1,6 @@
+# Paths ripgrep (Grep/Glob) skips by default, so a repo-wide search only returns Noggit's own code.
+# They are still searchable: pass the folder as the search path, e.g. path "src/external/blizzard-database-library".
+/src/external/
+/src/db2/*.csv
+/docs/cursor-history/
+/dist/

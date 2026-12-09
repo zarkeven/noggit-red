@@ -82,6 +82,7 @@ enum class editing_mode
   point_light = 15,
   terrain_unified = 16,
   sound_emitter = 17,
+  road = 18,
 };
 
 enum water_opacity

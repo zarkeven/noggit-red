@@ -185,6 +185,13 @@ namespace Noggit::Ui::Tools::ChunkManipulator
     std::array<float, 9 * 9 * 4> vertex_data{};
   };
 
+  struct ChunkHolesCache
+  {
+    int holes = 0;
+    std::uint64_t holes_high_res = 0;
+    bool high_res_holes = false;
+  };
+
   struct ChunkCache
   {
     std::optional<std::array<char, 145 * 3 * sizeof(float)>> terrain_height;
@@ -193,7 +200,7 @@ namespace Noggit::Ui::Tools::ChunkManipulator
     std::optional<std::vector<ChunkLiquidLayerCacheEntry>> liquid_layers;
     std::optional<ChunkTextureCache> textures;
     std::optional<std::vector<ChunkObjectCacheEntry>> objects;
-    std::optional<int> holes;
+    std::optional<ChunkHolesCache> holes;
     std::optional<mcnk_flags> flags;
     std::optional<int> area_id;
     std::optional<std::vector<ChunkPointLightCacheEntry>> point_lights;

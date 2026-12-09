@@ -5,6 +5,8 @@
 #include <noggit/AsyncObjectMultimap.hpp>
 #include <noggit/ContextObject.hpp>
 
+#include <functional>
+
 class Model;
 
 class ModelManager
@@ -14,6 +16,8 @@ public:
   static void updateEmitters(float dt);
   static void clear_hidden_models();
   static void unload_all(Noggit::NoggitRenderContext context);
+  static void visit(Noggit::NoggitRenderContext context
+                  , std::function<void (BlizzardArchive::Listfile::FileKey const&, Model&)> fun);
 
   static void report();
 

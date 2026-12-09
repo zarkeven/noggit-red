@@ -2,12 +2,19 @@
 
 #pragma once
 
+#include <noggit/MinimapRenderSettings.hpp>
+#include <noggit/TileIndex.hpp>
 #include <noggit/Tool.hpp>
+
+#include <QImage>
+
+#include <cstddef>
+#include <optional>
+#include <vector>
 
 class QProgressBar;
 class QPushButton;
 class World;
-struct MinimapRenderSettings;
 
 namespace Noggit
 {
@@ -46,6 +53,11 @@ namespace Noggit
 
         void saveSettings() override;
 
+        //! After a map save: render these ADTs one per frame (full map if none existed).
+        void queueAutoGenerate(std::vector<TileIndex> tiles);
+        //! Returns false while a queued job still needs the GL context this frame.
+        bool processAutoGenerate();
+
     private:
         Ui::MinimapCreator* _minimapTool = nullptr;
 
@@ -55,6 +67,14 @@ namespace Noggit
 
         bool saving_minimap = false;
 
+        bool _auto_generate = false;
+        std::vector<TileIndex> _auto_tiles;
+        std::size_t _auto_index = 0;
+        MinimapRenderSettings _auto_settings;
+        QProgressBar* _auto_progress = nullptr;
+        QPushButton* _auto_cancel = nullptr;
+
         void finishSaving(QProgressBar* progress, QPushButton* cancel_btn, World* world, MinimapRenderSettings* settings);
+        void finishAutoGenerate(World* world);
     };
 }

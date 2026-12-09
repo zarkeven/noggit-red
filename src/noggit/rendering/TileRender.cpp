@@ -3,6 +3,7 @@
 #include <noggit/rendering/TileRender.hpp>
 #include <noggit/MapTile.h>
 #include <noggit/MapChunk.h>
+#include <noggit/adt/AdtCommon.hpp>
 #include <noggit/texture_set.hpp>
 #include <noggit/ui/TexturingGUI.h>
 #include <noggit/application/NoggitApplication.hpp>
@@ -12,7 +13,23 @@
 
 #include <external/tracy/Tracy.hpp>
 
+#include <cstdint>
+
 using namespace Noggit::Rendering;
+
+namespace
+{
+  void upload_chunk_holes(OpenGL::ChunkInstanceDataUniformBlock& dst, MapChunk const* chunk)
+  {
+    std::uint64_t const mask = Noggit::Adt::render_holes_mask(
+      chunk->header_flags
+    , chunk->_holes_high_res
+    , static_cast<std::uint32_t>(chunk->holes));
+    // .r = low 32 bits of 8×8 mask; AreaID.b stores high 32 (pad slot).
+    dst.ChunkHoles_DrawImpass_TexLayerCount_CantPaint[0] = static_cast<int>(mask & 0xffffffffu);
+    dst.AreaIDColor_Pad2_DrawSelection[2] = static_cast<int>((mask >> 32) & 0xffffffffu);
+  }
+}
 
 
 TileRender::TileRender(MapTile* map_tile)
@@ -167,17 +184,24 @@ void TileRender::draw (OpenGL::Scoped::use_program& mcnk_shader
 
       if (!skip_upload_alphamap && (flags & ChunkUpdateFlags::ALPHAMAP || _requires_sampler_reset))
       {
-        gl.activeTexture(GL_TEXTURE0 + 3);
-        gl.bindTexture(GL_TEXTURE_2D_ARRAY, _alphamap_tex);
-        alphamap_bound = true;
-        chunk->texture_set->uploadAlphamapData();
-
-        _uploaded_alphamap_last_frame = true;
-        _num_uploaded_chunk_alphamaps++;
-
-        if (!_split_drawcall && !fillSamplers(chunk.get(), i, static_cast<unsigned int>(_draw_calls.size() - 1)))
+        if (chunk->texture_set)
         {
-          _split_drawcall = true;
+          gl.activeTexture(GL_TEXTURE0 + 3);
+          gl.bindTexture(GL_TEXTURE_2D_ARRAY, _alphamap_tex);
+          alphamap_bound = true;
+          chunk->texture_set->uploadAlphamapData();
+
+          _uploaded_alphamap_last_frame = true;
+          _num_uploaded_chunk_alphamaps++;
+
+          if (!_split_drawcall && !fillSamplers(chunk.get(), i, static_cast<unsigned int>(_draw_calls.size() - 1)))
+          {
+            _split_drawcall = true;
+          }
+        }
+        else
+        {
+          _chunk_instance_data[i].ChunkHoles_DrawImpass_TexLayerCount_CantPaint[2] = 0;
         }
       }
       // this isn't exactly rendering but...
@@ -233,21 +257,24 @@ void TileRender::draw (OpenGL::Scoped::use_program& mcnk_shader
 
       if (flags & ChunkUpdateFlags::HOLES)
       {
-        _chunk_instance_data[i].ChunkHoles_DrawImpass_TexLayerCount_CantPaint[0] = chunk->holes;
+        upload_chunk_holes(_chunk_instance_data[i], chunk.get());
       }
 
       if (flags & ChunkUpdateFlags::FLAGS)
       {
         _chunk_instance_data[i].ChunkHoles_DrawImpass_TexLayerCount_CantPaint[1] = chunk->header_flags.flags.impass;
 
-        for (int k = 0; k < chunk->texture_set->num(); ++k)
+        if (chunk->texture_set)
         {
-          unsigned layer_flags = chunk->texture_set->flag(k);
-          auto flag_view = reinterpret_cast<MCLYFlags*>(&layer_flags);
+          for (int k = 0; k < chunk->texture_set->num(); ++k)
+          {
+            unsigned layer_flags = chunk->texture_set->flag(k);
+            auto flag_view = reinterpret_cast<MCLYFlags*>(&layer_flags);
 
-          _chunk_instance_data[i].ChunkTexDoAnim[k] = flag_view->animation_enabled;
-          _chunk_instance_data[i].ChunkTexAnimSpeed[k] = flag_view->animation_speed;
-          _chunk_instance_data[i].ChunkTexAnimDir[k] = flag_view->animation_rotation;
+            _chunk_instance_data[i].ChunkTexDoAnim[k] = flag_view->animation_enabled;
+            _chunk_instance_data[i].ChunkTexAnimSpeed[k] = flag_view->animation_speed;
+            _chunk_instance_data[i].ChunkTexAnimDir[k] = flag_view->animation_rotation;
+          }
         }
 
         _chunk_instance_data[i].ChunkTexDoAnim[1] = chunk->header_flags.flags.impass;
@@ -560,7 +587,8 @@ bool TileRender::fillSamplers(MapChunk* chunk, unsigned chunk_index,  unsigned d
 {
   MapTileDrawCall& draw_call = _draw_calls[draw_call_index];
 
-  _chunk_instance_data[chunk_index].ChunkHoles_DrawImpass_TexLayerCount_CantPaint[2] = static_cast<int>(chunk->texture_set->num());
+  int const n_layers = chunk->texture_set ? static_cast<int>(chunk->texture_set->num()) : 0;
+  _chunk_instance_data[chunk_index].ChunkHoles_DrawImpass_TexLayerCount_CantPaint[2] = n_layers;
 
   static constexpr unsigned NUM_SAMPLERS = 11;
 
@@ -576,6 +604,10 @@ bool TileRender::fillSamplers(MapChunk* chunk, unsigned chunk_index,  unsigned d
       _chunk_instance_data[chunk_index].ChunkTextureHeightOffset[i] = 1.0f;
   }
 
+  if (!chunk->texture_set)
+  {
+    return true;
+  }
 
   auto& chunk_textures = (*chunk->texture_set->getTextures());
   bool modern_features = Noggit::Application::NoggitApplication::instance()->getConfiguration()->modern_features;
@@ -696,14 +728,14 @@ void TileRender::initChunkData(MapChunk* chunk)
 {
   auto& chunk_render_instance = _chunk_instance_data[chunk->px * 16 + chunk->py];
 
-  chunk_render_instance.ChunkHoles_DrawImpass_TexLayerCount_CantPaint[0] = chunk->holes;
   chunk_render_instance.ChunkHoles_DrawImpass_TexLayerCount_CantPaint[1] = chunk->header_flags.flags.impass;
-  chunk_render_instance.ChunkHoles_DrawImpass_TexLayerCount_CantPaint[2] = static_cast<int>(chunk->texture_set->num());
+  chunk_render_instance.ChunkHoles_DrawImpass_TexLayerCount_CantPaint[2] =
+    chunk->texture_set ? static_cast<int>(chunk->texture_set->num()) : 0;
   chunk_render_instance.ChunkHoles_DrawImpass_TexLayerCount_CantPaint[3] = 0;
   chunk_render_instance.AreaIDColor_Pad2_DrawSelection[0] = chunk->areaID;
   chunk_render_instance.AreaIDColor_Pad2_DrawSelection[1] = 0;
-  chunk_render_instance.AreaIDColor_Pad2_DrawSelection[2] = 0;
   chunk_render_instance.AreaIDColor_Pad2_DrawSelection[3] = 0;
+  upload_chunk_holes(chunk_render_instance, chunk);
 
   chunk_render_instance.ChunkGroundEffectColor[0] = 0.0f;
   chunk_render_instance.ChunkGroundEffectColor[1] = 0.0f;
@@ -815,6 +847,14 @@ void TileRender::drawChunkManipulatorPreview(OpenGL::Scoped::use_program& mcnk_s
 
 void TileRender::setChunkDetaildoodadsExclusionData(MapChunk* chunk)
 {
+  if (!chunk->texture_set)
+  {
+    auto& chunk_render_instance = _chunk_instance_data[chunk->px * 16 + chunk->py];
+    chunk_render_instance.ChunkDoodadsEnabled2_ChunksLayerEnabled2[0] = 0;
+    chunk_render_instance.ChunkDoodadsEnabled2_ChunksLayerEnabled2[1] = 0;
+    return;
+  }
+
   auto doodadExclusionMap = chunk->texture_set->getDoodadStencilBase();
 
   // pack it to int32s
@@ -831,10 +871,15 @@ void TileRender::setChunkDetaildoodadsExclusionData(MapChunk* chunk)
 
 void Noggit::Rendering::TileRender::setChunkGroundEffectActiveData(MapChunk* chunk)
 {
-  // 1 : check if chunk has our texture AND set
-  // if it does, then check if it's the active layer for each unit
-  
-  // get the layer id of our texture
+  auto& chunk_render_instance = _chunk_instance_data[chunk->px * 16 + chunk->py];
+
+  if (!chunk->texture_set)
+  {
+    chunk_render_instance.ChunkDoodadsEnabled2_ChunksLayerEnabled2[2] = 0;
+    chunk_render_instance.ChunkDoodadsEnabled2_ChunksLayerEnabled2[3] = 0;
+    return;
+  }
+
   int layer_id = -1;
   for (int i = 0; i < chunk->getTextureSet()->num(); ++i)
   {
@@ -845,8 +890,6 @@ void Noggit::Rendering::TileRender::setChunkGroundEffectActiveData(MapChunk* chu
   }
 
   // int layer_id = chunk->getTextureSet()->texture_id(active_texture); // -1 if not present
-
-  auto& chunk_render_instance = _chunk_instance_data[chunk->px * 16 + chunk->py];
 
   if (layer_id == -1)
   {

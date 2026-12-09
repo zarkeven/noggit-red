@@ -15,6 +15,11 @@ namespace util
     //! Equivalent to `Allocate ($size + pAddition)`.
     void Extend (long pAddition);
 
+    void Reserve (std::size_t capacity);
+
+    //! Append \a pAddition bytes at the end (no mid-buffer memmove).
+    void Append (unsigned long pAddition, char const* pAdditionalData);
+
     //! At \a pPosition, insert \a pAddition bytes that are all '\0',
     //! moving existing data further back.
     void Insert (unsigned long pPosition, unsigned long pAddition);
@@ -43,6 +48,8 @@ namespace util
 
     std::vector<char> all_data() const;
     std::vector<char> data_up_to (std::size_t position) const;
+    //! Shrink to \a position and take ownership of the buffer (avoids a copy on save).
+    std::vector<char> take_up_to (std::size_t position);
 
     sExtendableArray() = default;
     sExtendableArray(unsigned long pSize, const char *pData);

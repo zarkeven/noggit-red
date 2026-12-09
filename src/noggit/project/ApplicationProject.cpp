@@ -4,6 +4,7 @@
 #include "WowExportListfileDownload.hpp"
 
 #include <noggit/application/Configuration/NoggitApplicationConfiguration.hpp>
+#include <noggit/map_light_target.hpp>
 #include <noggit/World.h>
 #include <noggit/MapChunk.h>
 #include <noggit/MapTile.h>
@@ -13,12 +14,50 @@
 #include <string>
 #include <blizzard-archive-library/include/Exception.hpp>
 #include <blizzard-archive-library/include/ClientFile.hpp>
+#include <noggit/Log.h>
+#include <util/exception_to_string.hpp>
 
+#include <QApplication>
 #include <QFile>
 #include <QString>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMessageBox>
+#include <QTextStream>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <stdexcept>
+
+#ifdef _MSC_VER
+#  include <eh.h>
+#endif
+
+namespace
+{
+#ifdef _MSC_VER
+  void noggit_load_se_translator(unsigned int code, EXCEPTION_POINTERS*)
+  {
+    char buf[80];
+    std::snprintf(buf, sizeof(buf), "Windows exception 0x%08X while loading client data", code);
+    throw std::runtime_error(buf);
+  }
+
+  struct LoadSeTranslatorGuard
+  {
+    _se_translator_function prev;
+    LoadSeTranslatorGuard()
+      : prev(_set_se_translator(noggit_load_se_translator))
+    {}
+    ~LoadSeTranslatorGuard()
+    {
+      _set_se_translator(prev);
+    }
+  };
+#endif
+}
 
 namespace Noggit::Project
 {
@@ -41,6 +80,16 @@ namespace Noggit::Project
 
     auto project_writer = ApplicationProjectWriter();
     project_writer.saveProject(&project, project_path);
+
+    if (project.projectVersion != ProjectVersion::WOTLK && _configuration)
+    {
+      ListfileDownloadManager::instance().startDownloadIfMissing (
+        project_path,
+        QString::fromStdString (project_name),
+        QString::fromStdString (_configuration->ApplicationListfileWowExportUrlTemplate),
+        QString::fromStdString (_configuration->ApplicationListfileWowExportBuild),
+        QApplication::activeWindow());
+    }
   }
 
   std::shared_ptr<NoggitProject> ApplicationProject::loadProject(std::filesystem::path const& project_path)
@@ -70,7 +119,7 @@ namespace Noggit::Project
     if (project->projectVersion == ProjectVersion::SL)
     {
       client_archive_version = BlizzardArchive::ClientVersion::SL;
-      client_build = BlizzardDatabaseLib::Structures::Build("9.1.0.39584");
+      client_build = BlizzardDatabaseLib::Structures::Build(Noggit::MapLightTarget::client_build_string);
       client_archive_locale = BlizzardArchive::Locale::enUS;
     }
 
@@ -91,42 +140,38 @@ namespace Noggit::Project
 
     Log << "Loading Client Path : " << project->ClientPath << std::endl;
 
-    if (project->projectVersion == ProjectVersion::SL
-        && ! _configuration->ApplicationListfileWowExportUrlTemplate.empty())
+    if (project->projectVersion != ProjectVersion::WOTLK && _configuration)
     {
-      QString const url_t = QString::fromStdString (_configuration->ApplicationListfileWowExportUrlTemplate);
-      bool const needs_build =
-        url_t.contains (QStringLiteral ("%s")) || url_t.contains (QStringLiteral ("%1"));
-
-      std::filesystem::path const listfile_csv = project_path / "listfile.csv";
-      bool const need_download =
-        _configuration->ApplicationListfileWowExportAlwaysDownload || ! std::filesystem::exists (listfile_csv);
-
-      if (need_download && (! needs_build || ! _configuration->ApplicationListfileWowExportBuild.empty()))
+      if (ListfileDownloadManager::instance().startDownloadIfMissing (
+            project_path,
+            QString::fromStdString (project->ProjectName),
+            QString::fromStdString (_configuration->ApplicationListfileWowExportUrlTemplate),
+            QString::fromStdString (_configuration->ApplicationListfileWowExportBuild),
+            QApplication::activeWindow()))
       {
-        QString dl_err;
-        if (wow_export_download_listfile_csv (
-              url_t,
-              QString::fromStdString (_configuration->ApplicationListfileWowExportBuild),
-              listfile_csv,
-              &dl_err))
-        {
-          Log << "Downloaded listfile.csv (remote listfile)" << std::endl;
-        }
-        else
-        {
-          LogError << "Listfile download failed: " << dl_err.toStdString() << std::endl;
-          QMessageBox::warning (nullptr,
-                                QStringLiteral("Listfile download"),
-                                QStringLiteral("Could not download listfile.\n%1").arg (dl_err));
-        }
+        return {};
       }
-      else if (need_download && needs_build)
+
+      QString merge_err;
+      try
       {
-        Log << "Listfile download skipped: set ApplicationListfileWowExportBuild for this URL pattern." << std::endl;
+        append_unlisted_project_files_to_listfile (
+          project_path, project_listfile_csv_path (project_path), &merge_err);
+        if (!merge_err.isEmpty())
+          LogError << "Listfile merge failed: " << merge_err.toStdString() << std::endl;
+      }
+      catch (std::exception const& e)
+      {
+        LogError << "Listfile merge failed: " << e.what() << std::endl;
       }
     }
 
+    LogError << "Opening client data: " << project->ClientPath
+             << " (project " << project_path.generic_string() << ")" << std::endl;
+
+#ifdef _MSC_VER
+    LoadSeTranslatorGuard seh_guard;
+#endif
     try
     {
       project->ClientData = std::make_shared<BlizzardArchive::ClientData>(
@@ -150,9 +195,24 @@ namespace Noggit::Project
       QMessageBox::critical(nullptr, "Error", e.what());
       return {};
     }
+    catch (BlizzardArchive::Exceptions::Listfile::ListfileNotFoundError& e)
+    {
+      LogError << e.what() << std::endl;
+      QMessageBox::critical(nullptr, "Error", e.what());
+      return {};
+    }
+    catch (std::exception const& e)
+    {
+      LogError << "Failed loading Client data: " << e.what() << std::endl;
+      QMessageBox::critical(nullptr, "Error", e.what());
+      return {};
+    }
     catch (...)
     {
-      LogError << "Failed loading Client data. Unhandled exception." << std::endl;
+      std::string const detail = util::exception_to_string(std::current_exception());
+      LogError << "Failed loading Client data. Unhandled exception: " << detail << std::endl;
+      QMessageBox::critical(nullptr, "Error",
+                            QString::fromStdString("Failed loading client data.\n" + detail));
       return {};
     }
 
@@ -214,6 +274,7 @@ namespace Noggit::Project
                             newData.heightOffset = root[entry].toObject()["HeightOffset"].toDouble();
                             newData.heightScale = root[entry].toObject()["HeightScale"].toDouble();
                             project.ExtraMapData.SetTextureHeightData_Global(entry.toStdString(), newData);
+                            project.ExtraMapData.MarkGlobalHeightLoadedFromFile(entry.toStdString());
                         }
                     }
                 }
@@ -272,6 +333,85 @@ namespace Noggit::Project
         return defaultValue;
     }
 
+    namespace
+    {
+      std::uint64_t height_mapping_vote_key(texture_heightmapping_data const& data)
+      {
+        auto quant = [](float v) -> std::int32_t {
+          return static_cast<std::int32_t>(std::lround(v * 1000.f));
+        };
+        std::uint64_t key = data.uvScale & 0xFFFFu;
+        key |= (static_cast<std::uint64_t>(static_cast<std::uint32_t>(quant(data.heightScale))) << 16);
+        key |= (static_cast<std::uint64_t>(static_cast<std::uint32_t>(quant(data.heightOffset))) << 40);
+        return key;
+      }
+    }
+
+    void NoggitExtraMapData::ObserveAdtHeightMapping(std::string const& texture, texture_heightmapping_data const& data)
+    {
+      // Never override an entry that came from extraData/global.cfg.
+      if (_global_height_from_file.contains(texture))
+        return;
+
+      auto& votes = _adt_height_votes[texture];
+      auto const key = height_mapping_vote_key(data);
+      auto& slot = votes[key];
+      if (slot.first == 0)
+        slot.second = data;
+      ++slot.first;
+
+      texture_heightmapping_data best = data;
+      int best_count = 0;
+      for (auto const& [_, vote] : votes)
+      {
+        if (vote.first > best_count)
+        {
+          best_count = vote.first;
+          best = vote.second;
+        }
+      }
+
+      TextureHeightData_Global[texture] = best;
+      _global_height_cfg_dirty = true;
+    }
+
+    void NoggitExtraMapData::MarkGlobalHeightLoadedFromFile(std::string const& texture)
+    {
+      _global_height_from_file[texture] = true;
+    }
+
+    void NoggitExtraMapData::PersistGlobalHeightMappingIfNeeded(std::filesystem::path const& project_path)
+    {
+      if (!_global_height_cfg_dirty || TextureHeightData_Global.empty())
+        return;
+
+      std::filesystem::path extra = project_path / "extraData";
+      std::error_code ec;
+      std::filesystem::create_directories(extra, ec);
+
+      QJsonObject root;
+      for (auto const& [tex, data] : TextureHeightData_Global)
+      {
+        QJsonObject entry;
+        entry.insert(QStringLiteral("Scale"), static_cast<int>(data.uvScale));
+        entry.insert(QStringLiteral("HeightScale"), data.heightScale);
+        entry.insert(QStringLiteral("HeightOffset"), data.heightOffset);
+        root.insert(QString::fromStdString(tex), entry);
+      }
+
+      QFile out(QString::fromStdString((extra / "global.cfg").generic_string()));
+      if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+      {
+        LogError << "Failed to write " << (extra / "global.cfg") << std::endl;
+        return;
+      }
+
+      out.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+      out.close();
+      _global_height_cfg_dirty = false;
+      Log << "Wrote height-blend defaults to " << (extra / "global.cfg") << std::endl;
+    }
+
     ProjectVersion ClientVersionFactory::mapToEnumVersion(std::string const& projectVersion)
     {
       if (projectVersion == "Wrath Of The Lich King")
@@ -290,6 +430,18 @@ namespace Noggit::Project
         return std::string("Shadowlands");
 
       assert(false);
+      return {};
+    }
+
+    std::string ClientVersionFactory::MapToClientDataVersion(ProjectVersion const& projectVersion)
+    {
+      if (projectVersion == ProjectVersion::WOTLK)
+        return std::string("3.3.5.12340");
+      if (projectVersion == ProjectVersion::SL)
+        return std::string(Noggit::MapLightTarget::client_build_string);
+
+      assert(false);
+      return {};
     }
 
     NoggitProject::NoggitProject()

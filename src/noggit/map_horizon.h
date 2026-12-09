@@ -19,6 +19,11 @@ class MapTile;
 class MapView;
 class World;
 
+namespace Noggit::Rendering
+{
+  class LodAdtRenderer;
+}
+
 namespace Noggit
 {
 
@@ -34,15 +39,18 @@ struct map_horizon_batch
   map_horizon_batch ()
     : vertex_start (0)
     , vertex_count (0)
+    , holes{}
   {}
 
   map_horizon_batch (uint32_t _vertex_start, uint32_t _vertex_count)
     : vertex_start(_vertex_start)
     , vertex_count(_vertex_count)
+    , holes{}
   {}
 
   uint32_t vertex_start;
   uint32_t vertex_count;
+  int16_t holes[16];
 };
 
 class map_horizon
@@ -52,14 +60,15 @@ public:
   {
     render(const map_horizon& horizon);
 
+    //! Draw WDL cells that are not covered by a loaded ADT or `_lod.adt`.
     void draw(glm::mat4x4 const& model_view
              , glm::mat4x4 const& projection
              , MapIndex *index
              , const glm::vec3& color
-             , const float& cull_distance
              , const math::frustum& frustum
              , const glm::vec3& camera 
              , display_mode display
+             , Noggit::Rendering::LodAdtRenderer const* lod_renderer
              );
 
     map_horizon_batch _batches[64][64];
@@ -94,6 +103,12 @@ public:
 
   void save_wdl(World* world, bool regenerate = false);
 
+  //! Re-read the WDL from disk (e.g. after restoring a backup) so the next save_wdl does not
+  //! write the old in-memory horizon back over it.
+  void reload_from_disk(std::string const& basename);
+
+  [[nodiscard]] bool take_gpu_dirty();
+
 private:
   int16_t getWdlheight(MapTile* tile, float x, float y);
 
@@ -102,7 +117,10 @@ private:
   std::vector<std::string> mWMOFilenames;
   // std::vector<ENTRY_MODF> lWMOInstances;
 
+  MapIndex const* _index = nullptr;
+
   std::unique_ptr<map_horizon_tile> _tiles[64][64];
+  bool _gpu_dirty = false;
 };
 
 }

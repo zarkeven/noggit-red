@@ -18,6 +18,8 @@
 #include <math/frustum.hpp>
 #include <math/ray.hpp>
 
+#include <cstdint>
+#include <cstring>
 #include <sstream>
 
 ModelInstance::ModelInstance(BlizzardArchive::Listfile::FileKey const& file_key
@@ -180,7 +182,7 @@ void ModelInstance::intersect (glm::mat4x4 const& model_view
                               , bool animate
                               )
 {  
-  if (!finishedLoading() || model->loading_failed())
+  if (!finishedLoading())
     return;
 
   ensureExtents();
@@ -196,7 +198,9 @@ void ModelInstance::intersect (glm::mat4x4 const& model_view
     return;
   }
 
-  for (auto&& result : model->intersect (model_view, subray, animtime, animate))
+  // Billboarded bones are solved against view * placement, so picking has to pose the
+  // model the same way it was drawn or the clicked card is not where it looks.
+  for (auto&& result : model->intersect (model_view * transformMatrix(), subray, animtime, animate))
   {
     //! \todo why is only sc important? these are relative to subray,
     //! so should be inverted by model_matrix?
@@ -212,6 +216,19 @@ bool ModelInstance::isInFrustum(const math::frustum& frustum)
   if (_need_recalc_extents)
   {
     recalcExtents();
+  }
+
+  // Uninitialized AABB is inverted (min=+inf, max=-inf). Treat the instance
+  // origin as a small box instead of "always visible" (that drew every still-
+  // loading / degenerate M2 on dense maps like 2222).
+  if (!(extents[0].x <= extents[1].x
+        && extents[0].y <= extents[1].y
+        && extents[0].z <= extents[1].z))
+  {
+    glm::vec3 const pad(1.f);
+    if (!frustum.intersects(pos + pad, pos - pad))
+      return false;
+    return true;
   }
 
   if (!frustum.intersects(extents[1], extents[0]))
@@ -272,13 +289,6 @@ void ModelInstance::recalcExtents()
   if (!model->finishedLoading())
   {
     _need_recalc_extents = true;
-    return;
-  }
-
-  if (model->loading_failed())
-  {
-    extents[0] = extents[1] = pos;
-    _need_recalc_extents = false;
     return;
   }
 
@@ -440,37 +450,51 @@ std::uint32_t ModelInstance::gpuTransformUid() const
   return _gpu_transform_uid;
 }
 
+namespace
+{
+  void init_wmo_doodad_placement(wmo_doodad_instance& doodad, char const* body)
+  {
+    float pos_blizz[3];
+    float quat_xyzw[4];
+    float scale = 1.f;
+    std::uint32_t packed_color = 0;
+    std::memcpy(pos_blizz, body, 12);
+    std::memcpy(quat_xyzw, body + 12, 16);
+    std::memcpy(&scale, body + 28, 4);
+    std::memcpy(&packed_color, body + 32, 4);
+
+    doodad.pos = glm::vec3(pos_blizz[0], pos_blizz[2], -pos_blizz[1]);
+    // Disk C4Quaternion is x,y,z,w (wowlib). Same axis remap as M2 vertices.
+    doodad.doodad_orientation = glm::normalize(
+      glm::quat(quat_xyzw[3], -quat_xyzw[0], -quat_xyzw[2], quat_xyzw[1]));
+    doodad.dir = glm::degrees(glm::eulerAngles(doodad.doodad_orientation));
+    doodad.scale = scale;
+
+    std::uint8_t const b = static_cast<std::uint8_t>(packed_color);
+    std::uint8_t const g = static_cast<std::uint8_t>(packed_color >> 8);
+    std::uint8_t const r = static_cast<std::uint8_t>(packed_color >> 16);
+    doodad.light_color = glm::vec3(r / 255.f, g / 255.f, b / 255.f);
+  }
+}
+
 wmo_doodad_instance::wmo_doodad_instance(BlizzardArchive::Listfile::FileKey const& file_key
                                          , BlizzardArchive::ClientFile* f
                                          , Noggit::NoggitRenderContext context)
   : ModelInstance(file_key, context)
   , world_pos(glm::vec3(0.0f))
 {
-  float ff[4];
+  char body[36];
+  f->read(body, sizeof(body));
+  init_wmo_doodad_placement(*this, body);
+}
 
-  f->read(ff, 12);
-  pos = glm::vec3(ff[0], ff[2], -ff[1]);
-
-  f->read(ff, 16);
-  // doodad_orientation = glm::quat (-ff[0], -ff[2], ff[1], ff[3]);
-  doodad_orientation = glm::quat(ff[3], -ff[0], -ff[2], ff[1]); // in GLM w is the first argument
-  doodad_orientation = glm::normalize(doodad_orientation);
-  dir = glm::degrees(glm::eulerAngles(doodad_orientation));
-
-  f->read(&scale, 4);
-
-  union
-  {
-    uint32_t packed;
-    struct
-    {
-      uint8_t b, g, r, a;
-    }bgra;
-  } color;
-
-  f->read(&color.packed, 4);
-
-  light_color = glm::vec3(color.bgra.r / 255.f, color.bgra.g / 255.f, color.bgra.b / 255.f);
+wmo_doodad_instance::wmo_doodad_instance(BlizzardArchive::Listfile::FileKey const& file_key
+                                         , char const* modd_entry
+                                         , Noggit::NoggitRenderContext context)
+  : ModelInstance(file_key, context)
+  , world_pos(glm::vec3(0.0f))
+{
+  init_wmo_doodad_placement(*this, modd_entry + 4);
 }
 
 // titi : issue with those constructors: ModelInstance data is lost (scale, pos...)
@@ -513,17 +537,15 @@ bool wmo_doodad_instance::need_matrix_update() const
 
 void wmo_doodad_instance::update_transform_matrix_wmo(WMOInstance* wmo)
 {
-  if (!model->finishedLoading() || !wmo->finishedLoading())
+  if (!wmo->finishedLoading())
   {
     return;
-  }  
+  }
 
-  // world_pos = wmo->transformMatrix() * glm::vec4(pos,0);
   world_pos = wmo->transformMatrix() * glm::vec4(pos, 1.0f);
 
   auto m2_mat = glm::mat4x4(1.0f);
 
-  // m2_mat = glm::translate(m2_mat, pos);
   m2_mat = m2_mat * glm::translate(glm::mat4(1.0f), pos);
   m2_mat = m2_mat * glm::toMat4(glm::inverse(doodad_orientation));
   m2_mat = glm::scale(m2_mat, glm::vec3(scale));
@@ -531,10 +553,12 @@ void wmo_doodad_instance::update_transform_matrix_wmo(WMOInstance* wmo)
   _transform_mat = wmo->transformMatrix() * m2_mat;
   _transform_mat_inverted = glm::inverse(_transform_mat);
 
-  // to compute the size category (used in culling)
-  // updateTransformMatrix() is overriden to do nothing
-  recalcExtents();
+  if (!model->finishedLoading())
+  {
+    return;
+  }
 
+  recalcExtents();
   _need_matrix_update = false;
 }
 

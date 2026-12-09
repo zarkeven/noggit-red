@@ -76,6 +76,12 @@ void ModelManager::unload_all(Noggit::NoggitRenderContext context)
   );
 }
 
+void ModelManager::visit(Noggit::NoggitRenderContext context
+                       , std::function<void (BlizzardArchive::Listfile::FileKey const&, Model&)> fun)
+{
+  _.context_aware_apply(std::move(fun), context);
+}
+
 scoped_model_reference::scoped_model_reference(BlizzardArchive::Listfile::FileKey const& file_key, Noggit::NoggitRenderContext context)
 
     : _valid(true)

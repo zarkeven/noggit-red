@@ -6,6 +6,8 @@
 #include <noggit/rendering/BaseRender.hpp>
 #include <opengl/scoped.hpp>
 
+#include <cstdint>
+
 namespace OpenGL::Scoped
 {
   struct use_program;
@@ -30,7 +32,12 @@ namespace Noggit::Rendering
     std::uint32_t tex1;
     std::uint32_t alpha_test_mode;
     std::uint32_t _pad1;
+    float uv_speed0_x;
+    float uv_speed0_y;
+    float uv_speed1_x;
+    float uv_speed1_y;
   };
+  static_assert(sizeof(WMORenderBatch) == 48, "WMORenderBatch is 3 uvec4 texels");
 
   enum WMORenderBatchFlags
   {
@@ -96,11 +103,13 @@ namespace Noggit::Rendering
     GLuint const& _render_batch_mapping_buffer = _buffers[6];
     GLuint const& _render_batch_tex_buffer = _buffers[7];
 
-    GLuint _render_batch_tex;
+    GLuint _render_batch_tex = 0;
 
     bool _uploaded = false;
     bool _vao_is_setup = false;
     bool _shadow_vao_is_setup = false;
+    //! Survives clearing `_wmo_group->_texcoords_2` after upload (VAO setup is deferred).
+    bool _has_texcoords_2 = false;
 
   };
 }

@@ -31,6 +31,7 @@ uniform mat4 projection;
 
 uniform mat4 transform;
 uniform usamplerBuffer render_batches_tex;
+uniform float animtime;
 
 float makeNaN(float nonneg)
 {
@@ -68,8 +69,9 @@ void main()
     f_position = pos.xyz;
     f_normal = mat3(transform) * normal;
 
-    uvec4 batch_first_half = texelFetch(render_batches_tex, int((batch_mapping - 1) * 2));
-    uvec4 batch_second_half = texelFetch(render_batches_tex, int((batch_mapping - 1) * 2 + 1));
+    uvec4 batch_first_half = texelFetch(render_batches_tex, int((batch_mapping - 1) * 3));
+    uvec4 batch_second_half = texelFetch(render_batches_tex, int((batch_mapping - 1) * 3 + 1));
+    uvec4 batch_uv_speed = texelFetch(render_batches_tex, int((batch_mapping - 1) * 3 + 2));
 
     flags = batch_first_half.r;
     wmo_batch_shader = batch_first_half.g;
@@ -99,6 +101,11 @@ void main()
       f_texcoord = texcoord;
       f_texcoord_2 = texcoord_2;
     }
+
+    // wowlib MOUV: per-material UV translation speeds (units per second).
+    float t_sec = animtime * 0.001;
+    f_texcoord += uintBitsToFloat(batch_uv_speed.xy) * t_sec;
+    f_texcoord_2 += uintBitsToFloat(batch_uv_speed.zw) * t_sec;
 
     f_vertex_color = vertex_color;
   }

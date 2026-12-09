@@ -3,6 +3,8 @@
 
 #include <QMainWindow>
 
+class QCloseEvent;
+
 QT_BEGIN_NAMESPACE
 namespace Ui { class NoggitProjectSelectionWindow; }
 QT_END_NAMESPACE
@@ -41,6 +43,9 @@ namespace Noggit::Ui::Windows
         NoggitProjectSelectionWindow(Noggit::Application::NoggitApplication* noggit_app, QWidget* parent = nullptr);
         ~NoggitProjectSelectionWindow();
 
+    protected:
+        void closeEvent(QCloseEvent* event) override;
+
     private:
         ::Ui::NoggitProjectSelectionWindow* _ui;
         Noggit::Application::NoggitApplication* _noggit_application;
@@ -50,7 +55,9 @@ namespace Noggit::Ui::Windows
 
         std::unique_ptr<Noggit::Ui::Windows::NoggitWindow> _project_selection_page;
         std::unique_ptr<Component::LoadProjectComponent> _load_project_component;
+        bool _opening_project = false;
 
+        void closeForProjectLaunch();
         void handleContextMenuProjectListItemDelete(std::string const& project_path);
         void handleContextMenuProjectListItemForget(std::string const& project_path);
         void handleContextMenuProjectListItemFavorite(int index);

@@ -1,6 +1,7 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 
 #pragma once
+#include <noggit/adt/AdtCommon.hpp>
 #include <noggit/ContextObject.hpp>
 #include <noggit/map_enums.hpp>
 #include <noggit/MapHeaders.h>
@@ -12,6 +13,7 @@
 #include <QImage>
 
 #include <array>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <unordered_set>
@@ -98,6 +100,8 @@ public:
   std::unique_ptr<TextureSet> texture_set;
 
   int holes;
+  // MoP+: 8×8 unit hole mask; stored in ofsHeight/ofsNormal when high_res_holes is set.
+  std::uint64_t _holes_high_res = 0;
   bool currently_paintable = true;
 
   unsigned int areaID;
@@ -120,6 +124,7 @@ public:
 private:
 
   unsigned _chunk_update_flags;
+  uint32_t _height_serial = 1;
 
   Noggit::NoggitRenderContext _context;
 
@@ -204,6 +209,8 @@ public:
 
   bool isHole(int i, int j);
   void setHole(glm::vec3 const& pos, float radius, bool big, bool add);
+  // Convert classic 4×4 holes to the MoP+ 8×8 mask (no-op if already high-res).
+  void ensureHighResHoles();
 
   void setFlag(bool value, uint32_t);
 
@@ -212,8 +219,10 @@ public:
 
   bool GetVertex(float x, float z, glm::vec3 *V);
   void getVertexInternal(float x, float z, glm::vec3 * v);
-  //! Terrain mesh height at world XZ (raycast down); falls back to false if outside chunk.
+  //! Terrain mesh height at world XZ (same 4-triangle cell as the drawn MCNK).
   bool sampleTerrainHeightAt(float world_x, float world_z, float& out_y) const;
+  //! Bumps when VERTEX updates so draped decals can reuse cached meshes.
+  [[nodiscard]] uint32_t heightSerial() const { return _height_serial; }
   float getHeight(int x, int z);
   float getMinHeight() const;;
   float getMaxHeight() const;;
@@ -229,7 +238,18 @@ public:
             , std::vector<WMOInstance*> &lObjectInstances
             , std::vector<ModelInstance*>& lModelInstances
             , bool use_mclq_liquids
+            , Noggit::Adt::AdtFileKind kind = Noggit::Adt::AdtFileKind::monolithic
             );
+
+private:
+  void save_tex0_mcnk(util::sExtendableArray& lADTFile
+                    , int& lCurrentPosition
+                    , std::map<std::string, int>& lTextures);
+  void save_obj0_mcnk(util::sExtendableArray& lADTFile
+                    , int& lCurrentPosition
+                    , std::vector<WMOInstance*>& lObjectInstances
+                    , std::vector<ModelInstance*>& lModelInstances);
+public:
 
   // fix the gaps with the chunk to the left
   bool fixGapLeft(const MapChunk* chunk);

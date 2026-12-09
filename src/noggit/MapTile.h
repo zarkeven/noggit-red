@@ -9,6 +9,7 @@
 #include <noggit/rendering/FlightBoundsRender.hpp>
 #include <noggit/rendering/TileRender.hpp>
 #include <noggit/Selection.h>
+#include <noggit/TextureManager.h>
 #include <noggit/TileIndex.hpp>
 #include <noggit/TileWater.hpp>
 
@@ -28,8 +29,13 @@ namespace math
 }
 
 class MapChunk;
-struct texture_heightmapping_data;
+class MapTile;
 class World;
+
+namespace Noggit::Adt
+{
+  bool save_split_tile(MapTile* tile, World* world, bool save_using_mclq_liquids, bool quiet);
+}
 
 
 class MapTile : public AsyncObject
@@ -38,6 +44,7 @@ class MapTile : public AsyncObject
   friend class Noggit::Rendering::FlightBoundsRender;
   friend class MapChunk;
   friend class TextureSet;
+  friend bool Noggit::Adt::save_split_tile(MapTile*, World*, bool, bool);
 
 public:
 	MapTile( int x0
@@ -104,10 +111,12 @@ public:
   void getVertexInternal(float x, float z, glm::vec3* v);
 
 	void CropWater();
-  void saveTile(World* world);
+  //! Returns true only when the tile was actually written (false if blocked by checkout or a write failed).
+  bool saveTile(World* world);
+  bool saveTile(World* world, bool save_using_mclq_liquids, bool quiet);
 
 private:
-  void save(World* world, bool save_using_mclq_liquids);
+  bool save(World* world, bool save_using_mclq_liquids, bool quiet);
 
 public:
 
@@ -139,10 +148,10 @@ public:
   QImage getAlphamapImage(std::string const& filename);
   QImage getVertexColorsImage();
   QImage getNormalmapImage();
-  void setHeightmapImage(QImage const& baseimage, float min_height, float max_height, int mode, bool tiledEdges);
+  void setHeightmapImage(QImage const& baseimage, float min_height, float max_height, int mode, bool tiledEdges, bool skip_transparent = false);
   // void setWatermapImage(QImage const& baseimage, float multiplier, int mode, bool tiledEdges);
-  void setAlphaImage(QImage const& image, unsigned layer, bool cleanup);
-  void setVertexColorImage(QImage const& image, int mode, bool tiledEdges);
+  void setAlphaImage(QImage const& image, unsigned layer, bool cleanup, bool skip_transparent = false);
+  void setVertexColorImage(QImage const& image, int mode, bool tiledEdges, bool skip_transparent = false);
   void registerChunkUpdate(unsigned flags);;
   void endChunkUpdates();;
   std::array<float, 145 * 256 * 4>& getChunkHeightmapBuffer();;
@@ -169,7 +178,7 @@ public:
   Noggit::Rendering::TileRender* renderer();;
   Noggit::Rendering::FlightBoundsRender* flightBoundsRenderer();;
 
-  const texture_heightmapping_data& GetTextureHeightMappingData(const std::string& name) const;
+  const texture_heightmapping_data GetTextureHeightMappingData(const std::string& name) const;
 
   void forceAlphaUpdate();
   bool childrenFinishedLoading();
@@ -221,6 +230,8 @@ private:
   // std::vector<std::string> mModelFilenames;
   // std::vector<std::string> mWMOFilenames;
   std::map<std::string, mtxf_entry> _mtxf_entries;
+  //! Per-texture height-blend params from MTXP (MoP+), keyed by MTEX path.
+  std::map<std::string, texture_heightmapping_data> _mtxp_height_data;
   
   std::vector<uint32_t> uids;
   tsl::robin_map<AsyncObject*, std::vector<SceneObject*>> object_instances; // only includes M2 and WMO. perhaps a medium common ancestor then?

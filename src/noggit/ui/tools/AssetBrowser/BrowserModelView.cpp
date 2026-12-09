@@ -1,7 +1,11 @@
 #include "BrowserModelView.hpp"
 
 #include <noggit/ContextObject.hpp>
+#include <noggit/WMO.h>
 #include <noggit/WMOInstance.h>
+
+#include <cstdint>
+#include <string_view>
 
 #include <QFocusEvent>
 #include <QKeyEvent>
@@ -10,6 +14,44 @@
 #include <QWheelEvent>
 
 using namespace Noggit::Ui::Tools::AssetBrowser;
+
+namespace
+{
+  [[nodiscard]]
+  bool wmo_matches_preview_filename(WMOInstance const& instance, std::string const& filename)
+  {
+    auto const& key = instance.wmo->file_key();
+    if (key.hasFilepath() && key.filepath() == filename)
+    {
+      return true;
+    }
+    return key.stringRepr() == filename;
+  }
+
+  [[nodiscard]]
+  WMOInstance* find_preview_wmo(std::vector<WMOInstance>& instances, std::string const& filename)
+  {
+    for (auto& instance : instances)
+    {
+      if (wmo_matches_preview_filename(instance, filename))
+      {
+        return &instance;
+      }
+    }
+    return instances.size() == 1 ? &instances.front() : nullptr;
+  }
+
+  [[nodiscard]]
+  std::string_view doodad_set_name_view(WMODoodadSet const& set)
+  {
+    std::size_t n = 0;
+    while (n < sizeof(set.name) && set.name[n] != '\0')
+    {
+      ++n;
+    }
+    return {set.name, n};
+  }
+}
 
 ModelViewer::ModelViewer(QWidget* parent, Noggit::NoggitRenderContext context)
  : PreviewRenderer(0, 0, context, parent)
@@ -107,9 +149,15 @@ void ModelViewer::setModel(std::string const& filename)
 {
   makeCurrent();
   OpenGL::context::scoped_setter const _ (::gl, context());
+  // Combo handlers read this during model_set; it used to be assigned after emit,
+  // so setActiveDoodadSet looked up the previous (or empty) path and never switched sets.
+  _last_selected_model = filename;
   PreviewRenderer::setModel(filename);
   emit model_set(filename);
-  _last_selected_model = filename;
+  for (auto& wmo : _wmo_instances)
+  {
+    wmo.apply_suggested_doodad_set();
+  }
   _needs_redraw = true;
   update();
 }
@@ -264,41 +312,48 @@ QStringList ModelViewer::getDoodadSetNames(const std::string& filename)
 {
   QStringList names;
 
-  for (auto& wmo_instance : _wmo_instances)
+  if (WMOInstance* wmo_instance = find_preview_wmo(_wmo_instances, filename))
   {
-    if (wmo_instance.wmo->file_key().filepath() != filename)
+    for (auto& doodad_set : wmo_instance->wmo->doodadsets)
     {
-      continue;
+      names.append(QString::fromUtf8(doodad_set.name, static_cast<int>(doodad_set_name_view(doodad_set).size())));
     }
-
-    for (auto& doodad_set : wmo_instance.wmo->doodadsets)
-    {
-      names.append(doodad_set.name);
-    }
-
-    break;
   }
 
-  return std::move(names);
+  return names;
+}
+
+int ModelViewer::suggestedDoodadSetIndex(const std::string& filename)
+{
+  if (WMOInstance* wmo_instance = find_preview_wmo(_wmo_instances, filename))
+  {
+    if (!wmo_instance->wmo->finishedLoading())
+    {
+      return 0;
+    }
+    return wmo_instance->wmo->suggested_doodad_set_index();
+  }
+
+  return 0;
 }
 
 void ModelViewer::setActiveDoodadSet(const std::string& filename, const std::string& doodadset_name)
 {
-  for (auto& wmo_instance : _wmo_instances)
+  WMOInstance* wmo_instance = find_preview_wmo(_wmo_instances, filename);
+  if (!wmo_instance)
   {
-    if (wmo_instance.wmo->file_key().filepath() != filename)
-    {
-      continue;
-    }
+    return;
+  }
 
-    int counter = 0;
-    for (auto& doodad_set : wmo_instance.wmo->doodadsets)
+  int counter = 0;
+  for (auto& doodad_set : wmo_instance->wmo->doodadsets)
+  {
+    if (doodadset_name == doodad_set_name_view(doodad_set))
     {
-      wmo_instance.change_doodadset(counter);
-      counter++;
+      wmo_instance->change_doodadset(static_cast<uint16_t>(counter));
+      break;
     }
-
-    break;
+    ++counter;
   }
 }
 

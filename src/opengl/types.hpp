@@ -26,16 +26,30 @@ namespace OpenGL
 
   struct ModernFogUniformBlock
   {
-    //! meta.x: modern fog enabled, meta.y: active VFOG count for shader loop
+    //! meta.x: modern atmos enabled, meta.y: VFOG count,
+    //! meta.z: classic distance fog active (FogEnd!=0), meta.w: sun fog enabled
     glm::ivec4 meta = { 0, 0, 0, 0 };
-    //! x: FogDensity (exponent), y: EndFogColorDistance, z: FogHeight, w: FogHeightScaler
+    //! x: FogDensity (unused for shading; wowdev obsolete), y: EndFogColorDistance,
+    //! z: FogHeight, w: FogHeightScaler
     glm::vec4 fog_density_end_height = {};
     glm::vec4 end_fog_color = {};
     glm::vec4 fog_height_color_density = {};
+    //! LightData FogHeightCoefficients[4]
     glm::vec4 height_coeff_01 = {};
+    //! LightData MainFogCoefficients[4]
     glm::vec4 height_coeff_23 = {};
+    //! xyz SunFogColor, w SunFogStrength
+    glm::vec4 sun_fog_color_strength = {};
+    //! x: LightData FogScaler, y: FogZScalar, zw unused
+    glm::vec4 glow_pad = {};
+    //! .xyz world position (client Y-up), .w max radius (culling / fallback)
     glm::vec4 vfog_pos_radius[kMaxGpuVolumetricFogs] = {};
+    //! .xyz color, .w opacity (0–1); shaders convert to density via mean radius
     glm::vec4 vfog_color_intensity[kMaxGpuVolumetricFogs] = {};
+    //! .xyz ellipsoid radii in server axes (wowlib fog-start radii), .w unused
+    glm::vec4 vfog_radius_xyz[kMaxGpuVolumetricFogs] = {};
+    //! VFOG rotation quaternion (xyzw, server space) — paired with server-axis radii
+    glm::vec4 vfog_rotation[kMaxGpuVolumetricFogs] = {};
   };
 
   struct MVPUniformBlock
@@ -57,7 +71,11 @@ namespace OpenGL
   };
 
   //! Must match point_lights UBO in terrain_frag / m2_frag / wmo_frag (std140).
-  static constexpr int kMaxGpuPointLights = 256;
+  //! NVIDIA unrolls `for (i < meta.x)` to this array length, so keep it modest
+  //! (256 made every lit pixel pay for hundreds of lights).
+  static constexpr int kMaxGpuPointLights = 32;
+  //! Lights actually shaded per fragment (must match the GLSL loop bound).
+  static constexpr int kMaxShadedPointLights = kMaxGpuPointLights;
 
   struct PointLightsUniformBlock
   {
@@ -77,6 +95,11 @@ namespace OpenGL
     glm::vec4 spot_dir_cos_inner[kMaxGpuPointLights] = {};
     // x: cos(outer_angle), y: 1 = spot, 0 = point, zw unused.
     glm::vec4 spot_cos_outer_kind[kMaxGpuPointLights] = {};
+
+    // cookie_layer[i].x: LightCookieAtlas layer (0 = none / white).
+    glm::vec4 cookie_layer[kMaxGpuPointLights] = {};
+    // cookie_quat[i]: xyzw orientation (glm::quat_cast of eulerAngleXYZ).
+    glm::vec4 cookie_quat[kMaxGpuPointLights] = {};
   };
 
   struct TerrainParamsUniformBlock
@@ -97,7 +120,10 @@ namespace OpenGL
     int draw_impassible_climb = false;
     int climb_use_output_angle = false;
     int climb_use_smooth_interpolation = false;
-    float climb_value;
+    /// Steepest slope a player can walk, in radians (acos of the normal's Y).
+    /// Blizzard confirmed 47 degrees at BlizzCon. The climb slider is milliradians;
+    /// 820 is the closest step (46.98 degrees, shown as 47).
+    float climb_value = 47.f * 3.14159265358979323846f / 180.f;
     int draw_vertex_color = true;
     int draw_tileset = true;
     int draw_groundeffectid_overlay = false;
@@ -141,26 +167,41 @@ namespace OpenGL
     unsigned subchunks_1;
     unsigned subchunks_2;
     unsigned n_texture_frames;
-    unsigned _pad1;
-    unsigned _pad2;
-    unsigned _pad3;
-    unsigned _pad4;
+    unsigned overlay_array;
+    unsigned overlay_frames;
+    unsigned color0;
+    // bit 0: .ba is MH2O UVMapEntry (u16/8). Else .a is vertex foam and UV is grid/4.
+    unsigned vertex_flags;
     unsigned _pad5;
     unsigned _pad6;
     unsigned _pad7;
   };
 
+  //! No M2BLEND value: the cached blend mode describes no applied GL state, so the
+  //! next pass must re-issue glEnable/glBlendFunc instead of trusting the cache.
+  inline constexpr std::uint16_t m2_blend_state_unknown = 0xFFFFu;
+
   struct M2RenderState
   {
-    std::uint16_t blend = 0;
+    std::uint16_t blend = m2_blend_state_unknown;
     bool backface_cull = true;
     bool z_buffered = false;
+    bool depth_test = true;
     bool unfogged = false;
     bool unlit = false;
-    std::array<GLuint, 2> tex_arrays;
-    std::array<GLuint, 2> tex_indices;
-    std::array<GLint, 2> tex_unit_lookups;
+    //! Keep `unfogged` for every pass (skyboxes). Per-batch M2 flags would otherwise
+    //! re-enable fog on a dome that is scaled far from the camera.
+    bool force_unfogged = false;
+    //! Alpha batches write depth (so water can occlude hanging kelp / grass).
+    bool force_alpha_depth_write = false;
+    //! Four layers, matching ModelRenderPass::max_layers: the crossfade combiners bind
+    //! up to four textures for one batch.
+    std::array<GLuint, 4> tex_arrays;
+    std::array<GLuint, 4> tex_indices;
+    std::array<GLint, 4> tex_unit_lookups;
     GLint pixel_shader = 0;
+    //! -1 so the first pass always uploads it.
+    GLint edge_fade = -1;
 
   };
 

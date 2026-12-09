@@ -15,14 +15,21 @@
 #include <noggit/ui/tools/AssetBrowser/Ui/Model/TreeManager.hpp>
 #include <noggit/ui/tools/PreviewRenderer/PreviewRenderer.hpp>
 
+#include <ClientData.hpp>
+
+#include <QApplication>
 #include <QDial>
 #include <QDialog>
 #include <QDir>
 #include <QIcon>
 #include <QItemSelectionModel>
 #include <QKeyEvent>
+#include <QLineEdit>
+#include <QList>
 #include <QPixmap>
 #include <QSettings>
+#include <QShowEvent>
+#include <QSignalBlocker>
 #include <QSlider>
 #include <QStandardItemModel>
 
@@ -44,14 +51,16 @@ AssetBrowserWidget::AssetBrowserWidget(MapView* map_view, QWidget *parent)
 
   ui->checkBox_M2s->setChecked(true);
   ui->checkBox_WMOs->setChecked(true);
-  connect(ui->checkBox_M2s, &QCheckBox::stateChanged, [&](int state)
+  connect(ui->checkBox_M2s, &QCheckBox::stateChanged, [&](int)
       {
-          updateModelData();
+          if (_model_populated)
+            updateModelData();
       });
 
-  connect(ui->checkBox_WMOs, &QCheckBox::stateChanged, [&](int state)
+  connect(ui->checkBox_WMOs, &QCheckBox::stateChanged, [&](int)
       {
-          updateModelData();
+          if (_model_populated)
+            updateModelData();
       });
 
   ui->comboBox_BrowseMode->addItems(brosweModeLabels.keys());
@@ -114,8 +123,12 @@ AssetBrowserWidget::AssetBrowserWidget(MapView* map_view, QWidget *parent)
   // drag'n'drop
   ui->listfileTree->setDragEnabled(true);
   ui->listfileTree->setDragDropMode(QAbstractItemView::DragOnly);
-
+  ui->listfileTree->setAnimated(false);
+  ui->listfileTree->setUniformRowHeights(true);
   ui->listfileTree->setIconSize(QSize(90, 90));
+
+  ui->searchField->setPlaceholderText("Search (3+ characters to expand matches)");
+  ui->searchField->setToolTip("Only files present in this client (or the project folder) are listed.");
 
   _sort_model->setSourceModel(_model);
   ui->listfileTree->setModel(_sort_model);
@@ -152,12 +165,25 @@ AssetBrowserWidget::AssetBrowserWidget(MapView* map_view, QWidget *parent)
   connect(ui->viewport, &ModelViewer::model_set
       , [=](const std::string& filename)
       {
-        viewport_overlay_ui->doodadSetSelector->clear();
-        viewport_overlay_ui->doodadSetSelector->insertItems(0, ui->viewport->getDoodadSetNames(filename));
+        {
+          QSignalBlocker const blocker(viewport_overlay_ui->doodadSetSelector);
+          viewport_overlay_ui->doodadSetSelector->clear();
+          viewport_overlay_ui->doodadSetSelector->insertItems(0, ui->viewport->getDoodadSetNames(filename));
+          int const suggested = ui->viewport->suggestedDoodadSetIndex(filename);
+          if (suggested >= 0 && suggested < viewport_overlay_ui->doodadSetSelector->count())
+          {
+            viewport_overlay_ui->doodadSetSelector->setCurrentIndex(suggested);
+          }
+        }
 
         bool is_wmo = QString::fromStdString(filename).endsWith(".wmo");
         viewport_overlay_ui->doodadSetSelector->setVisible(is_wmo);
         viewport_overlay_ui->doodadSetLabel->setVisible(is_wmo);
+        if (is_wmo && viewport_overlay_ui->doodadSetSelector->count() > 0)
+        {
+          ui->viewport->setActiveDoodadSet(filename,
+            viewport_overlay_ui->doodadSetSelector->currentText().toStdString());
+        }
       }
   );
 
@@ -169,7 +195,7 @@ AssetBrowserWidget::AssetBrowserWidget(MapView* map_view, QWidget *parent)
       {
         // During initial population we may programmatically expand nodes; don't
         // try to render previews (which may trigger offscreen GL init) yet.
-        if (_is_initializing)
+        if (_is_initializing || _suppress_preview_on_expand)
           return;
 
         QSettings settings;
@@ -178,13 +204,17 @@ AssetBrowserWidget::AssetBrowserWidget(MapView* map_view, QWidget *parent)
         if (!render_preview)
           return;
 
+        int rendered = 0;
+        constexpr int k_max_previews_per_expand = 24;
         for (int i = 0; i != _sort_model->rowCount(index); ++i)
         {
           auto child = _sort_model->index(i, 0, index);
-          // auto child = index.child(i, 0);
           auto path = child.data(Qt::UserRole).toString();
           if (path.endsWith(".wmo") || path.endsWith(".m2"))
           {
+            if (rendered >= k_max_previews_per_expand)
+              break;
+
             _preview_renderer->setModelOffscreen(path.toStdString());
 
             auto preview_pixmap = _preview_renderer->renderToPixmap();
@@ -192,6 +222,7 @@ AssetBrowserWidget::AssetBrowserWidget(MapView* map_view, QWidget *parent)
             item->setIcon(QIcon(*preview_pixmap));
             item->setDragEnabled(true);
             item->setFlags(item->flags() | Qt::ItemIsDragEnabled | Qt::ItemIsDropEnabled);
+            ++rendered;
           }
         }
       }
@@ -202,21 +233,14 @@ AssetBrowserWidget::AssetBrowserWidget(MapView* map_view, QWidget *parent)
 
   _wmo_group_and_lod_regex = QRegularExpression(".+_\\d{3}(_lod.+)*.wmo");
 
-  updateModelData();
-
   _is_initializing = false;
 
 }
 
 void AssetBrowserWidget::setupConnectsCommon()
 {
-  connect(ui->searchButton, &QPushButton::clicked
-      ,[this]()
-          {
-              _sort_model->setFilterFixedString(ui->searchField->text());
-          }
-
-  );
+  connect(ui->searchButton, &QPushButton::clicked, this, &AssetBrowserWidget::applySearch);
+  connect(ui->searchField, &QLineEdit::returnPressed, this, &AssetBrowserWidget::applySearch);
 
   connect(viewport_overlay_ui->lightDirY, &QDial::valueChanged
       ,[this]()
@@ -427,41 +451,45 @@ void AssetBrowserWidget::recurseDirectory(Model::TreeManager& tree_mgr, const QS
 
 void AssetBrowserWidget::updateModelData()
 {
+  _model_populated = true;
+
+  QApplication::setOverrideCursor(Qt::WaitCursor);
+
+  auto* client = Noggit::Application::NoggitApplication::instance()->clientData();
+
+  _sort_model->setSourceModel(nullptr);
   _model->clear();
-  Model::TreeManager tree_mgr =  Model::TreeManager(_model);
-  for (auto const& key_pair : Noggit::Application::NoggitApplication::instance()->clientData()->listfile()->pathToFileDataIDMap())
   {
-    // std::string const& filename = key_pair.first;
+    QSignalBlocker const model_blocker(_model);
+    Model::TreeManager tree_mgr = Model::TreeManager(_model);
+    for (auto const& key_pair : client->listfile()->pathToFileDataIDMap())
+    {
+      QString const q_path = QString::fromStdString(key_pair.first);
 
-    QString const q_path = QString(key_pair.first.c_str());
-
-    if (!( (ui->checkBox_WMOs->isChecked() && q_path.endsWith(".wmo")  && !_wmo_group_and_lod_regex.match(q_path).hasMatch())
-        || (ui->checkBox_M2s->isChecked() && q_path.endsWith(".m2")) 
-        ))
-      continue;
-
-    if (!validateBrowseMode(q_path))
+      if (!( (ui->checkBox_WMOs->isChecked() && q_path.endsWith(".wmo")  && !_wmo_group_and_lod_regex.match(q_path).hasMatch())
+          || (ui->checkBox_M2s->isChecked() && q_path.endsWith(".m2"))
+          ))
         continue;
 
-    tree_mgr.addItem(q_path);
+      if (!validateBrowseMode(q_path))
+          continue;
+
+      BlizzardArchive::Listfile::FileKey const file_key(key_pair.first, key_pair.second);
+      if (!client->existsInClient(file_key))
+        continue;
+
+      tree_mgr.addItem(q_path);
+    }
+
+    QString project_dir = QString(Noggit::Project::CurrentProject::get()->ProjectPath.c_str());
+    recurseDirectory(tree_mgr, project_dir, project_dir);
   }
 
-
-  QSettings settings;
-  QString project_dir = QString(Noggit::Project::CurrentProject::get()->ProjectPath.c_str());
-  recurseDirectory(tree_mgr, project_dir, project_dir);
-
+  _sort_model->setSourceModel(_model);
   _sort_model->setSortRole(Qt::UserRole);
   _sort_model->sort(0, Qt::AscendingOrder);
 
-  // TODO : set default layout(base folder) for the modes
-  if (_browse_mode != asset_browse_mode::ALL)
-  {
-      // expend base directories
-      // ui->listfileTree->expand();
-  }
-
-  // those modes don't have subfolders, can auto expend without it becoming a mess
+  _suppress_preview_on_expand = true;
   if (_browse_mode == asset_browse_mode::detail_doodads
       || _browse_mode == asset_browse_mode::spells
       || _browse_mode == asset_browse_mode::skybox
@@ -469,6 +497,61 @@ void AssetBrowserWidget::updateModelData()
       || _browse_mode == asset_browse_mode::particles)
   {
       ui->listfileTree->expandAll();
+  }
+  _suppress_preview_on_expand = false;
+
+  QApplication::restoreOverrideCursor();
+}
+
+void AssetBrowserWidget::applySearch()
+{
+  if (!_model_populated)
+  {
+    updateModelData();
+  }
+
+  QString const text = ui->searchField->text().trimmed();
+
+  QApplication::setOverrideCursor(Qt::WaitCursor);
+  _suppress_preview_on_expand = true;
+
+  _sort_model->setFilterFixedString(text);
+  ui->listfileTree->collapseAll();
+
+  // expandAll() on Show All / short queries freezes the UI. Only expand a
+  // limited number of matching folders so results are visible.
+  if (text.length() >= 3)
+  {
+    constexpr int k_max_expand = 64;
+    int expanded = 0;
+    QList<QModelIndex> pending;
+    pending.push_back(QModelIndex());
+    while (!pending.isEmpty() && expanded < k_max_expand)
+    {
+      QModelIndex const parent = pending.takeLast();
+      int const rows = _sort_model->rowCount(parent);
+      for (int i = 0; i < rows && expanded < k_max_expand; ++i)
+      {
+        QModelIndex const idx = _sort_model->index(i, 0, parent);
+        if (!_sort_model->hasChildren(idx))
+          continue;
+        ui->listfileTree->expand(idx);
+        ++expanded;
+        pending.push_back(idx);
+      }
+    }
+  }
+
+  _suppress_preview_on_expand = false;
+  QApplication::restoreOverrideCursor();
+}
+
+void AssetBrowserWidget::showEvent(QShowEvent* event)
+{
+  QMainWindow::showEvent(event);
+  if (!_model_populated)
+  {
+    updateModelData();
   }
 }
 
@@ -512,39 +595,11 @@ void AssetBrowserWidget::keyPressEvent(QKeyEvent *event)
 {
   if (event->key() == Qt::Key_Enter || event->key() == Qt::Key_Return)
   {
-    QString text = ui->searchField->text();
-    _sort_model->setFilterFixedString(ui->searchField->text());
-        ui->listfileTree->collapseAll();
-    if (text.isEmpty() || text.length() < 3) // too few characters is too performance expensive, require 3
-    {
-        return;
-    }
-
-    // todo : crashes when typics something like creature
-
-    ui->listfileTree->expandAll();
-
-    // QList<QModelIndex> acceptedIndices = _sort_model->findIndices();
-    // for (auto& index : acceptedIndices)
-    // {
-    //     if (!index.isValid())
-    //         continue;
-    //     ui->listfileTree->expand(index);
-    // 
-    //     auto expanderIndex = index.parent();
-    //     while (expanderIndex.isValid())
-    //     {
-    //         if (!ui->listfileTree->isExpanded(expanderIndex))
-    //         {
-    //             ui->listfileTree->expand(expanderIndex);
-    //             expanderIndex = expanderIndex.parent();
-    //         }
-    //         else
-    //             break;
-    //     }
-    // }
-
+    applySearch();
+    return;
   }
+
+  QMainWindow::keyPressEvent(event);
 }
 
 QList<QModelIndex> NoggitExpendableFilterProxyModel::findIndices() const

@@ -7,9 +7,48 @@
 #include <noggit/MapView.h>
 #include <noggit/SceneObject.hpp>
 #include <noggit/texture_set.hpp>
+#include <noggit/WMOInstance.h>
 #include <noggit/World.h>
 
+#include <QOpenGLContext>
+
 #include <cstring>
+
+namespace
+{
+  Noggit::ObjectInstanceCache cache_object(SceneObject* obj)
+  {
+    Noggit::ActionObjectTypes type = obj->which() == eWMO
+      ? Noggit::ActionObjectTypes::WMO
+      : Noggit::ActionObjectTypes::M2;
+    Noggit::ObjectInstanceCache cache{ obj->instance_model()->file_key()
+                                     , type
+                                     , obj->pos
+                                     , obj->dir
+                                     , obj->scale };
+    if (obj->which() == eWMO)
+    {
+      auto* wmo = static_cast<WMOInstance*>(obj);
+      cache.doodadset = wmo->doodadset();
+      cache.wmo_flags = wmo->mFlags;
+      cache.mwds_sets = wmo->mwds_doodad_sets();
+    }
+    return cache;
+  }
+
+  void apply_object_cache(SceneObject* obj, Noggit::ObjectInstanceCache const& cache)
+  {
+    obj->pos = cache.pos;
+    obj->dir = cache.dir;
+    obj->scale = cache.scale;
+    if (obj->which() == eWMO)
+    {
+      static_cast<WMOInstance*>(obj)->restore_doodad_state(
+        cache.wmo_flags, cache.doodadset, cache.mwds_sets);
+    }
+    obj->recalcExtents();
+  }
+}
 
 
 Noggit::Action::Action(MapView* map_view)
@@ -52,7 +91,14 @@ int Noggit::Action::getModalityControllers()
 
 void Noggit::Action::undo(bool redo)
 {
-  _map_view->context()->makeCurrent(_map_view->context()->surface());
+  if (!_map_view)
+    return;
+
+  QOpenGLContext* const ctx = _map_view->context();
+  if (!ctx || !ctx->isValid())
+    return;
+
+  ctx->makeCurrent(_map_view->context()->surface());
   OpenGL::context::scoped_setter const _ (::gl, _map_view->context());
 
   if (_flags & ActionFlags::eCHUNKS_TERRAIN)
@@ -169,7 +215,9 @@ void Noggit::Action::undo(bool redo)
   {
     for (auto& pair : redo ? _chunk_holes_post : _chunk_holes_pre)
     {
-      pair.first->holes = pair.second;
+      pair.first->holes = pair.second.holes;
+      pair.first->_holes_high_res = pair.second.holes_high_res;
+      pair.first->header_flags.flags.high_res_holes = pair.second.high_res_holes ? 1u : 0u;
       pair.first->registerChunkUpdate(ChunkUpdateFlags::HOLES);
     }
   }
@@ -287,6 +335,11 @@ unsigned Noggit::Action::handleObjectAdded(unsigned uid, bool redo)
 
       obj->instance_model()->wait_until_loaded();
       obj->instance_model()->waitForChildrenLoaded();
+      if (obj->which() == eWMO)
+      {
+        static_cast<WMOInstance*>(obj)->restore_doodad_state(
+          pair.second.wmo_flags, pair.second.doodadset, pair.second.mwds_sets);
+      }
       obj->recalcExtents();
 
       new_uid = obj->uid;
@@ -351,6 +404,11 @@ unsigned Noggit::Action::handleObjectRemoved(unsigned uid, bool redo)
 
       obj->instance_model()->wait_until_loaded();
       obj->instance_model()->waitForChildrenLoaded();
+      if (obj->which() == eWMO)
+      {
+        static_cast<WMOInstance*>(obj)->restore_doodad_state(
+          pair.second.wmo_flags, pair.second.doodadset, pair.second.mwds_sets);
+      }
       obj->recalcExtents();
 
       new_uid = obj->uid;
@@ -408,10 +466,7 @@ unsigned Noggit::Action::handleObjectTransformed(unsigned uid, bool redo)
 
      _map_view->getWorld()->updateTilesEntry(obj, model_update::remove);
 
-     obj->pos = pair.second.pos;
-     obj->dir = pair.second.dir;
-     obj->scale = pair.second.scale;
-     obj->recalcExtents();
+     apply_object_cache(obj, pair.second);
 
      _map_view->getWorld()->updateTilesEntry(obj, model_update::add);
 
@@ -506,10 +561,7 @@ void Noggit::Action::finish()
       }
 
       auto obj = std::get<selected_object_type>(instance.value());
-
-      post.second.pos = obj->pos;
-      post.second.dir = obj->dir;
-      post.second.scale = obj->scale;
+      post.second = cache_object(obj);
     }
   }
   if (_flags & ActionFlags::eCHUNKS_HOLES)
@@ -521,7 +573,11 @@ void Noggit::Action::finish()
       auto& post = _chunk_holes_post.at(i);
       auto& pre = _chunk_holes_pre.at(i);
       post.first = pre.first;
-      post.second = pre.first->holes;
+      post.second = ChunkHolesState{
+        pre.first->holes
+      , pre.first->_holes_high_res
+      , pre.first->header_flags.flags.high_res_holes != 0
+      };
     }
   }
   if (_flags & ActionFlags::eCHUNKS_AREAID)
@@ -764,13 +820,7 @@ void Noggit::Action::registerObjectTransformed(SceneObject* obj)
 
   _object_operations[obj->uid].emplace_back(ActionFlags::eOBJECTS_TRANSFORMED);
 
-  ActionObjectTypes type = obj->which() == eWMO ? ActionObjectTypes::WMO : ActionObjectTypes::M2;
-  _transformed_objects_pre.emplace_back(std::make_pair(obj->uid,
-                                             ObjectInstanceCache{obj->instance_model()->file_key()
-                                                                 , type
-                                                                 , obj->pos
-                                                                 , obj->dir
-                                                                 , obj->scale}));
+  _transformed_objects_pre.emplace_back(std::make_pair(obj->uid, cache_object(obj)));
 }
 
 void Noggit::Action::registerObjectAdded(SceneObject* obj)
@@ -785,14 +835,7 @@ void Noggit::Action::registerObjectAdded(SceneObject* obj)
 
   _object_operations[obj->uid].emplace_back(ActionFlags::eOBJECTS_ADDED);
 
-  ActionObjectTypes type = obj->which() == eWMO ? ActionObjectTypes::WMO : ActionObjectTypes::M2;
-  _added_objects_pre.emplace_back(std::make_pair(obj->uid,
-                                       ObjectInstanceCache{obj->instance_model()->file_key()
-                                                           , type
-                                                           , obj->pos
-                                                           , obj->dir
-                                                           , obj->scale}
-                                                           ));
+  _added_objects_pre.emplace_back(std::make_pair(obj->uid, cache_object(obj)));
 }
 
 void Noggit::Action::registerObjectRemoved(SceneObject* obj)
@@ -807,14 +850,7 @@ void Noggit::Action::registerObjectRemoved(SceneObject* obj)
 
   _object_operations[obj->uid].emplace_back(ActionFlags::eOBJECTS_REMOVED);
 
-  ActionObjectTypes type = obj->which() == eWMO ? ActionObjectTypes::WMO : ActionObjectTypes::M2;
-  _removed_objects_pre.emplace_back(std::make_pair(obj->uid,
-                                         ObjectInstanceCache{obj->instance_model()->file_key()
-                                                             , type
-                                                             , obj->pos
-                                                             , obj->dir
-                                                             , obj->scale}
-                                                             ));
+  _removed_objects_pre.emplace_back(std::make_pair(obj->uid, cache_object(obj)));
 }
 
 void Noggit::Action::registerChunkHoleChange(MapChunk* chunk)
@@ -826,7 +862,11 @@ void Noggit::Action::registerChunkHoleChange(MapChunk* chunk)
     if (pair.first == chunk)
       return;
   }
-  _chunk_holes_pre.emplace_back(std::make_pair(chunk, chunk->holes));
+  _chunk_holes_pre.emplace_back(chunk, ChunkHolesState{
+    chunk->holes
+  , chunk->_holes_high_res
+  , chunk->header_flags.flags.high_res_holes != 0
+  });
 }
 
 void Noggit::Action::registerChunkAreaIDChange(MapChunk* chunk)
@@ -956,6 +996,38 @@ void Noggit::Action::registerPointLightsChange()
     return;
 
   _point_lights_pre = _map_view->getWorld()->pointLights();
+}
+
+std::vector<MapChunk*> Noggit::Action::registeredChunks() const
+{
+  std::unordered_set<MapChunk*> seen;
+  std::vector<MapChunk*> out;
+  auto add = [&](MapChunk* c)
+  {
+    if (c && seen.insert(c).second)
+      out.push_back(c);
+  };
+  for (auto const& p : _chunk_terrain_pre) add(p.first);
+  for (auto const& p : _chunk_texture_pre) add(p.first);
+  for (auto const& p : _chunk_vertex_color_pre) add(p.first);
+  for (auto const& p : _chunk_holes_pre) add(p.first);
+  for (auto const& p : _chunk_area_id_pre) add(p.first);
+  for (auto const& p : _chunk_layerinfos_pre) add(p.first);
+  for (auto const& p : _chunk_detaildoodad_exclusion_pre) add(p.first);
+  for (auto const& p : _chunk_flags_pre) add(p.first);
+  for (auto const& p : _chunk_liquid_pre) add(p.first);
+  for (auto const& p : _chunk_sound_emitters_pre) add(p.first);
+  for (auto const& p : _chunk_shadow_map_pre) add(p.first);
+  return out;
+}
+
+std::vector<unsigned> Noggit::Action::touchedObjectUids() const
+{
+  std::vector<unsigned> out;
+  out.reserve(_object_operations.size());
+  for (auto const& p : _object_operations)
+    out.push_back(p.first);
+  return out;
 }
 
 void Noggit::Action::registerChunkSoundEmitterChange(MapChunk* chunk)

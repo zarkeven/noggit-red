@@ -17,6 +17,7 @@ namespace Noggit
       Q_OBJECT
     public:
       ExtendedSlider(QWidget* parent = nullptr);
+      ~ExtendedSlider() override;
 
       void setPrefix(const QString& prefix);
       void setMinimum(double min);

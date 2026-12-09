@@ -2,6 +2,7 @@
 
 #include "MapCreationWizard.hpp"
 
+#include <noggit/application/NoggitApplication.hpp>
 #include <noggit/application/Utils.hpp>
 #include <noggit/DBC.h>
 #include <noggit/Log.h>
@@ -33,10 +34,177 @@
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QWheelEvent>
+#include <QFile>
 
+#include <algorithm>
+#include <cassert>
 #include <filesystem>
+#include <sstream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include <ClientData.hpp>
 
 using namespace Noggit::Ui::Tools::MapCreationWizard::Ui;
+
+namespace
+{
+  bool is_wotlk_project()
+  {
+    auto* project = Noggit::Project::CurrentProject::get();
+    return project && project->projectVersion == Noggit::Project::ProjectVersion::WOTLK;
+  }
+
+  void set_row_value(BlizzardDatabaseLib::Structures::BlizzardDatabaseRow& row
+                    , std::string const& name
+                    , std::string const& value)
+  {
+    auto& col = row.Columns[name];
+    col.Value = value;
+    if (!col.Values.empty())
+      col.Values[0] = value;
+  }
+
+  void set_row_values(BlizzardDatabaseLib::Structures::BlizzardDatabaseRow& row
+                     , std::string const& name
+                     , std::vector<std::string> const& values)
+  {
+    auto& col = row.Columns[name];
+    col.Values = values;
+    col.Value = values.empty() ? std::string() : values.front();
+  }
+
+  bool row_has_column(BlizzardDatabaseLib::Structures::BlizzardDatabaseRow const& row
+                     , std::string const& name)
+  {
+    return row.Columns.contains(name);
+  }
+
+  BlizzardDatabaseLib::Structures::BlizzardDatabaseRow make_default_map_row(
+      std::vector<BlizzardDatabaseLib::Structures::BlizzardDatabaseRowDefiniton> const& defs
+    , int id)
+  {
+    BlizzardDatabaseLib::Structures::BlizzardDatabaseRow row(id);
+    for (auto const& def : defs)
+    {
+      BlizzardDatabaseLib::Structures::BlizzardDatabaseColumn col;
+      if (def.Type == "string" || def.Type == "locstring")
+      {
+        col.Value = "";
+      }
+      else if (def.arrLength > 0)
+      {
+        col.Values.assign(static_cast<std::size_t>(def.arrLength), "0");
+        col.Value = "0";
+      }
+      else
+      {
+        col.Value = "0";
+      }
+      row.Columns[def.Name] = std::move(col);
+    }
+    return row;
+  }
+
+  int next_unused_map_id(std::vector<BlizzardDatabaseLib::Structures::BlizzardDatabaseRow> const& rows)
+  {
+    std::unordered_set<int> used;
+    used.reserve(rows.size());
+    for (auto const& row : rows)
+      used.insert(row.RecordId);
+
+    int id = 0;
+    while (used.contains(id))
+      ++id;
+    return id;
+  }
+
+  int find_map_directory(std::vector<BlizzardDatabaseLib::Structures::BlizzardDatabaseRow> const& rows
+                        , std::string const& directory)
+  {
+    for (auto const& row : rows)
+    {
+      auto it = row.Columns.find("Directory");
+      if (it != row.Columns.end() && it->second.Value == directory)
+        return row.RecordId;
+    }
+    return -1;
+  }
+
+  //! SL: give a new map a global Light.db2 row by cloning Eastern Kingdoms' global light
+  //! (ContinentID 0, GameCoords 0,0,0), so the map is not black in Noggit or the client.
+  //! Returns false only when a write was attempted and failed.
+  bool seed_global_light_db2(std::shared_ptr<Noggit::Project::NoggitProject> const& project, int map_id)
+  {
+    auto& table = project->ClientDatabase->LoadTable("Light", readFileAsIMemStream);
+    auto rows = table.DumpRows();
+
+    auto const is_global = [](BlizzardDatabaseLib::Structures::BlizzardDatabaseRow const& row)
+    {
+      auto const coords = row.Columns.find("GameCoords");
+      if (coords == row.Columns.end())
+        return false;
+      for (auto const& v : coords->second.Values)
+      {
+        if (std::stof(v.empty() ? std::string("0") : v) != 0.f)
+          return false;
+      }
+      return true;
+    };
+    auto const continent = [](BlizzardDatabaseLib::Structures::BlizzardDatabaseRow const& row)
+    {
+      auto const it = row.Columns.find("ContinentID");
+      return it == row.Columns.end() ? -1 : std::stoi(it->second.Value.empty() ? std::string("-1") : it->second.Value);
+    };
+
+    BlizzardDatabaseLib::Structures::BlizzardDatabaseRow const* source = nullptr;
+    int max_id = 0;
+    for (auto const& row : rows)
+    {
+      max_id = std::max(max_id, row.RecordId);
+      if (continent(row) == map_id && is_global(row))
+      {
+        project->ClientDatabase->UnloadTable("Light");
+        return true; // already has a global light
+      }
+      if (!source && continent(row) == 0 && is_global(row))
+        source = &row;
+    }
+
+    if (!source)
+    {
+      LogError << "MapCreationWizard: no Eastern Kingdoms global Light.db2 row to clone; new map has no global light." << std::endl;
+      project->ClientDatabase->UnloadTable("Light");
+      return true;
+    }
+
+    BlizzardDatabaseLib::Structures::BlizzardDatabaseRow light = *source;
+    light.RecordId = max_id + 1;
+    if (row_has_column(light, "ID"))
+      set_row_value(light, "ID", std::to_string(light.RecordId));
+    set_row_value(light, "ContinentID", std::to_string(map_id));
+    rows.push_back(std::move(light));
+
+    auto overlay = std::filesystem::path(project->ProjectPath) / "DBFilesClient";
+    std::filesystem::create_directories(overlay);
+    bool const ok = project->ClientDatabase->SaveTable(overlay.string(), "Light", rows);
+    project->ClientDatabase->UnloadTable("Light");
+    if (ok)
+      Log << "MapCreationWizard: added global Light.db2 row " << (max_id + 1) << " for map " << map_id << std::endl;
+    return ok;
+  }
+
+  bool save_map_db2(std::shared_ptr<Noggit::Project::NoggitProject> const& project
+                   , std::vector<BlizzardDatabaseLib::Structures::BlizzardDatabaseRow>& rows)
+  {
+    auto overlay = std::filesystem::path(project->ProjectPath) / "DBFilesClient";
+    std::filesystem::create_directories(overlay);
+    bool const ok = project->ClientDatabase->SaveTable(overlay.string(), "Map", rows);
+    project->ClientDatabase->UnloadTable("Map");
+    return ok;
+  }
+}
 
 MapCreationWizard::MapCreationWizard(std::shared_ptr<Project::NoggitProject> project, QWidget* parent) : Noggit::Ui::widget(parent), _project(project)
 {
@@ -83,28 +251,35 @@ MapCreationWizard::MapCreationWizard(std::shared_ptr<Project::NoggitProject> pro
   // Fill selector combo
 
   const auto& table = std::string("Map");
-  auto mapTable = _project->ClientDatabase->LoadTable(table, readFileAsIMemStream);
-
-  int count = 0;
-  auto iterator = mapTable.Records();
-  while (iterator.HasRecords())
+  try
   {
-      auto record = iterator.Next();
+    auto mapTable = _project->ClientDatabase->LoadTable(table, readFileAsIMemStream);
 
-      int map_id =  record.RecordId;
-      std::string name = record.Columns["MapName_lang"].Value;
-      int area_type = std::stoi(record.Columns["InstanceType"].Value);
+    int count = 0;
+    auto iterator = mapTable.Records();
+    while (iterator.HasRecords())
+    {
+        auto record = iterator.Next();
 
-      if (area_type < 0 || area_type > 4 || !World::IsEditableWorld(record))
-          continue;
+        int map_id =  record.RecordId;
+        std::string name = record.Columns["MapName_lang"].Value;
+        int area_type = std::stoi(record.Columns["InstanceType"].Value);
 
-      _corpse_map_id->addItem(QString::number(map_id) + " - " + QString::fromUtf8(name.c_str()));
-      _corpse_map_id->setItemData(count + 1, QVariant(map_id));
+        if (area_type < 0 || area_type > 4 || !World::IsEditableWorld(record))
+            continue;
 
-      count++;
+        _corpse_map_id->addItem(QString::number(map_id) + " - " + QString::fromUtf8(name.c_str()));
+        _corpse_map_id->setItemData(count + 1, QVariant(map_id));
+
+        count++;
+    }
+
+    _project->ClientDatabase->UnloadTable("Map");
   }
-
-  _project->ClientDatabase->UnloadTable("Map");
+  catch (std::exception const& e)
+  {
+    LogError << "MapCreationWizard: failed to load Map table: " << e.what() << std::endl;
+  }
 
   auto add_btn = new QPushButton("New",this);
   add_btn->setIcon(Noggit::Ui::FontAwesomeIcon(Noggit::Ui::FontAwesome::plus));
@@ -343,6 +518,24 @@ void MapCreationWizard::createMapSettingsTab()
 
     _expansion_id->addItem("Wrath of the Lich King");
     _expansion_id->setItemData(2, QVariant(2));
+
+    _expansion_id->addItem("Cataclysm");
+    _expansion_id->setItemData(3, QVariant(3));
+
+    _expansion_id->addItem("Mists of Pandaria");
+    _expansion_id->setItemData(4, QVariant(4));
+
+    _expansion_id->addItem("Warlords of Draenor");
+    _expansion_id->setItemData(5, QVariant(5));
+
+    _expansion_id->addItem("Legion");
+    _expansion_id->setItemData(6, QVariant(6));
+
+    _expansion_id->addItem("Battle for Azeroth");
+    _expansion_id->setItemData(7, QVariant(7));
+
+    _expansion_id->addItem("Shadowlands");
+    _expansion_id->setItemData(8, QVariant(8));
 
     map_settings_layout->addRow("Expansion:", _expansion_id);
 
@@ -808,10 +1001,27 @@ void MapCreationWizard::saveCurrentEntry()
   {
     auto map_internal_name = _directory->text().toStdString();
 
-    // Check if map with that name already exists
-    int id = gMapDB.findMapName(map_internal_name);
+    int existing_id = -1;
+    if (is_wotlk_project())
+    {
+      existing_id = gMapDB.findMapName(map_internal_name);
+    }
+    else
+    {
+      try
+      {
+        auto& table = _project->ClientDatabase->LoadTable("Map", readFileAsIMemStream);
+        auto rows = table.DumpRows();
+        existing_id = find_map_directory(rows, map_internal_name);
+        _project->ClientDatabase->UnloadTable("Map");
+      }
+      catch (std::exception const& e)
+      {
+        LogError << "MapCreationWizard: failed to scan Map table: " << e.what() << std::endl;
+      }
+    }
 
-    if (id >= 0)
+    if (existing_id >= 0)
     {
       QMessageBox prompt;
       prompt.setIcon (QMessageBox::Warning);
@@ -886,77 +1096,176 @@ void MapCreationWizard::saveCurrentEntry()
     // TODO save mapdifficulty.dbc
     //
 
-    // save default global light.dbc entry for new maps
+    // Seed a default global light: WotLK Light.dbc below; SL clones EK's global Light.db2 row.
+    if (!is_wotlk_project())
+    {
+      try
+      {
+        if (!seed_global_light_db2(_project, _cur_map_id))
+        {
+          LogError << "MapCreationWizard: failed to write Light.db2 overlay." << std::endl;
+        }
+      }
+      catch (std::exception const& e)
+      {
+        LogError << "MapCreationWizard: could not seed Light.db2: " << e.what() << std::endl;
+      }
+    }
+    else
+    {
+      try
+      {
+          int new_id = gLightDB.getEmptyRecordID();
+          DBCFile::Record record = gLightDB.addRecord(new_id);
+          record.write(LightDB::Map, _cur_map_id);
+          record.write(LightDB::DataIDs + 0, 12);
+          record.write(LightDB::DataIDs + 1, 13);
+          record.write(LightDB::DataIDs + 2, 10);
+          record.write(LightDB::DataIDs + 3, 13);
+          record.write(LightDB::DataIDs + 4, 4);
+
+          gLightDB.save();
+      }
+      catch (LightDB::AlreadyExists)
+      {
+          assert(false);
+          LogError << "Light.dbc entry already exists, failed to add record" << std::endl;
+      }
+    }
+  }
+
+  if (is_wotlk_project())
+  {
     try
     {
-        int new_id = gLightDB.getEmptyRecordID();
-        DBCFile::Record record = gLightDB.addRecord(new_id);
-        record.write(LightDB::Map, _cur_map_id);
-        // positions and falloffs should be defaulted to 0
-        // set some default light params to the same as eastern kingdom
-        record.write(LightDB::DataIDs + 0, 12);// SKY_PARAM_CLEAR
-        record.write(LightDB::DataIDs + 1, 13);//     CLEAR_WATER,
-        record.write(LightDB::DataIDs + 2, 10);//     STORM,
-        record.write(LightDB::DataIDs + 3, 13);//     STORM_WATER,
-        record.write(LightDB::DataIDs + 4, 4);//     DEATH,
+      DBCFile::Record record = _is_new_record ? gMapDB.addRecord(_cur_map_id) : gMapDB.getByID(_cur_map_id);
 
-        gLightDB.save();
+      record.writeString(MapDB::InternalName, _directory->text().toStdString());
+
+      record.write(MapDB::AreaType, _instance_type->itemData(_instance_type->currentIndex()).toInt());
+      record.write(MapDB::Flags, _sort_by_size_cat->isChecked() ? 16 : 0 );
+      _map_name->toRecord(record, MapDB::Name);
+
+      record.write(MapDB::AreaTableID, _area_table_id->value());
+      _map_desc_alliance->toRecord(record, MapDB::MapDescriptionAlliance);
+      _map_desc_horde->toRecord(record, MapDB::MapDescriptionHorde);
+      record.write(MapDB::LoadingScreen, _loading_screen->value());
+      record.write(MapDB::minimapIconScale, static_cast<float>(_minimap_icon_scale->value()));
+      record.write(MapDB::corpseMapID, _corpse_map_id->itemData(_corpse_map_id->currentIndex()).toInt());
+      record.write(MapDB::corpseX, static_cast<float>(_corpse_x->value()));
+      record.write(MapDB::corpseY, static_cast<float>(_corpse_y->value()));
+      record.write(MapDB::TimeOfDayOverride, _time_of_day_override->value());
+      record.write(MapDB::ExpansionID, _expansion_id->itemData(_expansion_id->currentIndex()).toInt());
+      record.write(MapDB::RaidOffset, _raid_offset->value());
+      record.write(MapDB::NumberOfPlayers, _max_players->value());
+
+      gMapDB.save();
+
+      emit map_dbc_updated(_cur_map_id);
+
+      _is_new_record = false;
     }
-    catch (LightDB::AlreadyExists)
+    catch (MapDB::AlreadyExists)
     {
-        assert(false);
-        LogError << "Light.dbc entry already exists, failed to add record" << std::endl;
+        QMessageBox::information(this
+            , "Error"
+            , QString("A map with Id %1 already exists").arg(_cur_map_id)
+            , QMessageBox::Ok
+        );
     }
+    catch (MapDB::NotFound)
+    {
+        LogError << "Map.dbc entry " << _cur_map_id << " was not found" << std::endl;
+
+        QMessageBox::information(this
+            , "Error"
+            , QString("Map.dbc entry %1 was not found").arg(_cur_map_id)
+            , QMessageBox::Ok
+        );
+    }
+    return;
   }
 
-  // Save Map.dbc record
   try
   {
-    DBCFile::Record record = _is_new_record ? gMapDB.addRecord(_cur_map_id) : gMapDB.getByID(_cur_map_id);
+    auto& table = _project->ClientDatabase->LoadTable("Map", readFileAsIMemStream);
+    auto defs = table.GetRecordDefinition();
+    auto rows = table.DumpRows();
 
-    record.writeString(MapDB::InternalName, _directory->text().toStdString());
+    BlizzardDatabaseLib::Structures::BlizzardDatabaseRow* target = nullptr;
+    for (auto& row : rows)
+    {
+      if (row.RecordId == _cur_map_id)
+      {
+        target = &row;
+        break;
+      }
+    }
 
-    record.write(MapDB::AreaType, _instance_type->itemData(_instance_type->currentIndex()).toInt());
-    record.write(MapDB::Flags, _sort_by_size_cat->isChecked() ? 16 : 0 );
-    _map_name->toRecord(record, MapDB::Name);
+    BlizzardDatabaseLib::Structures::BlizzardDatabaseRow new_row;
+    if (!target)
+    {
+      new_row = make_default_map_row(defs, _cur_map_id);
+      rows.push_back(std::move(new_row));
+      target = &rows.back();
+    }
 
-    record.write(MapDB::AreaTableID, _area_table_id->value());
-    _map_desc_alliance->toRecord(record, MapDB::MapDescriptionAlliance);
-    _map_desc_horde->toRecord(record, MapDB::MapDescriptionHorde);
-    record.write(MapDB::LoadingScreen, _loading_screen->value());
-    record.write(MapDB::minimapIconScale, static_cast<float>(_minimap_icon_scale->value()));
-    record.write(MapDB::corpseMapID, _corpse_map_id->itemData(_corpse_map_id->currentIndex()).toInt());
-    record.write(MapDB::corpseX, static_cast<float>(_corpse_x->value()));
-    record.write(MapDB::corpseY, static_cast<float>(_corpse_y->value()));
-    record.write(MapDB::TimeOfDayOverride, _time_of_day_override->value());
-    record.write(MapDB::ExpansionID, _expansion_id->itemData(_expansion_id->currentIndex()).toInt());
-    record.write(MapDB::RaidOffset, _raid_offset->value());
-    record.write(MapDB::NumberOfPlayers, _max_players->value());
+    set_row_value(*target, "Directory", _directory->text().toStdString());
+    _map_name->toRow(*target, "MapName_lang");
+    _map_desc_horde->toRow(*target, "MapDescription0_lang");
+    _map_desc_alliance->toRow(*target, "MapDescription1_lang");
+    set_row_value(*target, "InstanceType", std::to_string(_instance_type->itemData(_instance_type->currentIndex()).toInt()));
+    set_row_value(*target, "AreaTableID", std::to_string(_area_table_id->value()));
+    set_row_value(*target, "LoadingScreenID", std::to_string(_loading_screen->value()));
+    set_row_value(*target, "MinimapIconScale", std::to_string(_minimap_icon_scale->value()));
+    set_row_value(*target, "CorpseMapID", std::to_string(_corpse_map_id->itemData(_corpse_map_id->currentIndex()).toInt()));
+    set_row_values(*target, "Corpse", {
+      std::to_string(_corpse_x->value()),
+      std::to_string(_corpse_y->value())
+    });
+    set_row_value(*target, "TimeOfDayOverride", std::to_string(_time_of_day_override->value()));
+    set_row_value(*target, "ExpansionID", std::to_string(_expansion_id->itemData(_expansion_id->currentIndex()).toInt()));
+    if (row_has_column(*target, "RaidOffset"))
+      set_row_value(*target, "RaidOffset", std::to_string(_raid_offset->value()));
+    set_row_value(*target, "MaxPlayers", std::to_string(_max_players->value()));
 
-    gMapDB.save();
+    if (row_has_column(*target, "Flags"))
+    {
+      auto& flags = target->Columns["Flags"];
+      std::string const flag0 = _sort_by_size_cat->isChecked() ? "16" : "0";
+      if (flags.Values.size() >= 3)
+      {
+        flags.Values[0] = flag0;
+        flags.Value = flag0;
+      }
+      else if (!flags.Values.empty())
+      {
+        flags.Values[0] = flag0;
+        flags.Value = flag0;
+      }
+      else
+      {
+        flags.Value = flag0;
+      }
+    }
 
-    // reloads map list, and selects the new map
+    if (!save_map_db2(_project, rows))
+    {
+      QMessageBox::information(this, "Error", "Failed to write project Map.db2 overlay.", QMessageBox::Ok);
+      return;
+    }
+
     emit map_dbc_updated(_cur_map_id);
-
     _is_new_record = false;
   }
-  catch (MapDB::AlreadyExists)
+  catch (std::exception const& e)
   {
-      QMessageBox::information(this
-          , "Error"
-          , QString("A map with Id %1 already exists").arg(_cur_map_id)
-          , QMessageBox::Ok
-      );
-  }
-  catch (MapDB::NotFound)
-  {
-      LogError << "Map.dbc entry " << _cur_map_id << " was not found" << std::endl;
-
-      QMessageBox::information(this
-          , "Error"
-          , QString("Map.dbc entry %1 was not found").arg(_cur_map_id)
-          , QMessageBox::Ok
-      );
+    LogError << "MapCreationWizard: failed to save Map.db2: " << e.what() << std::endl;
+    QMessageBox::information(this
+        , "Error"
+        , QString("Failed to save Map.db2: %1").arg(e.what())
+        , QMessageBox::Ok
+    );
   }
 }
 
@@ -982,27 +1291,48 @@ MapCreationWizard::~MapCreationWizard()
 void MapCreationWizard::addNewMap()
 {
   _is_new_record = true;
-  _cur_map_id = gMapDB.getEmptyRecordID();
+
+  std::string const base_name = "New_Map";
+  std::string internal_map_name = base_name;
+
+  if (is_wotlk_project())
+  {
+    _cur_map_id = gMapDB.getEmptyRecordID();
+    int id = gMapDB.findMapName(internal_map_name);
+    int suffix = 1;
+    while (id >= 0) {
+        internal_map_name = base_name + std::to_string(suffix);
+        id = gMapDB.findMapName(internal_map_name);
+        suffix++;
+    }
+  }
+  else
+  {
+    _cur_map_id = 1;
+    try
+    {
+      auto& table = _project->ClientDatabase->LoadTable("Map", readFileAsIMemStream);
+      auto rows = table.DumpRows();
+      _cur_map_id = next_unused_map_id(rows);
+      int suffix = 1;
+      while (find_map_directory(rows, internal_map_name) >= 0)
+      {
+        internal_map_name = base_name + std::to_string(suffix);
+        ++suffix;
+      }
+      _project->ClientDatabase->UnloadTable("Map");
+    }
+    catch (std::exception const& e)
+    {
+      LogError << "MapCreationWizard: failed to allocate Map id: " << e.what() << std::endl;
+    }
+  }
 
   if (_world)
   {
-    // delete _world;
     _world.reset();
   }
 
-  // default to a new internal map name that isn't already used, or default world will load existing files
-  std::string const base_name = "New_Map";
-  std::string internal_map_name = base_name;
-  int id = gMapDB.findMapName(internal_map_name);
-
-  int suffix = 1;
-  while (id >= 0) {
-      internal_map_name = base_name + std::to_string(suffix);  // Append the current suffix to the base name
-      id = gMapDB.findMapName(internal_map_name);  // Check if the name exists
-      suffix++;
-  }
-
-  // _world = new World(internal_map_name, _cur_map_id, Noggit::NoggitRenderContext::MAP_VIEW, true);
   _world = std::make_unique<World>(internal_map_name, _cur_map_id, Noggit::NoggitRenderContext::MAP_VIEW, true);
 
   // hack to reset the minimap if there is an existing WDL with the same path(happens when removing a map from map.dbc but not the files
@@ -1014,7 +1344,7 @@ void MapCreationWizard::addNewMap()
   _directory->setEnabled(true);
 
   _is_big_alpha->setChecked(true);
-  _is_big_alpha->setEnabled(true);
+  _is_big_alpha->setEnabled(is_wotlk_project());
 
   _sort_by_size_cat->setChecked(true);
 
@@ -1035,7 +1365,7 @@ void MapCreationWizard::addNewMap()
   _corpse_x->setValue(0.0f);
   _corpse_y->setValue(0.0f);
   _time_of_day_override->setValue(-1);
-  _expansion_id->setCurrentIndex(0);
+  _expansion_id->setCurrentIndex(is_wotlk_project() ? 0 : 8);
   _raid_offset->setValue(0);
   _max_players->setValue(0);
 }
@@ -1062,8 +1392,27 @@ void MapCreationWizard::removeMap()
 
   if (!_is_new_record && _cur_map_id >= 0)
   {
-    gMapDB.removeRecord(_cur_map_id);
-    gMapDB.save();
+    if (is_wotlk_project())
+    {
+      gMapDB.removeRecord(_cur_map_id);
+      gMapDB.save();
+    }
+    else
+    {
+      try
+      {
+        auto& table = _project->ClientDatabase->LoadTable("Map", readFileAsIMemStream);
+        auto rows = table.DumpRows();
+        rows.erase(std::remove_if(rows.begin(), rows.end()
+                                 , [this](auto const& row) { return row.RecordId == _cur_map_id; })
+                  , rows.end());
+        save_map_db2(_project, rows);
+      }
+      catch (std::exception const& e)
+      {
+        LogError << "MapCreationWizard: failed to remove Map.db2 row: " << e.what() << std::endl;
+      }
+    }
   }
 
   emit map_dbc_updated();
@@ -1222,6 +1571,22 @@ void LocaleDBCEntry::toRecord(DBCFile::Record &record, size_t field)
   }
 
   record.write(field + 16, _flags->value());
+}
+
+void LocaleDBCEntry::toRow(BlizzardDatabaseLib::Structures::BlizzardDatabaseRow& record, std::string const& columnName)
+{
+  int locale_id = 0;
+  if (auto* client = Noggit::Application::NoggitApplication::instance()->clientData())
+    locale_id = client->getLocaleId();
+
+  auto& col = record.Columns[columnName];
+  col.Value = getValue(locale_id);
+  if (!col.Values.empty())
+  {
+    if (static_cast<int>(col.Values.size()) <= locale_id)
+      col.Values.resize(static_cast<std::size_t>(locale_id) + 1);
+    col.Values[static_cast<std::size_t>(locale_id)] = col.Value;
+  }
 }
 
 void LocaleDBCEntry::setDefaultLocValue(const std::string& text)

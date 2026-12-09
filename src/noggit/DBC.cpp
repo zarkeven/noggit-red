@@ -2,10 +2,18 @@
 
 #include <noggit/DBC.h>
 #include <noggit/Log.h>
+#include <noggit/MapHeaders.h>
 #include <noggit/Misc.h>
+#include <noggit/application/Utils.hpp>
+#include <noggit/project/CurrentProject.hpp>
 #include <blizzard-archive-library/include/ClientData.hpp>
-#include <string>
+#include <blizzard-database-library/include/BlizzardDatabase.h>
+#include <blizzard-database-library/include/BlizzardDatabaseTable.h>
 #include <Exception.hpp>
+
+#include <cctype>
+#include <string>
+#include <unordered_map>
 
 AreaDB gAreaDB;
 AreaTriggerDB gAreaTriggerDB;
@@ -20,6 +28,7 @@ GroundEffectDoodadDB gGroundEffectDoodadDB;
 GroundEffectTextureDB gGroundEffectTextureDB;
 TerrainTypeDB gTerrainTypeDB;
 LiquidTypeDB gLiquidTypeDB;
+LiquidMaterialDB gLiquidMaterialDB;
 SoundProviderPreferencesDB gSoundProviderPreferencesDB;
 SoundAmbienceDB gSoundAmbienceDB;
 ZoneMusicDB gZoneMusicDB;
@@ -47,6 +56,7 @@ void OpenDBs(std::shared_ptr<BlizzardArchive::ClientData> clientData)
     gGroundEffectTextureDB.open(clientData);
     gTerrainTypeDB.open(clientData);
     gLiquidTypeDB.open(clientData);
+    gLiquidMaterialDB.open(clientData);
     gSoundProviderPreferencesDB.open(clientData);
     gSoundAmbienceDB.open(clientData);
     gZoneMusicDB.open(clientData);
@@ -228,19 +238,110 @@ const char * getGroundEffectDoodad(unsigned int effectID, int DoodadNum)
   }
 }
 
+namespace
+{
+  int sound_bank_from_modern_liquid_row(BlizzardDatabaseLib::Structures::BlizzardDatabaseRow const& row)
+  {
+    auto sbit = row.Columns.find("SoundBank");
+    if (sbit != row.Columns.end() && !sbit->second.Value.empty())
+    {
+      try
+      {
+        int const bank = std::stoi(sbit->second.Value);
+        if (bank >= 0 && bank <= 3)
+          return bank;
+      }
+      catch (...)
+      {
+      }
+    }
+
+    std::string name;
+    auto nit = row.Columns.find("Name");
+    if (nit != row.Columns.end())
+    {
+      name = nit->second.Value;
+      for (auto& ch : name)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+
+    if (name.find("ocean") != std::string::npos)
+      return liquid_basic_types_ocean;
+    if (name.find("magma") != std::string::npos || name.find("lava") != std::string::npos
+        || name.find("feldeep") != std::string::npos || name.find("felshallow") != std::string::npos)
+      return liquid_basic_types_magma;
+    if (name.find("slime") != std::string::npos || name.find("ooze") != std::string::npos
+        || name.find("plague") != std::string::npos)
+      return liquid_basic_types_slime;
+    return liquid_basic_types_water;
+  }
+
+  unsigned liquid_id_from_modern_liquid_row(BlizzardDatabaseLib::Structures::BlizzardDatabaseRow const& row)
+  {
+    if (row.RecordId > 0)
+      return static_cast<unsigned>(row.RecordId);
+    auto it = row.Columns.find("ID");
+    if (it != row.Columns.end() && !it->second.Value.empty())
+    {
+      try { return static_cast<unsigned>(std::stoul(it->second.Value)); }
+      catch (...) {}
+    }
+    return 0;
+  }
+
+  int sound_bank_from_modern_db2(int liquid_id)
+  {
+    static std::unordered_map<int, int> cache;
+    static bool loaded = false;
+    if (!loaded)
+    {
+      loaded = true;
+      try
+      {
+        auto* project = Noggit::Project::CurrentProject::get();
+        if (project && project->ClientDatabase)
+        {
+          auto& table = const_cast<BlizzardDatabaseLib::BlizzardDatabaseTable&>(
+            project->ClientDatabase->LoadTable("LiquidType", readFileAsIMemStream));
+          auto iterator = table.Records();
+          while (iterator.HasRecords())
+          {
+            auto const& row = iterator.Next();
+            unsigned const id = liquid_id_from_modern_liquid_row(row);
+            if (id)
+              cache[static_cast<int>(id)] = sound_bank_from_modern_liquid_row(row);
+          }
+          project->ClientDatabase->UnloadTable("LiquidType");
+        }
+      }
+      catch (...)
+      {
+      }
+    }
+
+    if (auto it = cache.find(liquid_id); it != cache.end())
+      return it->second;
+    return liquid_basic_types_water;
+  }
+}
+
 int LiquidTypeDB::getLiquidType(int pID)
 {
-  int type = 0;
-  try
+  if (gLiquidTypeDB.getRecordCount() > 0)
   {
-    LiquidTypeDB::Record rec = gLiquidTypeDB.getByID(pID);
-    type = rec.getUInt(LiquidTypeDB::Type);
+    try
+    {
+      LiquidTypeDB::Record rec = gLiquidTypeDB.getByID(pID);
+      return static_cast<int>(rec.getUInt(LiquidTypeDB::Type));
+    }
+    catch (LiquidTypeDB::NotFound)
+    {
+      return liquid_basic_types_water;
+    }
   }
-  catch (LiquidTypeDB::NotFound)
-  {
-    type = 0;
-  }
-  return type;
+
+  // Shadowlands: LiquidType.dbc is never opened. SoundBank lives on LiquidType.db2.
+  return sound_bank_from_modern_db2(pID);
 }
 
 std::string  LiquidTypeDB::getLiquidName(int pID)

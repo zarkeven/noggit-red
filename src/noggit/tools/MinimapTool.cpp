@@ -5,6 +5,7 @@
 #include <noggit/ActionManager.hpp>
 #include <noggit/application/NoggitApplication.hpp>
 #include <noggit/Input.hpp>
+#include <noggit/Log.h>
 #include <noggit/MapView.h>
 #include <noggit/project/CurrentProject.hpp>
 #include <noggit/ui/minimap_widget.hpp>
@@ -13,10 +14,13 @@
 #include <noggit/ui/windows/noggitWindow/NoggitWindow.hpp>
 #include <noggit/World.h>
 
+#include <opengl/context.hpp>
+
 #include <QDir>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QStatusBar>
+#include <QTimer>
 
 namespace Noggit
 {
@@ -27,6 +31,16 @@ namespace Noggit
 
     MinimapTool::~MinimapTool()
     {
+        if (_auto_progress)
+        {
+            _auto_progress->deleteLater();
+            _auto_progress = nullptr;
+        }
+        if (_auto_cancel)
+        {
+            _auto_cancel->deleteLater();
+            _auto_cancel = nullptr;
+        }
         delete _minimapTool;
     }
 
@@ -122,14 +136,18 @@ namespace Noggit
 
             mv->mainWindow()->statusBar()->addPermanentWidget(cancel_btn);
 
-            QObject::connect(mv, &MapView::updateProgress,
-                [=](int value)
+            // The bar is the connection's context object, so Qt drops the connection when the bar is
+            // deleted (finish or cancel). Without it the connection outlived the bar, and the next
+            // updateProgress (e.g. from minimap auto-generation) called setValue on freed memory.
+            QProgressBar* const bar = progress;
+            QObject::connect(mv, &MapView::updateProgress, bar,
+                [bar](int value)
                 {
                     // This weirdness is required due to a bug on Linux when QT repaint crashes due to too many events
                     // being passed through. TODO: this potentially only masks the issue, which may reappear on faster
                     // hardware.
-                    if (progress->value() != value)
-                        progress->setValue(value);
+                    if (bar->value() != value)
+                        bar->setValue(value);
                 });
 
             // setup combined image if necessary
@@ -154,6 +172,7 @@ namespace Noggit
                     OpenGL::context::scoped_setter const _(::gl, mv->context());
                     mv->makeCurrent();
                     mmap_render_success = world->renderer()->saveMinimap(tile, settings, _mmap_combined_image);
+                    mv->restoreAfterOffscreenRender();
 
                     _mmap_render_index++;
                     emit mv->updateProgress(_mmap_render_index);
@@ -175,6 +194,7 @@ namespace Noggit
             if (world->mapIndex.hasTile(tile))
             {
                 mmap_render_success = world->renderer()->saveMinimap(tile, settings, _mmap_combined_image);
+                mv->restoreAfterOffscreenRender();
             }
 
             if (mmap_render_success)
@@ -322,5 +342,165 @@ namespace Noggit
     {
         // Save minimap creator model filters
         _minimapTool->saveFiltersToJSON();
+    }
+
+    void MinimapTool::queueAutoGenerate(std::vector<TileIndex> tiles)
+    {
+        if (saving_minimap || tiles.empty() || !_minimapTool)
+        {
+            return;
+        }
+
+        _auto_tiles = std::move(tiles);
+        _auto_index = 0;
+        _auto_generate = true;
+        saving_minimap = true;
+        _auto_settings = *_minimapTool->getMinimapRenderSettings();
+        _auto_settings.export_mode = MinimapGenMode::MAP;
+        _auto_settings.combined_minimap = false;
+        _auto_settings.draw_only_normals = false;
+        _auto_settings.point_normals_up = false;
+
+        Log << "Generating minimap for " << _auto_tiles.size() << " tile(s) after save." << std::endl;
+    }
+
+    bool MinimapTool::processAutoGenerate()
+    {
+        if (!_auto_generate)
+        {
+            return true;
+        }
+
+        auto mv = mapView();
+        World* world = mv ? mv->getWorld() : nullptr;
+        if (!world)
+        {
+            _auto_generate = false;
+            saving_minimap = false;
+            _auto_tiles.clear();
+            return true;
+        }
+
+        if (!_auto_progress)
+        {
+            _auto_progress = new QProgressBar(nullptr);
+            _auto_progress->setMinimum(0);
+            _auto_progress->setMaximum(static_cast<int>(_auto_tiles.size()));
+            mv->mainWindow()->statusBar()->addPermanentWidget(_auto_progress);
+
+            _auto_cancel = new QPushButton(nullptr);
+            _auto_cancel->setText("Cancel");
+            QObject::connect(_auto_cancel, &QPushButton::clicked, [this]
+            {
+                auto mv = mapView();
+                World* world = mv ? mv->getWorld() : nullptr;
+                if (world)
+                {
+                    world->mapIndex.saveMinimapMD5translate();
+                }
+
+                saving_minimap = false;
+                _auto_generate = false;
+                _auto_tiles.clear();
+                _auto_index = 0;
+
+                if (_auto_progress)
+                {
+                    _auto_progress->deleteLater();
+                    _auto_progress = nullptr;
+                }
+                if (_auto_cancel)
+                {
+                    _auto_cancel->deleteLater();
+                    _auto_cancel = nullptr;
+                }
+
+                if (mv && mv->mainWindow())
+                {
+                    mv->mainWindow()->statusBar()->showMessage(QStringLiteral("Minimap generation cancelled"), 2000);
+                }
+            });
+            mv->mainWindow()->statusBar()->addPermanentWidget(_auto_cancel);
+
+            QObject::connect(mv, &MapView::updateProgress, _auto_progress, [this](int value)
+            {
+                if (_auto_progress && _auto_progress->value() != value)
+                {
+                    _auto_progress->setValue(value);
+                }
+            });
+
+            mv->mainWindow()->statusBar()->showMessage(
+                QStringLiteral("Generating minimap (%1 tiles)…").arg(_auto_tiles.size()), 0);
+        }
+
+        if (_auto_index >= _auto_tiles.size())
+        {
+            finishAutoGenerate(world);
+            mv->restoreAfterOffscreenRender();
+            // Skip world draw this frame: the offscreen FBO / viewport are still settling.
+            return false;
+        }
+
+        TileIndex const tile = _auto_tiles[_auto_index];
+        mv->setCameraDirty();
+        OpenGL::context::scoped_setter const _(::gl, mv->context());
+        mv->makeCurrent();
+
+        std::optional<QImage> combined;
+        bool const ok = world->renderer()->saveMinimap(tile, &_auto_settings, combined);
+        mv->restoreAfterOffscreenRender();
+        if (!ok)
+        {
+            LogError << "Minimap rendered incorrectly for tile: " << tile.x << "_" << tile.z << std::endl;
+        }
+
+        world->horizon.update_minimap_tile(static_cast<int>(tile.z), static_cast<int>(tile.x), true);
+
+        ++_auto_index;
+        emit mv->updateProgress(static_cast<int>(_auto_index));
+        return false;
+    }
+
+    void MinimapTool::finishAutoGenerate(World* world)
+    {
+        auto mv = mapView();
+        if (world)
+        {
+            world->mapIndex.saveMinimapMD5translate();
+        }
+
+        saving_minimap = false;
+        _auto_generate = false;
+        _auto_tiles.clear();
+        _auto_index = 0;
+
+        if (_auto_progress)
+        {
+            _auto_progress->deleteLater();
+            _auto_progress = nullptr;
+        }
+        if (_auto_cancel)
+        {
+            _auto_cancel->deleteLater();
+            _auto_cancel = nullptr;
+        }
+
+        if (mv)
+        {
+            mv->invalidateEnterTileCache();
+            mv->restoreAfterOffscreenRender();
+            if (mv->mainWindow())
+            {
+                mv->mainWindow()->statusBar()->showMessage(QStringLiteral("Minimap updated"), 2000);
+            }
+            QTimer::singleShot(0, mv, [mv]()
+            {
+                if (auto* mm = mv->getMinimapWidget())
+                {
+                    mm->update();
+                }
+            });
+        }
     }
 }

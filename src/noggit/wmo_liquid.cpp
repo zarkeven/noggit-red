@@ -147,17 +147,17 @@ int wmo_liquid::initGeometry(BlizzardArchive::ClientFile* f)
           depths.emplace_back(1.f);
           depths.emplace_back(1.f);
 
-          tex_coords.emplace_back( static_cast<float>(map[p].magma_vertex.s) / 255.f
-                                 , static_cast<float>(map[p].magma_vertex.t) / 255.f
+          tex_coords.emplace_back( static_cast<float>(map[p].magma_vertex.s) * (1.f / 256.f)
+                                 , static_cast<float>(map[p].magma_vertex.t) * (1.f / 256.f)
                                  );
-          tex_coords.emplace_back( static_cast<float>(map[p + 1].magma_vertex.s) / 255.f 
-                                 , static_cast<float>(map[p + 1].magma_vertex.t) / 255.f
+          tex_coords.emplace_back( static_cast<float>(map[p + 1].magma_vertex.s) * (1.f / 256.f)
+                                 , static_cast<float>(map[p + 1].magma_vertex.t) * (1.f / 256.f)
                                  );
-          tex_coords.emplace_back( static_cast<float>(map[p + xtiles + 1 + 1].magma_vertex.s) / 255.f 
-                                 , static_cast<float>(map[p + xtiles + 1 + 1].magma_vertex.t) / 255.f 
+          tex_coords.emplace_back( static_cast<float>(map[p + xtiles + 1 + 1].magma_vertex.s) * (1.f / 256.f)
+                                 , static_cast<float>(map[p + xtiles + 1 + 1].magma_vertex.t) * (1.f / 256.f)
                                  );
-          tex_coords.emplace_back( static_cast<float>(map[p + xtiles + 1].magma_vertex.s) / 255.f
-                                 , static_cast<float>(map[p + xtiles + 1].magma_vertex.t) / 255.f 
+          tex_coords.emplace_back( static_cast<float>(map[p + xtiles + 1].magma_vertex.s) * (1.f / 256.f)
+                                 , static_cast<float>(map[p + xtiles + 1].magma_vertex.t) * (1.f / 256.f)
                                  );
         }
 
