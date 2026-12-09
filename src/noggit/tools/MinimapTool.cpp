@@ -136,14 +136,18 @@ namespace Noggit
 
             mv->mainWindow()->statusBar()->addPermanentWidget(cancel_btn);
 
-            QObject::connect(mv, &MapView::updateProgress,
-                [=](int value)
+            // The bar is the connection's context object, so Qt drops the connection when the bar is
+            // deleted (finish or cancel). Without it the connection outlived the bar, and the next
+            // updateProgress (e.g. from minimap auto-generation) called setValue on freed memory.
+            QProgressBar* const bar = progress;
+            QObject::connect(mv, &MapView::updateProgress, bar,
+                [bar](int value)
                 {
                     // This weirdness is required due to a bug on Linux when QT repaint crashes due to too many events
                     // being passed through. TODO: this potentially only masks the issue, which may reappear on faster
                     // hardware.
-                    if (progress->value() != value)
-                        progress->setValue(value);
+                    if (bar->value() != value)
+                        bar->setValue(value);
                 });
 
             // setup combined image if necessary
