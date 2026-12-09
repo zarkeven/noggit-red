@@ -500,8 +500,11 @@ namespace Noggit::Rendering
             min_y = std::min(min_y, chunk->mVertices[i].y);
             max_y = std::max(max_y, chunk->mVertices[i].y);
           }
-          if (!frustum.intersects(glm::vec3(chunk->xbase, min_y - 2.f, chunk->zbase),
-                                  glm::vec3(chunk->xbase + CHUNKSIZE, max_y + 6.f, chunk->zbase + CHUNKSIZE)))
+          // math::frustum::intersects takes (max, min), like every other caller. Passing
+          // (min, max) turns it into a "fully inside" test, which drops the chunk under the
+          // camera and every chunk crossing a screen edge.
+          if (!frustum.intersects(glm::vec3(chunk->xbase + CHUNKSIZE, max_y + 6.f, chunk->zbase + CHUNKSIZE),
+                                  glm::vec3(chunk->xbase, min_y - 2.f, chunk->zbase)))
             continue;
 
           if (TextureSet* ts = chunk->getTextureSet())
