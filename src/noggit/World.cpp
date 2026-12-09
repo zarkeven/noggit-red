@@ -2777,6 +2777,15 @@ void World::remove_models_if_needed(std::vector<uint32_t> const& uids)
     return;
   }
 
+  // Queued tile updates hold raw instance pointers. An instance whose "add" has not run yet
+  // has no tiles recorded, so the unload below frees it, and the update thread then reads
+  // freed memory (seen when a Live Session resync reloads many tiles while models load).
+  // delete_instance() is safe because its "remove" update waits; do the same here.
+  if (!uids.empty())
+  {
+    wait_for_all_tile_updates();
+  }
+
   for (uint32_t uid : uids)
   {
     // it handles the removal from the selection if necessary
