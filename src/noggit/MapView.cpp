@@ -48,6 +48,8 @@
 #include <noggit/Branding.hpp>
 #include <noggit/BuildInfo.hpp>
 #include <noggit/integrations/DiscordRichPresence.hpp>
+#include <noggit/collab/CollabSession.hpp>
+#include <noggit/collab/LiveSessionUi.hpp>
 #include <noggit/integrations/ClientTileRefresh.hpp>
 #include <noggit/integrations/EpsilonPatchExporter.hpp>
 #include <noggit/integrations/MapLightsJsonInjector.hpp>
@@ -2691,6 +2693,148 @@ void MapView::setupClientMenu()
 
 }
 
+void MapView::setupLiveSessionMenu()
+{
+  _collab = std::make_unique<Noggit::Collab::CollabSession>(this);
+
+  connect(_collab.get(), &Noggit::Collab::CollabSession::notify, this, [this](QString text)
+  {
+    Log << text.toStdString() << std::endl;
+    if (_main_window && _main_window->statusBar())
+      _main_window->statusBar()->showMessage(text, 8000);
+  });
+
+  auto* menu = _main_window->_menuBar->addMenu("Live Session");
+  connect(this, &QObject::destroyed, menu, &QObject::deleteLater);
+
+  auto show_panel = [this]
+  {
+    if (!_collab_panel)
+      _collab_panel = new Noggit::Collab::LiveSessionPanel(_collab.get(), this, this);
+    _collab_panel->show();
+    _collab_panel->raise();
+    _collab_panel->refresh();
+  };
+
+  auto* host_action = menu->addAction("Host session (peer to peer)...");
+  host_action->setToolTip("Start noggit-server on this PC in its own command prompt window, join it with "
+                          "this map, and let others join your address.");
+  connect(host_action, &QAction::triggered, this, [this, show_panel]
+  {
+    auto params = Noggit::Collab::askHostParams(this);
+    if (!params)
+      return;
+    QString error;
+    if (!_collab->hostLocalServer(params->port, params->password, params->display_name, &error))
+    {
+      QMessageBox::warning(this, "Live Session", error);
+      return;
+    }
+    show_panel();
+  });
+
+  auto* join_action = menu->addAction("Join server...");
+  join_action->setToolTip("Connect to a noggit-server to edit this map together with others in real time.");
+  connect(join_action, &QAction::triggered, this, [this, show_panel]
+  {
+    auto params = Noggit::Collab::askJoinParams(this);
+    if (!params)
+      return;
+    if (!_world->mapIndex.unsavedTiles().empty()
+        && QMessageBox::warning(this, "Live Session"
+                               , "You have unsaved changes. When you join, every loaded tile is reloaded "
+                                 "from the session's copy of the map, so your unsaved changes are discarded."
+                                 "\n\nJoin anyway?"
+                               , QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
+      return;
+    _collab->join(params->address, params->port, params->password, params->display_name, params->host_key);
+    show_panel();
+  });
+
+  auto* panel_action = menu->addAction("Show session panel");
+  connect(panel_action, &QAction::triggered, this, show_panel);
+
+  auto* push_action = menu->addAction("Send my unsaved tiles");
+  push_action->setToolTip("Send every unsaved tile you may edit to everyone (for edits without undo entries).");
+  connect(push_action, &QAction::triggered, this, [this] { _collab->pushUnsavedTiles(); });
+
+  menu->addSeparator();
+  auto* leave_action = menu->addAction("Leave server");
+  connect(leave_action, &QAction::triggered, this, [this] { _collab->leave(); });
+
+  connect(menu, &QMenu::aboutToShow, this, [this, host_action, join_action, push_action, leave_action]
+  {
+    bool const active = _collab->isJoined() || _collab->isConnecting();
+    host_action->setEnabled(!active);
+    join_action->setEnabled(!active);
+    push_action->setEnabled(_collab->isJoined());
+    leave_action->setEnabled(active);
+  });
+}
+
+void MapView::drawLiveSessionOverlay()
+{
+  if (!_collab || !_collab->isJoined() || _display_mode != display_mode::in_3D)
+    return;
+
+  auto const& peers = _collab->remotePeers();
+  bool any = false;
+  for (auto const& p : peers)
+    any = any || p.has_presence;
+  if (!any)
+    return;
+
+  ImGui::SetCurrentContext(_imgui_context);
+  QtImGui::newFrame();
+  ImGuiIO& io = ImGui::GetIO();
+  ImDrawList* draw = ImGui::GetForegroundDrawList();
+  glm::vec4 const viewport(0.f, 0.f, io.DisplaySize.x, io.DisplaySize.y);
+
+  auto to_screen = [&](glm::vec3 const& world_pos, ImVec2& out) -> bool
+  {
+    glm::vec4 const clip = _projection * _model_view * glm::vec4(world_pos, 1.f);
+    if (clip.w <= 0.01f)
+      return false;
+    glm::vec3 const s = glm::project(world_pos, _model_view, _projection, viewport);
+    out = ImVec2(s.x, io.DisplaySize.y - s.y);
+    return out.x > -50.f && out.y > -50.f && out.x < io.DisplaySize.x + 50.f && out.y < io.DisplaySize.y + 50.f;
+  };
+
+  for (auto const& p : peers)
+  {
+    if (!p.has_presence)
+      continue;
+    quint32 const c = p.info.color;
+    ImU32 const color = IM_COL32((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff, 255);
+    ImU32 const shadow = IM_COL32(0, 0, 0, 200);
+
+    ImVec2 cursor;
+    glm::vec3 const cursor_pos(p.presence.cursor[0], p.presence.cursor[1], p.presence.cursor[2]);
+    if (to_screen(cursor_pos, cursor))
+    {
+      draw->AddCircle(cursor, 9.f, shadow, 24, 4.f);
+      draw->AddCircle(cursor, 9.f, color, 24, 2.f);
+      draw->AddCircleFilled(cursor, 2.5f, color);
+      std::string const label = p.presence.tool.isEmpty()
+        ? p.info.display_name.toStdString()
+        : (p.info.display_name + " - " + p.presence.tool).toStdString();
+      draw->AddText(ImVec2(cursor.x + 13.f, cursor.y - 7.f), shadow, label.c_str());
+      draw->AddText(ImVec2(cursor.x + 12.f, cursor.y - 8.f), color, label.c_str());
+    }
+
+    ImVec2 camera;
+    glm::vec3 const camera_pos(p.presence.camera[0], p.presence.camera[1], p.presence.camera[2]);
+    if (to_screen(camera_pos, camera))
+    {
+      draw->AddRectFilled(ImVec2(camera.x - 6.f, camera.y - 4.f), ImVec2(camera.x + 6.f, camera.y + 4.f), color, 2.f);
+      draw->AddRect(ImVec2(camera.x - 6.f, camera.y - 4.f), ImVec2(camera.x + 6.f, camera.y + 4.f), shadow, 2.f);
+      draw->AddText(ImVec2(camera.x + 9.f, camera.y - 7.f), color, p.info.display_name.toStdString().c_str());
+    }
+  }
+
+  ImGui::Render();
+}
+
 void MapView::setupWorldGitMenu()
 {
   auto* world_git_menu = _main_window->_menuBar->addMenu("World && Git");
@@ -3290,6 +3434,7 @@ void MapView::createGUI()
   setupHelpMenu();
   setupClientMenu();
   setupWorldGitMenu();
+  setupLiveSessionMenu();
   setupHotkeys();
 
   setupMainToolbar();
@@ -4285,6 +4430,8 @@ void MapView::paintGL()
     _ramp_gizmo_was_over = false;
   }
 
+  drawLiveSessionOverlay();
+
   if (_world->uid_duplicates_found() && !_uid_duplicate_warning_shown)
   {
     _uid_duplicate_warning_shown = true;
@@ -4320,6 +4467,11 @@ void MapView::resizeGL (int width, int height)
 
 MapView::~MapView()
 {
+  // leave the Live Session while the World is still alive
+  if (_collab_panel)
+    _collab_panel->deleteLater();
+  _collab.reset();
+
   Noggit::Integrations::DiscordRichPresence::instance().shutdown();
 
   makeCurrent();
@@ -6385,6 +6537,10 @@ void MapView::save(save_mode mode)
     }
     // write wdl, we update wdl data prior in the mapIndex saving fucntions above
     _world->horizon.save_wdl(_world.get());
+
+    // Live Session: send the files this save wrote so every peer's disk matches
+    if (_collab)
+      _collab->onLocalSaveFinished();
 
     Noggit::Integrations::MapCheckoutManager::instance().showBlockedSaveDialog(this);
 

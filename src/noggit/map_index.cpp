@@ -4,6 +4,7 @@
 #include <noggit/AsyncLoader.h>
 #include <noggit/MapChunk.h>
 #include <noggit/MapTile.h>
+#include <noggit/MapHeaders.h>
 #include <noggit/Misc.h>
 #include <noggit/World.h>
 #include <noggit/ActionManager.hpp>
@@ -23,6 +24,7 @@
 #include <noggit/uid_storage.hpp>
 #include <noggit/application/NoggitApplication.hpp>
 #include <noggit/adt/AdtCommon.hpp>
+#include <noggit/adt/AdtTileReader.hpp>
 #include <ClientFile.hpp>
 #include <ClientData.hpp>
 #include <Exception.hpp>
@@ -857,6 +859,13 @@ MapIndex::MapIndex (const std::string &pBasename, int map_id, World* world,
     }
   }
 
+  // A WDT Noggit saved into the project has no MAID (custom maps load ADTs by path, see save()),
+  // which also loses every tile's minimap texture FileDataID (wowlib MapFileDataIDs::minimap_texture).
+  // The map list and minimap would then show only tiles whose minimaps were regenerated into the
+  // project - the edited ones (and Live Session hands that WDT to everyone who joins). Take the
+  // minimap FileDataIDs from the client's own WDT instead; ADT loading is unaffected.
+  restoreClientMinimapFileDataIds(filename.str());
+
   if (!theFile.isEof() && mHasAGlobalWMO)
   {
     //! \note We actually don't load WMO only worlds, so we just stop reading here, k?
@@ -1571,79 +1580,70 @@ void MapIndex::set_sort_models_by_size_class(bool state)
 }
 
 
+namespace
+{
+  //! Highest MDDF / MODF uniqueID in one ADT buffer. Walks the chunks with bounds checks instead
+  //! of trusting MHDR offsets: Cata+ split roots have no MDDF/MODF (they are in _obj0), so the
+  //! old offset-based read jumped to offset 0 and read a garbage size far past the buffer.
+  uint32_t highestUidInAdtBuffer(char const* data, std::size_t size)
+  {
+    uint32_t high = 0;
+    std::size_t pos = 0;
+    while (pos + 8 <= size)
+    {
+      uint32_t fourcc = 0;
+      uint32_t chunk_size = 0;
+      std::memcpy(&fourcc, data + pos, 4);
+      std::memcpy(&chunk_size, data + pos + 4, 4);
+      std::size_t const body = pos + 8;
+      if (chunk_size > size - body)
+        break; // truncated / not a chunk stream
+      auto scan = [&](std::size_t entry_size, std::size_t uid_offset)
+      {
+        for (std::size_t off = 0; off + entry_size <= chunk_size; off += entry_size)
+        {
+          uint32_t uid = 0;
+          std::memcpy(&uid, data + body + off + uid_offset, 4);
+          high = std::max(high, uid);
+        }
+      };
+      if (fourcc == 'MDDF')
+        scan(sizeof(ENTRY_MDDF), offsetof(ENTRY_MDDF, uniqueID));
+      else if (fourcc == 'MODF')
+        scan(sizeof(ENTRY_MODF), offsetof(ENTRY_MODF, uniqueID));
+      pos = body + chunk_size;
+    }
+    return high;
+  }
+}
+
 uint32_t MapIndex::getHighestGUIDFromFile(const std::string& pFilename) const
 {
-	uint32_t highGUID = 0;
+  auto* client_data = Noggit::Application::NoggitApplication::instance()->clientData();
+  uint32_t high = 0;
+  try
+  {
+    BlizzardArchive::ClientFile root(pFilename, client_data);
+    if (root.getSize() > 0)
+      high = highestUidInAdtBuffer(root.getBuffer(), root.getSize());
+    root.close();
+  }
+  catch (BlizzardArchive::Exceptions::FileReadFailedError const& e)
+  {
+    // WDT lists the tile, but this dump does not have the ADT in local CASC data.
+    LogError << "UID scan skipped missing ADT \"" << pFilename << "\": " << e.what() << std::endl;
+  }
 
-    try
-    {
-    BlizzardArchive::ClientFile theFile(pFilename, Noggit::Application::NoggitApplication::instance()->clientData());
-    if (theFile.isEof())
-    {
-      return highGUID;
-    }
-
-    uint32_t fourcc;
-    uint32_t size;
-
-    MHDR Header;
-
-    // - MVER ----------------------------------------------
-
-    uint32_t version;
-
-    theFile.read(&fourcc, 4);
-    theFile.seekRelative(4);
-    theFile.read(&version, 4);
-
-    assert(fourcc == 'MVER' && version == 18);
-
-    // - MHDR ----------------------------------------------
-
-    theFile.read(&fourcc, 4);
-    theFile.seekRelative(4);
-
-    assert(fourcc == 'MHDR');
-
-    theFile.read(&Header, sizeof(MHDR));
-
-    // - MDDF ----------------------------------------------
-
-    theFile.seek(Header.mddf + 0x14);
-    theFile.read(&fourcc, 4);
-    theFile.read(&size, 4);
-
-    assert(fourcc == 'MDDF');
-
-    ENTRY_MDDF const* mddf_ptr = reinterpret_cast<ENTRY_MDDF const*>(theFile.getPointer());
-    for (unsigned int i = 0; i < size / sizeof(ENTRY_MDDF); ++i)
-    {
-        highGUID = std::max(highGUID, mddf_ptr[i].uniqueID);
-    }
-
-    // - MODF ----------------------------------------------
-
-    theFile.seek(Header.modf + 0x14);
-    theFile.read(&fourcc, 4);
-    theFile.read(&size, 4);
-
-    assert(fourcc == 'MODF');
-
-    ENTRY_MODF const* modf_ptr = reinterpret_cast<ENTRY_MODF const*>(theFile.getPointer());
-    for (unsigned int i = 0; i < size / sizeof(ENTRY_MODF); ++i)
-    {
-        highGUID = std::max(highGUID, modf_ptr[i].uniqueID);
-    }
-    theFile.close();
-
-    return highGUID;
-    }
-    catch (BlizzardArchive::Exceptions::FileReadFailedError const& e)
-    {
-      // WDT lists the tile, but this dump does not have the ADT in local CASC data.
-      LogError << "UID scan skipped missing ADT \"" << pFilename << "\": " << e.what() << std::endl;
-      return 0;
-    }
+  // Split-ADT clients (Cata+): object placements live in _obj0.adt.
+  if (client_data && client_data->version() != BlizzardArchive::ClientVersion::WOTLK
+      && pFilename.size() > 4 && pFilename.ends_with(".adt"))
+  {
+    std::vector<char> obj0;
+    std::string const obj0_path = pFilename.substr(0, pFilename.size() - 4) + "_obj0.adt";
+    if (noggit::adt::read_archive_file(client_data, BlizzardArchive::Listfile::FileKey(obj0_path), obj0))
+      high = std::max(high, highestUidInAdtBuffer(obj0.data(), obj0.size()));
+  }
+  return high;
 }
 
 // reloadable settings
@@ -1659,6 +1659,28 @@ void MapIndex::setUnloadDistance(int value)
     _unload_dist = value;
 }
 
+void MapIndex::addSessionUidBlock(uint32_t first, uint32_t count)
+{
+  std::unique_lock<std::mutex> lock (_mutex);
+  _session_uids_active = true;
+  _session_uid_low_reported = false;
+  _session_uid_blocks.emplace_back(first, count);
+}
+
+void MapIndex::endSessionUids()
+{
+  std::unique_lock<std::mutex> lock (_mutex);
+  _session_uids_active = false;
+  _session_uid_low_reported = false;
+  _session_uid_blocks.clear();
+}
+
+void MapIndex::setSessionUidLowCallback(std::function<void()> on_low)
+{
+  std::unique_lock<std::mutex> lock (_mutex);
+  _session_uid_low_cb = std::move(on_low);
+}
+
 void MapIndex::setUnloadInterval(int value)
 {
   _unload_interval = value;
@@ -1666,6 +1688,43 @@ void MapIndex::setUnloadInterval(int value)
 
 uint32_t MapIndex::newGUID()
 {
+  std::function<void()> report_low;
+  uint32_t session_uid = 0;
+  {
+    std::unique_lock<std::mutex> lock (_mutex);
+    if (_session_uids_active)
+    {
+      while (!_session_uid_blocks.empty() && _session_uid_blocks.front().second == 0)
+        _session_uid_blocks.pop_front();
+
+      if (!_session_uid_blocks.empty())
+      {
+        auto& block = _session_uid_blocks.front();
+        session_uid = block.first++;
+        --block.second;
+        highestGUID = std::max(highestGUID, session_uid);
+
+        uint32_t remaining = 0;
+        for (auto const& b : _session_uid_blocks)
+          remaining += b.second;
+        if (remaining < 10000 && !_session_uid_low_reported)
+        {
+          _session_uid_low_reported = true;
+          report_low = _session_uid_low_cb;
+        }
+      }
+      else
+      {
+        LogError << "Live Session: UID block exhausted before the next grant arrived; "
+                    "falling back to local uids (may collide with other editors)." << std::endl;
+      }
+    }
+  }
+  if (report_low)
+    report_low();
+  if (session_uid)
+    return session_uid;
+
   std::unique_lock<std::mutex> lock (_mutex);
 
 #ifdef USE_MYSQL_UID_STORAGE
@@ -2378,6 +2437,59 @@ MapTileEntry::~MapTileEntry()
 {
 }
 
+void MapIndex::restoreClientMinimapFileDataIds(std::string const& wdt_path)
+{
+  for (int z = 0; z < 64; ++z)
+    for (int x = 0; x < 64; ++x)
+      if (mTiles[z][x].minimap_texture_fdid)
+        return; // the loaded WDT has its own MAID
+
+  auto* app = Noggit::Application::NoggitApplication::instance();
+  if (!app || !app->hasClientData())
+    return;
+  auto* client = app->clientData();
+
+  BlizzardArchive::Listfile::FileKey key(wdt_path, const_cast<BlizzardArchive::Listfile::Listfile*>(client->listfile()));
+  std::vector<char> data;
+  // readFile serves the client archives (CASC/MPQ) only, never the project override.
+  if (!client->existsInClient(key) || !client->readFile(key, data))
+    return;
+
+  // Walk the chunks to MAID (wowlib wdt root: 64 x 64 MapFileDataIDs, y outer / x inner, 32 bytes each).
+  std::size_t pos = 0;
+  while (pos + 8 <= data.size())
+  {
+    std::uint32_t fourcc = 0, size = 0;
+    std::memcpy(&fourcc, data.data() + pos, 4);
+    std::memcpy(&size, data.data() + pos + 4, 4);
+    pos += 8;
+    if (size > data.size() - pos)
+      return;
+    if (fourcc == 'MAID')
+    {
+      int restored = 0;
+      for (int z = 0; z < 64; ++z)
+      {
+        for (int x = 0; x < 64; ++x)
+        {
+          std::size_t const offset = pos + static_cast<std::size_t>(z * 64 + x) * 32 + 28;
+          if (offset + 4 > pos + size)
+            break;
+          std::uint32_t fdid = 0;
+          std::memcpy(&fdid, data.data() + offset, 4);
+          mTiles[z][x].minimap_texture_fdid = fdid;
+          restored += fdid ? 1 : 0;
+        }
+      }
+      if (restored)
+        Log << "WDT has no MAID; using " << restored << " minimap FileDataIDs from the client's "
+            << wdt_path << std::endl;
+      return;
+    }
+    pos += size;
+  }
+}
+
 std::optional<BlizzardArchive::Listfile::FileKey>
 MapIndex::minimapTileKey(TileIndex const& tile) const
 {
@@ -2465,6 +2577,17 @@ MapIndex::minimapTileKey(TileIndex const& tile) const
   {
     std::string const path = "textures/minimap/" + basename + "_"
       + std::to_string(tile.x) + "_" + std::to_string(tile.z) + ".blp";
+    if (auto key = make_if_exists(BlizzardArchive::Listfile::FileKey(path, listfile)))
+    {
+      return key;
+    }
+  }
+
+  // Retail (8.x+) minimaps: world/minimaps/<map>/mapXX_YY.blp, resolved to a FileDataID through
+  // the listfile. Covers tiles without a MAID entry (e.g. a project WDT saved without MAID).
+  {
+    auto pad2 = [](std::size_t v) { return (v < 10 ? std::string("0") : std::string()) + std::to_string(v); };
+    std::string const path = "world/minimaps/" + basename + "/map" + pad2(tile.x) + "_" + pad2(tile.z) + ".blp";
     if (auto key = make_if_exists(BlizzardArchive::Listfile::FileKey(path, listfile)))
     {
       return key;

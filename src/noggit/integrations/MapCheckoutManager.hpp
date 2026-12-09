@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <noggit/TileIndex.hpp>
 #include <noggit/integrations/GitCommandRunner.hpp>
 
@@ -67,6 +69,21 @@ namespace Noggit::Integrations
 
     void startAutoSync(int interval_ms = 60000);
     void stopAutoSync();
+    //! Pull the checkout manifest now (Live Session: a peer just checked tiles out or in).
+    void requestSyncNow() { kickAutoSync(); }
+
+    // --- Live Session checkouts (no Git) --------------------------------------------------
+    // While attached, checkouts come from the session server (checkouts.json on the server),
+    // check-out / check-in requests go to it, and "you" are your session name. Git sync and
+    // commits are off; the Map Checkout window, save blocking and overlays work unchanged.
+    using SessionCheckoutRequest = std::function<void(std::vector<TileIndex> const& tiles, bool check_out)>;
+    void attachLiveSession(QString const& user_name, SessionCheckoutRequest request);
+    void detachLiveSession();
+    //! The server's list for the active map (replaces the current entries).
+    void setLiveSessionCheckouts(std::vector<MapCheckoutEntry> entries);
+    bool usesLiveSession() const { return _session_attached; }
+    //! Who "you" are for ownership checks: the session name, else the GitHub username.
+    std::string currentUser() const;
 
     MapCheckoutOperationResult refresh();
     MapCheckoutOperationResult checkoutTiles(std::vector<TileIndex> const& tiles);
@@ -132,5 +149,10 @@ namespace Noggit::Integrations
     bool _has_pending_push = false;
     QTimer* _auto_sync_timer = nullptr;
     bool _auto_sync_in_progress = false;
+
+    bool isCurrentUser(std::string const& owner) const;
+    bool _session_attached = false;
+    QString _session_user;
+    SessionCheckoutRequest _session_request;
   };
 }

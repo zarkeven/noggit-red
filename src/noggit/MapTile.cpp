@@ -429,7 +429,8 @@ void MapTile::finishLoading()
   if (_load_models)
   {
     auto read_string_block = [&](std::uint32_t mh_ofs, std::uint32_t expect_fourcc
-                                 , char const* label, std::vector<std::string>& out)
+                                 , char const* label, std::uint32_t id_mh_ofs
+                                 , std::uint32_t expect_id_fourcc, std::vector<std::string>& out)
     {
       if (mh_ofs == 0)
         return;
@@ -451,22 +452,70 @@ void MapTile::finishLoading()
       if (lEnd > buf_end)
         lEnd = buf_end;
 
-      while (lCurPos < lEnd && *lCurPos)
+      // Remember each string's byte offset: placements index MMID/MWID, whose
+      // entries are byte offsets into this block (wowlib model_name_offsets /
+      // wmo_name_offsets), not ordinals. Empty strings (padding) are skipped.
+      std::map<std::uint32_t, std::string> by_offset;
+      char const* const lBegin = lCurPos;
+      while (lCurPos < lEnd)
       {
         char const* next = lCurPos;
         while (next < lEnd && *next)
           ++next;
-        out.push_back(BlizzardArchive::ClientData::normalizeFilenameInternal(
-          std::string(lCurPos, next)));
+        if (next != lCurPos)
+        {
+          by_offset.emplace(static_cast<std::uint32_t>(lCurPos - lBegin),
+                            BlizzardArchive::ClientData::normalizeFilenameInternal(
+                              std::string(lCurPos, next)));
+        }
         lCurPos = (next < lEnd) ? next + 1 : lEnd;
+      }
+
+      // - MMID / MWID: name_id -> byte offset into the string block --------
+      std::vector<std::uint32_t> name_offsets;
+      if (id_mh_ofs != 0)
+      {
+        theFile.seek(id_mh_ofs + 0x14);
+        theFile.read(&fourcc, 4);
+        theFile.read(&size, 4);
+        if (fourcc == expect_id_fourcc && theFile.getPos() + size <= theFile.getSize())
+        {
+          name_offsets.resize(size / 4);
+          if (!name_offsets.empty())
+            theFile.read(name_offsets.data(), name_offsets.size() * 4);
+        }
+      }
+
+      if (name_offsets.empty())
+      {
+        // No offset table: fall back to the strings in file order.
+        for (auto& [ofs, name] : by_offset)
+          out.push_back(std::move(name));
+        return;
+      }
+
+      out.reserve(name_offsets.size());
+      for (std::uint32_t const ofs : name_offsets)
+      {
+        auto const it = by_offset.find(ofs);
+        if (it == by_offset.end())
+        {
+          LogError << label << " name offset " << ofs << " does not start a filename on tile "
+                   << index.x << "," << index.z << std::endl;
+          out.emplace_back();
+        }
+        else
+        {
+          out.push_back(it->second);
+        }
       }
     };
 
-    // - MMDX ----------------------------------------------
-    read_string_block(Header.mmdx, 'MMDX', "MMDX", mModelFilenames);
+    // - MMDX / MMID ---------------------------------------
+    read_string_block(Header.mmdx, 'MMDX', "MMDX", Header.mmid, 'MMID', mModelFilenames);
 
-    // - MWMO ----------------------------------------------
-    read_string_block(Header.mwmo, 'MWMO', "MWMO", mWMOFilenames);
+    // - MWMO / MWID ---------------------------------------
+    read_string_block(Header.mwmo, 'MWMO', "MWMO", Header.mwid, 'MWID', mWMOFilenames);
 
     // - MDDF ----------------------------------------------
     if (Header.mddf != 0)
@@ -666,22 +715,59 @@ void MapTile::finishLoading()
       return BlizzardArchive::ClientData::normalizeFilenameInternal(std::move(path));
     };
 
+    // Placements only ever load world models; anything else the name table or
+    // listfile hands back (e.g. interface/cinematics/*.avi) is not drawable.
+    auto has_extension = [](std::string const& path, std::initializer_list<char const*> exts)
+    {
+      for (char const* ext : exts)
+      {
+        std::size_t const n = std::strlen(ext);
+        if (path.size() >= n
+            && std::equal(path.end() - n, path.end(), ext, ext + n,
+                          [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; }))
+          return true;
+      }
+      return false;
+    };
+
     // - Load WMOs -----------------------------------------
 
     for (auto const& object : lWMOInstances)
     {
       std::string path;
-      bool const as_fdid = (object.flags & k_modf_entry_is_fdid) != 0
-                        || object.nameID >= mWMOFilenames.size();
-      if (as_fdid)
+      // wowlib MapObjDefFlags::entry_is_fdid decides the meaning of nameID. Without it
+      // nameID is an MWID index; never reinterpret an out-of-range index as a
+      // FileDataID (small indices resolve to unrelated files such as FDID 1, a .avi).
+      if ((object.flags & k_modf_entry_is_fdid) != 0)
+      {
         path = resolve_fdid_path(object.nameID);
-      else
+        // Repair for tiles saved by older Noggit builds: they wrote MWMO/MWID name
+        // indices but kept the 0x8 flag from the original FileDataID placement, so
+        // index 1 became FDID 1 (interface/cinematics/logo_800.avi). Only when the
+        // FileDataID is not a WMO and the tile has a name table covering the index.
+        if (!has_extension(path, {".wmo"}) && object.nameID < mWMOFilenames.size()
+            && !mWMOFilenames[object.nameID].empty())
+        {
+          LogDebug << "MODF nameID " << object.nameID << " flagged as FileDataID but resolves to '"
+                   << path << "'; using MWID entry " << mWMOFilenames[object.nameID]
+                   << " on tile " << index.x << "," << index.z << std::endl;
+          path = mWMOFilenames[object.nameID];
+        }
+      }
+      else if (object.nameID < mWMOFilenames.size())
         path = mWMOFilenames[object.nameID];
 
       if (path.empty())
       {
-        LogError << "MODF could not resolve nameID " << object.nameID << " on tile "
+        LogError << "MODF could not resolve nameID " << object.nameID << " (flags 0x"
+                 << std::hex << object.flags << std::dec << ") on tile "
                  << index.x << "," << index.z << std::endl;
+        continue;
+      }
+      if (!has_extension(path, {".wmo"}))
+      {
+        LogError << "MODF nameID " << object.nameID << " resolves to non-WMO file " << path
+                 << " on tile " << index.x << "," << index.z << "; skipped" << std::endl;
         continue;
       }
 
@@ -708,17 +794,22 @@ void MapTile::finishLoading()
     for (auto const& model : lModelInstances)
     {
       std::string path;
-      bool const as_fdid = (model.flags & k_mddf_entry_is_fdid) != 0
-                        || model.nameID >= mModelFilenames.size();
-      if (as_fdid)
+      if ((model.flags & k_mddf_entry_is_fdid) != 0)
         path = resolve_fdid_path(model.nameID);
-      else
+      else if (model.nameID < mModelFilenames.size())
         path = mModelFilenames[model.nameID];
 
       if (path.empty())
       {
-        LogError << "MDDF could not resolve nameID " << model.nameID << " on tile "
+        LogError << "MDDF could not resolve nameID " << model.nameID << " (flags 0x"
+                 << std::hex << model.flags << std::dec << ") on tile "
                  << index.x << "," << index.z << std::endl;
+        continue;
+      }
+      if (!has_extension(path, {".m2", ".mdx", ".mdl"}))
+      {
+        LogError << "MDDF nameID " << model.nameID << " resolves to non-model file " << path
+                 << " on tile " << index.x << "," << index.z << "; skipped" << std::endl;
         continue;
       }
 
@@ -1339,7 +1430,9 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, bool quiet)
     lMODF_Data[lID].extents[1][1] = object->getExtents()[1].y;
     lMODF_Data[lID].extents[1][2] = object->getExtents()[1].z;
 
-    lMODF_Data[lID].flags = object->mFlags;
+    // nameID below is an MWID index, so the placement must not claim to be a
+    // FileDataID (wowlib MapObjDefFlags::entry_is_fdid), even if it was loaded as one.
+    lMODF_Data[lID].flags = static_cast<uint16_t>(object->mFlags & ~k_modf_entry_is_fdid);
     lMODF_Data[lID].doodadSet = object->doodadset();
     lMODF_Data[lID].nameSet = object->mNameset;
     lMODF_Data[lID].scale = (uint16_t)(object->scale * 1024);

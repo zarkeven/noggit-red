@@ -175,6 +175,12 @@ namespace Noggit
       return _selected_tiles;
     }
 
+    void minimap_widget::set_peer_markers(std::vector<peer_marker> markers)
+    {
+      _peer_markers = std::move(markers);
+      update();
+    }
+
     void minimap_widget::set_checkout_overlays(std::vector<checkout_overlay_entry> overlays)
     {
       _checkout_overlays = std::move(overlays);
@@ -461,7 +467,18 @@ namespace Noggit
 
           painter.drawLine (camera_vector);
         }
-      
+
+        for (auto const& peer : _peer_markers)
+        {
+          QPointF const p = view.worldToWidget(peer.x, peer.z);
+          painter.setPen(QPen(Qt::black, 1.0));
+          painter.setBrush(peer.color);
+          painter.drawEllipse(p, 5.0, 5.0);
+          painter.setPen(peer.color);
+          painter.drawText(p + QPointF(7.0, 4.0), peer.name);
+        }
+        painter.setBrush(Qt::NoBrush);
+
         if (_world->mapIndex.hasAGlobalWMO())
         {
             painter.setPen(QColor::fromRgbF(1.0f, 0.0f, 0.0f, 1.f));

@@ -453,6 +453,16 @@ ENDIF()
 
 SET_PROPERTY(TARGET noggit PROPERTY AUTOMOC ON)
 
+# Live Session server (VPS mode), a separate executable built with every noggit build.
+# See src/noggit-server/CMakeLists.txt (it also builds standalone, e.g. on Ubuntu).
+# Its own folder next to noggit.exe: bin/<config>/Server/ holds the server, the Qt DLLs it needs
+# and its ServerConfig/ folder, so the folder can be copied anywhere as is.
+# (the Qt DLLs are copied there by src/noggit-server/CMakeLists.txt)
+SET(NOGGIT_SERVER_OLD_EXE "${CMAKE_BINARY_DIR}/${EXECUTABLE_OUTPUT_PATH}/$<CONFIG>/noggit-server.exe")
+ADD_SUBDIRECTORY(src/noggit-server)
+ADD_DEPENDENCIES(noggit noggit-server)
+SET_TARGET_PROPERTIES(noggit-server PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/${EXECUTABLE_OUTPUT_PATH}/$<CONFIG>/Server")
+
 IF(APPLE)
   TARGET_INCLUDE_DIRECTORIES(noggit PRIVATE /usr/local/Cellar/llvm/13.0.0_2/include/c++/v1/)
   TARGET_LINK_LIBRARIES(noggit /usr/local/Cellar/llvm/13.0.0_2/lib/libc++.1.0.dylib)
@@ -500,6 +510,7 @@ IF(NOT EXISTS "${_noggit_build_number_header}")
   FILE(WRITE "${_noggit_build_number_header}" "#pragma once\n#define NOGGIT_BUILD_NUMBER 0\n")
 ENDIF()
 TARGET_INCLUDE_DIRECTORIES(noggit PRIVATE "${_noggit_build_number_dir}")
+TARGET_INCLUDE_DIRECTORIES(noggit-server PRIVATE "${_noggit_build_number_dir}")
 
 IF(APPLE)
   TARGET_LINK_LIBRARIES (noggit "-framework Cocoa" "-framework AppKit" "-framework Foundation")

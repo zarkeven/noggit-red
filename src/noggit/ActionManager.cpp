@@ -148,6 +148,8 @@ void ActionManager::endActionOnModalityMismatch(unsigned modality_controls)
     {
       _action_stack.pop_back();
     }
+    // same contract as endAction(): listeners (Live Session) rely on seeing every finished action
+    emit onActionEnd(_cur_action);
     _cur_action = nullptr;
     emit currentActionChanged(_undo_index);
   }
@@ -164,7 +166,9 @@ void ActionManager::undo()
   if (!action)
     return;
 
+  emit aboutToReplayAction(action);
   action->undo();
+  emit actionReplayed(action, false);
 
   _undo_index++;
   emit currentActionChanged(_undo_index);
@@ -186,7 +190,9 @@ void ActionManager::redo()
   if (!action)
     return;
 
+  emit aboutToReplayAction(action);
   action->undo(true);
+  emit actionReplayed(action, true);
 
   _undo_index--;
   emit currentActionChanged(_undo_index);

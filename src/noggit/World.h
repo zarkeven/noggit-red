@@ -10,6 +10,7 @@
 #include <noggit/world_tile_update_queue.hpp>
 #include <noggit/world_model_instances_storage.hpp>
 #include <noggit/ContextObject.hpp>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -477,6 +478,12 @@ public:
   , float radiusInner, int BrushType, bool sculpt) -> void;
 
   // add a m2 instance to the world (needs to be positioned already), return the uid
+  //! Called with the uid of every M2/WMO placed through addM2/addWMO(AndGetInstance), whether
+  //! or not it goes into undo history (paste, scripts, node editor, detail doodads, ...).
+  //! Not called for instances loaded from ADTs. Used by Live Session to send new objects.
+  void setObjectAddedListener(std::function<void(std::uint32_t)> listener) { _object_added_listener = std::move(listener); }
+  void notifyObjectAdded(std::uint32_t uid);
+
   std::uint32_t add_model_instance(ModelInstance model_instance, bool from_reloading, bool action);
   // add a wmo instance to the world (needs to be positioned already), return the uid
   std::uint32_t add_wmo_instance(WMOInstance wmo_instance, bool from_reloading, bool action);
@@ -559,6 +566,7 @@ public:
   void setVertexSelectionCache(Noggit::VertexSelectionCache& cache);
 
   bool need_model_updates = false;
+  std::function<void(std::uint32_t)> _object_added_listener;
 
   void loadAllTiles(glm::vec3& camera_pos);
   unsigned getNumLoadedTiles() const;;

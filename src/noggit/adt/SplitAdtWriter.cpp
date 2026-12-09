@@ -565,12 +565,12 @@ namespace Noggit::Adt
           modf[id].extents[1][2] = extents[1].z;
           if (write_mwds)
           {
-            modf[id].flags = static_cast<uint16_t>(object->mFlags | k_modf_use_sets_from_mwds);
+            modf[id].flags = static_cast<uint16_t>((object->mFlags & ~k_modf_entry_is_fdid) | k_modf_use_sets_from_mwds);
             modf[id].doodadSet = doodad_set_tables.append_range(exclusive);
           }
           else
           {
-            modf[id].flags = static_cast<uint16_t>(object->mFlags & ~k_modf_use_sets_from_mwds);
+            modf[id].flags = static_cast<uint16_t>(object->mFlags & ~(k_modf_use_sets_from_mwds | k_modf_entry_is_fdid));
             modf[id].doodadSet = object->doodadset();
           }
           modf[id].nameSet = object->mNameset;

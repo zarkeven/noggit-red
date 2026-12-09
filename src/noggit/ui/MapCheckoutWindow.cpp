@@ -167,12 +167,12 @@ namespace Noggit::Ui
     _status_label->setText(mgr.readinessMessage());
 
     _current_checkouts->clear();
-    auto const cfg = Noggit::Integrations::MapCheckoutManager::loadConfigFromSettings();
     auto const owned = mgr.checkoutsForCurrentUser();
     if (owned.empty())
     {
+      QString const user = QString::fromStdString(mgr.currentUser());
       _current_checkouts->addItem(
-        tr("No Current Checkouts for %1").arg(cfg.github_username.isEmpty() ? tr("GithubUsername") : cfg.github_username));
+        tr("No Current Checkouts for %1").arg(user.isEmpty() ? tr("GithubUsername") : user));
     }
     else
     {

@@ -32,6 +32,7 @@ All paths are under `src/noggit/` unless noted. Format questions: wowlib wins (s
   - WMO liquids: `wmo_liquid.*`.
   - Liquid textures: `rendering/LiquidTextureManager.*`.
 - **WDL horizon:** `map_horizon.*` (`save_wdl`, `reload_from_disk`). LOD terrain is `adt/LodAdt.*` + `rendering/LodAdtRender.*`.
+- **Ground effects (grass / detail doodads):** `rendering/GroundEffects.*` places them per chunk and hands them to the instanced M2 pass in `WorldRender::draw`; presets in `rendering/GroundEffectQuality.hpp`; painting the exclusion map is `ui/GroundEffectsTool.*`.
 - **Raw chunk parsing:** `format/ChunkReader.*`.
 
 ## Models and textures
@@ -84,6 +85,20 @@ All paths are under `src/noggit/` unless noted. Format questions: wowlib wins (s
   - Lights JSON: `integrations/MapLightsJsonInjector.*`.
   - Tile refresh: `integrations/ClientTileRefresh.*`.
 - **Build number / window title:** `BuildInfo.*`, `Branding.hpp`.
+
+## Live Session (real-time multi-user editing)
+
+- Overview, server setup (incl. Ubuntu) and version rules: `docs/live_session.md`.
+- Editor side, all in `collab/`:
+  - wire format and version ranges: `CollabProtocol.*` (shared with the server);
+  - TCP client: `CollabClient.*`;
+  - glue (capture/apply edits, saves, resync, server file pushes, presence, checkout rules): `CollabSession.*`;
+  - chunk / object / point-light state <-> bytes: `ChunkStateCodec.*`, `ObjectStateCodec.*`, `PointLightCodec.*`;
+  - join / host dialogs + panel: `LiveSessionUi.*`, `MapView::setupLiveSessionMenu`.
+  - peer-to-peer hosting (starts noggit-server in its own console window, then joins): `CollabSession::hostLocalServer`.
+- Server: `src/noggit-server/` (outside `src/noggit/`). `SessionServer.*` (rooms, versions, relay), `MapStore.*` (stored map + unsaved edits), own `CMakeLists.txt` (builds standalone on Linux), `deploy/noggit-server.service`.
+- Protocol test without the editor: `tools/noggit_server_smoke.py <noggit-server>`.
+- Hooks elsewhere: `ActionManager` (`onActionEnd`, `aboutToReplayAction` / `actionReplayed`), `Action::registeredChunks` / `touchedObjectUids`, `MapIndex::addSessionUidBlock` (UID ranges in `newGUID`).
 
 ## Not ours: skipped by Grep (see `.ignore`); search them only by giving the path
 

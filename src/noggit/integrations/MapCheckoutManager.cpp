@@ -182,16 +182,67 @@ namespace Noggit::Integrations
 
   bool MapCheckoutManager::isEnabled() const
   {
-    return loadConfigFromSettings().enabled;
+    return _session_attached || loadConfigFromSettings().enabled;
   }
 
   bool MapCheckoutManager::isOfflineMode() const
   {
-    return loadConfigFromSettings().offline_mode;
+    return !_session_attached && loadConfigFromSettings().offline_mode;
+  }
+
+  std::string MapCheckoutManager::currentUser() const
+  {
+    return _session_attached ? _session_user.toStdString()
+                             : loadConfigFromSettings().github_username.toStdString();
+  }
+
+  bool MapCheckoutManager::isCurrentUser(std::string const& owner) const
+  {
+    std::string const me = currentUser();
+    if (!_session_attached)
+      return owner == me;
+    // session names are case-insensitive, like on the server
+    return QString::fromStdString(owner).compare(QString::fromStdString(me), Qt::CaseInsensitive) == 0;
+  }
+
+  void MapCheckoutManager::attachLiveSession(QString const& user_name, SessionCheckoutRequest request)
+  {
+    _session_attached = true;
+    _session_user = user_name;
+    _session_request = std::move(request);
+    stopAutoSync();
+    _entries.clear(); // the server sends its list right after joining
+    clearBlockedSaves();
+    emit checkoutsChanged();
+  }
+
+  void MapCheckoutManager::detachLiveSession()
+  {
+    if (!_session_attached)
+      return;
+    _session_attached = false;
+    _session_user.clear();
+    _session_request = nullptr;
+    loadManifestFromDisk(); // back to the Git manifest (if any)
+    applySettings();
+    emit checkoutsChanged();
+  }
+
+  void MapCheckoutManager::setLiveSessionCheckouts(std::vector<MapCheckoutEntry> entries)
+  {
+    if (!_session_attached)
+      return;
+    _entries = std::move(entries);
+    emit checkoutsChanged();
   }
 
   void MapCheckoutManager::applySettings()
   {
+    if (_session_attached)
+    {
+      stopAutoSync();
+      return;
+    }
     if (_basename.empty() || !isProjectReady() || isOfflineMode())
     {
       stopAutoSync();
@@ -204,6 +255,8 @@ namespace Noggit::Integrations
 
   bool MapCheckoutManager::isProjectReady() const
   {
+    if (_session_attached)
+      return true;
     if (!isEnabled())
     {
       return false;
@@ -220,6 +273,8 @@ namespace Noggit::Integrations
 
   QString MapCheckoutManager::readinessMessage() const
   {
+    if (_session_attached)
+      return QStringLiteral("Ready - Live Session checkouts as %1 (checkouts.json on the session server).").arg(_session_user);
     auto const cfg = loadConfigFromSettings();
     if (!cfg.enabled)
     {
@@ -248,7 +303,8 @@ namespace Noggit::Integrations
   {
     _map_id = map_id;
     _basename = basename;
-    loadManifestFromDisk();
+    if (!_session_attached)
+      loadManifestFromDisk();
 
     applySettings();
   }
@@ -271,6 +327,8 @@ namespace Noggit::Integrations
 
   void MapCheckoutManager::kickAutoSync()
   {
+    if (_session_attached)
+      return; // the session server pushes every change
     if (_auto_sync_in_progress || !isProjectReady() || _basename.empty() || isOfflineMode())
     {
       return;
@@ -298,6 +356,10 @@ namespace Noggit::Integrations
   void MapCheckoutManager::finishAutoSync(bool pull_ok, std::vector<MapCheckoutEntry> before)
   {
     _auto_sync_in_progress = false;
+
+    // A pull started before joining a Live Session must not replace the session server's list.
+    if (_session_attached)
+      return;
 
     if (!pull_ok || !loadManifestFromDisk())
     {
@@ -679,6 +741,13 @@ namespace Noggit::Integrations
 
   MapCheckoutOperationResult MapCheckoutManager::commitMapSave(World* world)
   {
+    if (_session_attached)
+    {
+      MapCheckoutOperationResult skipped;
+      skipped.success = true;
+      skipped.message = QStringLiteral("Live Session: saves are shared by the session server, no Git commit.");
+      return skipped;
+    }
     MapCheckoutOperationResult result;
 
     if (!world || !GitCommandRunner::isGitRepository(projectPath()))
@@ -706,6 +775,8 @@ namespace Noggit::Integrations
 
   void MapCheckoutManager::commitMapSaveAsync(World* world)
   {
+    if (_session_attached)
+      return; // saves reach everyone through the session server, not Git
     if (!world || !GitCommandRunner::isGitRepository(projectPath()) || !_save_batch_had_writes)
     {
       return;
@@ -921,6 +992,14 @@ namespace Noggit::Integrations
   {
     MapCheckoutOperationResult result;
 
+    if (_session_attached)
+    {
+      result.success = true;
+      result.message = QStringLiteral("Live Session checkouts are always current.");
+      emit checkoutsChanged();
+      return result;
+    }
+
     if (!isProjectReady())
     {
       result.message = readinessMessage();
@@ -959,6 +1038,33 @@ namespace Noggit::Integrations
   MapCheckoutOperationResult MapCheckoutManager::checkoutTiles(std::vector<TileIndex> const& tiles)
   {
     MapCheckoutOperationResult result;
+
+    if (_session_attached)
+    {
+      if (tiles.empty())
+      {
+        result.message = QStringLiteral("No ADTs selected.");
+        return result;
+      }
+      std::vector<TileIndex> request;
+      for (TileIndex const& tile : tiles)
+      {
+        auto const owner = ownerOf(tile);
+        if (owner && !isCurrentUser(*owner))
+          result.blocked_tiles << QStringLiteral("%1_%2 (%3)").arg(tile.x).arg(tile.z).arg(QString::fromStdString(*owner));
+        else if (!owner)
+          request.push_back(tile);
+      }
+      if (!request.empty() && _session_request)
+        _session_request(request, true);
+      result.success = result.blocked_tiles.isEmpty();
+      result.message = request.empty()
+        ? QStringLiteral("Nothing to check out.")
+        : QStringLiteral("Requested %1 ADT(s) from the session server.").arg(request.size());
+      if (!result.blocked_tiles.isEmpty())
+        result.message += QStringLiteral(" Already checked out by someone else: %1").arg(result.blocked_tiles.join(", "));
+      return result;
+    }
 
     if (!isProjectReady())
     {
@@ -1066,6 +1172,26 @@ namespace Noggit::Integrations
   MapCheckoutOperationResult MapCheckoutManager::checkInTiles(std::vector<TileIndex> const& tiles, World* world)
   {
     MapCheckoutOperationResult result;
+
+    if (_session_attached)
+    {
+      // Releases the lock only: nothing is saved or committed. Other people's tiles are sent
+      // too - the server allows that for the session host and operators (force check-in).
+      std::vector<TileIndex> request;
+      for (TileIndex const& tile : tiles)
+        if (ownerOf(tile))
+          request.push_back(tile);
+      if (request.empty())
+      {
+        result.message = QStringLiteral("None of the selected ADTs are checked out.");
+        return result;
+      }
+      if (_session_request)
+        _session_request(request, false);
+      result.success = true;
+      result.message = QStringLiteral("Asked the session server to check in %1 ADT(s).").arg(request.size());
+      return result;
+    }
 
     if (!isProjectReady())
     {
@@ -1177,15 +1303,14 @@ namespace Noggit::Integrations
       return true;
     }
 
-    auto const cfg = loadConfigFromSettings();
-    if (cfg.github_username.isEmpty())
+    if (currentUser().empty())
     {
       return true;
     }
 
     if (auto const owner = ownerOf(tile))
     {
-      return *owner == cfg.github_username.toStdString();
+      return isCurrentUser(*owner);
     }
 
     return true;
@@ -1193,10 +1318,9 @@ namespace Noggit::Integrations
 
   bool MapCheckoutManager::isOwnedByCurrentUser(TileIndex const& tile) const
   {
-    auto const cfg = loadConfigFromSettings();
     if (auto const owner = ownerOf(tile))
     {
-      return *owner == cfg.github_username.toStdString();
+      return isCurrentUser(*owner);
     }
     return false;
   }
@@ -1208,12 +1332,10 @@ namespace Noggit::Integrations
 
   std::vector<MapCheckoutEntry> MapCheckoutManager::checkoutsForCurrentUser() const
   {
-    auto const cfg = loadConfigFromSettings();
-    std::string const user = cfg.github_username.toStdString();
     std::vector<MapCheckoutEntry> owned;
     for (MapCheckoutEntry const& entry : _entries)
     {
-      if (entry.user == user)
+      if (isCurrentUser(entry.user))
       {
         owned.push_back(entry);
       }

@@ -19,6 +19,9 @@
 #include <QImage>
 #include <QLocale>
 #include <QProgressDialog>
+
+#include <algorithm>
+#include <limits>
 #include <QRegularExpression>
 #include <QTime>
 
@@ -339,7 +342,32 @@ namespace Noggit::Integrations
     return backups;
   }
 
-  MapBackupResult MapBackupManager::createBackup(World* world, QWidget* parent)
+  int MapBackupManager::pruneAutomaticBackups(std::string const& basename, int keep)
+  {
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> automatic;
+    for (MapBackupInfo const& info : listBackups(basename))
+    {
+      std::error_code ec;
+      if (!std::filesystem::exists(info.path / AutoBackupMarker, ec))
+        continue;
+      automatic.emplace_back(std::filesystem::last_write_time(info.path, ec), info.path);
+    }
+    if (static_cast<int>(automatic.size()) <= keep)
+      return 0;
+
+    std::sort(automatic.begin(), automatic.end()); // oldest first
+    int removed = 0;
+    for (std::size_t i = 0; i + static_cast<std::size_t>(std::max(keep, 0)) < automatic.size(); ++i)
+    {
+      std::error_code ec;
+      std::filesystem::remove_all(automatic[i].second, ec);
+      if (!ec)
+        ++removed;
+    }
+    return removed;
+  }
+
+  MapBackupResult MapBackupManager::createBackup(World* world, QWidget* parent, bool quiet)
   {
     MapBackupResult result;
     if (!world)
@@ -390,8 +418,9 @@ namespace Noggit::Integrations
 
     int const total = static_cast<int>(files.size()) + 1;
     QProgressDialog progress(QStringLiteral("Creating backup..."), QString(), 0, total, parent);
-    progress.setWindowModality(Qt::WindowModal);
-    progress.setMinimumDuration(0);
+    progress.setWindowModality(quiet ? Qt::NonModal : Qt::WindowModal);
+    // quiet: the dialog only drives the copy helper and never appears
+    progress.setMinimumDuration(quiet ? std::numeric_limits<int>::max() : 0);
     progress.setCancelButton(nullptr);
     progress.setValue(0);
 

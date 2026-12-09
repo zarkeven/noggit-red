@@ -615,6 +615,24 @@ std::string ParticleSystem::dump_summary() const
            std::ostringstream hex;
            hex << std::hex << flags;
            return hex.str();
+         }()
+       + " tex='" + [this]
+         {
+           std::uint16_t const id = _texture_ids[0];
+           if (!model || id >= model->_textureFilenames.size())
+           {
+             return std::string("?");
+           }
+           return model->_textureFilenames[id].stringRepr();
+         }() + "'"
+       + " color0=" + (color_keys.empty() ? std::string("none")
+                       : std::to_string(color_keys[0].x) + "," + std::to_string(color_keys[0].y)
+                         + "," + std::to_string(color_keys[0].z))
+       + " alpha_max=" + [this]
+         {
+           float m = alpha_keys.empty() ? 1.f : 0.f;
+           for (float a : alpha_keys) m = std::max(m, a);
+           return std::to_string(m);
          }();
 }
 

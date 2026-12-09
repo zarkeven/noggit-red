@@ -38,6 +38,8 @@ namespace BlizzardArchive
 }
 
 // handle liquids like oceans, lakes, rivers, slime, magma
+namespace Noggit::Collab { class ChunkStateCodec; }
+
 class liquid_layer
 {
 struct liquid_vertex
@@ -162,4 +164,5 @@ private:
   ChunkWater* _chunk;
 
   friend class MapView;
+  friend class Noggit::Collab::ChunkStateCodec; // Live Session: exact layer state over the wire
 };

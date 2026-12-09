@@ -998,6 +998,38 @@ void Noggit::Action::registerPointLightsChange()
   _point_lights_pre = _map_view->getWorld()->pointLights();
 }
 
+std::vector<MapChunk*> Noggit::Action::registeredChunks() const
+{
+  std::unordered_set<MapChunk*> seen;
+  std::vector<MapChunk*> out;
+  auto add = [&](MapChunk* c)
+  {
+    if (c && seen.insert(c).second)
+      out.push_back(c);
+  };
+  for (auto const& p : _chunk_terrain_pre) add(p.first);
+  for (auto const& p : _chunk_texture_pre) add(p.first);
+  for (auto const& p : _chunk_vertex_color_pre) add(p.first);
+  for (auto const& p : _chunk_holes_pre) add(p.first);
+  for (auto const& p : _chunk_area_id_pre) add(p.first);
+  for (auto const& p : _chunk_layerinfos_pre) add(p.first);
+  for (auto const& p : _chunk_detaildoodad_exclusion_pre) add(p.first);
+  for (auto const& p : _chunk_flags_pre) add(p.first);
+  for (auto const& p : _chunk_liquid_pre) add(p.first);
+  for (auto const& p : _chunk_sound_emitters_pre) add(p.first);
+  for (auto const& p : _chunk_shadow_map_pre) add(p.first);
+  return out;
+}
+
+std::vector<unsigned> Noggit::Action::touchedObjectUids() const
+{
+  std::vector<unsigned> out;
+  out.reserve(_object_operations.size());
+  for (auto const& p : _object_operations)
+    out.push_back(p.first);
+  return out;
+}
+
 void Noggit::Action::registerChunkSoundEmitterChange(MapChunk* chunk)
 {
   _flags |= ActionFlags::eCHUNKS_SOUND_EMITTERS;

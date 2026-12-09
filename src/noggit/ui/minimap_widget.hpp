@@ -3,6 +3,8 @@
 #pragma once
 
 #include <QWidget>
+#include <QColor>
+#include <QString>
 #include <QPoint>
 #include <QPointF>
 #include <QRect>
@@ -52,6 +54,16 @@ namespace Noggit
         std::size_t z = 0;
         std::string owner;
       };
+
+      //! Live Session: other editors' camera positions.
+      struct peer_marker
+      {
+        float x = 0.f;
+        float z = 0.f;
+        QColor color;
+        QString name;
+      };
+      void set_peer_markers(std::vector<peer_marker> markers);
 
       void set_checkout_overlays(std::vector<checkout_overlay_entry> overlays);
       void clear_checkout_overlays();
@@ -119,6 +131,7 @@ namespace Noggit
       int _fixed_sel_w = 0;
       int _fixed_sel_h = 0;
       std::vector<checkout_overlay_entry> _checkout_overlays;
+      std::vector<peer_marker> _peer_markers;
     };
   }
 }

@@ -27,9 +27,13 @@
 !/test/**
 !/tools/
 !/tools/**
+# CI (noggit-server Ubuntu build)
+!/.github/
+!/.github/**
 !/.idea/
 !/.idea/**
 !.gitignore
+!.gitattributes
 !/CMakeLists.txt
 !COPYING
 !Doxyfile

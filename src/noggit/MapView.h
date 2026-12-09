@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <array>
 #include <forward_list>
+#include <memory>
 #include <functional>
 #include <optional>
 #include <string>
@@ -93,6 +94,12 @@ namespace OpenGL
   class texture;
 }
 
+namespace Noggit::Collab
+{
+  class CollabSession;
+  class LiveSessionPanel;
+}
+
 namespace Ui {
   class MapViewOverlay;
 }
@@ -107,6 +114,8 @@ enum class save_mode
 class MapView : public Noggit::Ui::Tools::ViewportManager::Viewport
 {
   Q_OBJECT
+  // Live Session reads the cursor, active tool and view matrices for presence.
+  friend class Noggit::Collab::CollabSession;
 public:
   bool _mod_alt_down = false;
   bool _mod_ctrl_down = false;
@@ -572,7 +581,12 @@ private:
   void setupHotkeys();
   void setupClientMenu();
   void setupWorldGitMenu();
+  void setupLiveSessionMenu();
+  void drawLiveSessionOverlay();
   void setupMainToolbar();
+
+  std::unique_ptr<Noggit::Collab::CollabSession> _collab;
+  QPointer<Noggit::Collab::LiveSessionPanel> _collab_panel;
 
   QWidget* _overlay_widget;
 

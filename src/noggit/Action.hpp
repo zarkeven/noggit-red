@@ -156,6 +156,12 @@ namespace Noggit
         void registerPointLightsChange();
         void registerChunkSoundEmitterChange(MapChunk* chunk);
 
+        // Read-only views for Live Session sync.
+        //! Every chunk registered in this action, any category, without duplicates.
+        [[nodiscard]] std::vector<MapChunk*> registeredChunks() const;
+        //! Current uids of every object added, removed or transformed by this action.
+        [[nodiscard]] std::vector<unsigned> touchedObjectUids() const;
+
 
     private:
         bool _tag = false;

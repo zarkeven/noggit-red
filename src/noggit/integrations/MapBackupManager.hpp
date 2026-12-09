@@ -38,7 +38,13 @@ namespace Noggit::Integrations
 
     static std::vector<MapBackupInfo> listBackups(std::string const& basename);
 
-    static MapBackupResult createBackup(World* world, QWidget* parent);
+    //! `quiet`: no progress dialog (automatic backups while hosting a Live Session).
+    static MapBackupResult createBackup(World* world, QWidget* parent, bool quiet = false);
+
+    //! File inside a backup folder that marks it as made automatically (see pruneAutomaticBackups).
+    static constexpr char const* AutoBackupMarker = ".noggit_auto_backup";
+    //! Delete the oldest automatic backups of `basename` beyond `keep`; manual ones are never touched.
+    static int pruneAutomaticBackups(std::string const& basename, int keep);
     static MapBackupResult restoreBackup(World* world
                                         , std::filesystem::path const& backup_dir
                                         , QWidget* parent);

@@ -46,6 +46,10 @@ void TextureManager::unload_all(Noggit::NoggitRenderContext context)
       [&] (BlizzardArchive::Listfile::FileKey const&, blp_texture& blp_texture)
       {
           blp_texture.unload();
+          // The arrays are deleted below, so the slot unload() just remembered is dead.
+          // GL recycles deleted names: reusing it would sample whichever texture gets
+          // that name next (e.g. a red glow card showing up on a smoke emitter).
+          blp_texture.forget_array_slot();
       }
       , context
   );
@@ -57,6 +61,7 @@ void TextureManager::unload_all(Noggit::NoggitRenderContext context)
   {
     gl.deleteTextures(static_cast<GLuint>(pair.second.arrays.size()), pair.second.arrays.data());
   }
+  arrays_for_context.clear();
 }
 
 void TextureManager::visit(Noggit::NoggitRenderContext context
@@ -308,6 +313,20 @@ void blp_texture::upload()
   }
 
   _uploaded = true;
+}
+
+void blp_texture::forget_array_slot()
+{
+  _reuse_array = 0;
+  _reuse_index = -1;
+  _reuse_format = -1;
+  _reuse_width = 0;
+  _reuse_height = 0;
+  _reuse_mips = 0;
+  if (heightMap)
+  {
+    heightMap->forget_array_slot();
+  }
 }
 
 void blp_texture::unload()

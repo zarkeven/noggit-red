@@ -2604,6 +2604,7 @@ void World::addM2 ( BlizzardArchive::Listfile::FileKey const& file_key
   model_instance.recalcExtents();
 
   std::uint32_t uid = _model_instance_storage.add_model_instance(std::move(model_instance), true, action);
+  notifyObjectAdded(uid);
 
   // _models_by_filename[file_key.filepath()].push_back(_model_instance_storage.get_model_instance(uid).value());
 }
@@ -2655,6 +2656,7 @@ ModelInstance* World::addM2AndGetInstance ( BlizzardArchive::Listfile::FileKey c
   model_instance.recalcExtents();
 
   std::uint32_t uid = _model_instance_storage.add_model_instance(std::move(model_instance), true, action);
+  notifyObjectAdded(uid);
 
   auto instance = _model_instance_storage.get_model_instance(uid); // .value();
   // _models_by_filename[file_key.filepath()].push_back(instance);
@@ -2708,7 +2710,7 @@ void World::addWMO ( BlizzardArchive::Listfile::FileKey const& file_key
   wmo_instance.apply_suggested_doodad_set();
   wmo_instance.recalcExtents();
 
-  _model_instance_storage.add_wmo_instance(std::move(wmo_instance), true, action);
+  notifyObjectAdded(_model_instance_storage.add_wmo_instance(std::move(wmo_instance), true, action));
 }
 
 WMOInstance* World::addWMOAndGetInstance ( BlizzardArchive::Listfile::FileKey const& file_key
@@ -2732,12 +2734,19 @@ WMOInstance* World::addWMOAndGetInstance ( BlizzardArchive::Listfile::FileKey co
   wmo_instance.recalcExtents();
 
   std::uint32_t uid = _model_instance_storage.add_wmo_instance(std::move(wmo_instance), true, action);
+  notifyObjectAdded(uid);
 
   auto instance = _model_instance_storage.get_wmo_instance(uid);
 
   return instance.value();
 }
 
+
+void World::notifyObjectAdded(std::uint32_t uid)
+{
+  if (_object_added_listener)
+    _object_added_listener(uid);
+}
 
 std::uint32_t World::add_model_instance(ModelInstance model_instance, bool from_reloading, bool action)
 {

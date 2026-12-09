@@ -11,6 +11,8 @@
 #include <Listfile.hpp>
 
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -159,6 +161,7 @@ public:
   MapIndex(const std::string& pBasename, int map_id, World*, Noggit::NoggitRenderContext context, bool create_empty = false);
 
   void set_basename(const std::string& pBasename);
+  std::string const& getBasename() const { return basename; }
 
   void create_empty_wdl() const;
 
@@ -220,6 +223,19 @@ public:
 
   uint32_t newGUID();
 
+  //! Live Session: while blocks are set, newGUID() hands out uids only from hub-granted ranges
+  //! so concurrent editors never collide. `on_low` runs (outside the lock) when the remaining
+  //! range drops under 20% of a block, to request the next one.
+  void addSessionUidBlock(uint32_t first, uint32_t count);
+  void endSessionUids();
+  void setSessionUidLowCallback(std::function<void()> on_low);
+  uint32_t highestKnownUid() const { return highestGUID; }
+
+  //! Live Session map checkout: tiles someone else has checked out are read-only here. Brushes
+  //! (World::for_all_chunks_in_range / _in_rect / _on_tile) skip tiles for which this returns true.
+  void setEditLock(std::function<bool(TileIndex const&)> locked) { _edit_lock = std::move(locked); }
+  bool editLocked(TileIndex const& tile) const { return _edit_lock && _edit_lock(tile); }
+
   uid_fix_status fixUIDs (World*, bool);
   void searchMaxUID();
   void saveMaxUID();
@@ -244,6 +260,9 @@ public:
   //! Resolve the client/project minimap BLP for one ADT, if it exists.
   //! Order: WDT MAID FileDataID, md5translate.trs, then Noggit MinimapCreator path.
   std::optional<BlizzardArchive::Listfile::FileKey> minimapTileKey(TileIndex const& tile) const;
+  //! When the loaded WDT carries no MAID, fill the per-tile minimap FileDataIDs from the
+  //! client's own copy of `wdt_path` (archive, not the project override).
+  void restoreClientMinimapFileDataIds(std::string const& wdt_path);
 
   //! True if any existing ADT already has a resolvable minimap BLP.
   bool hasAnyMinimap() const;
@@ -291,6 +310,12 @@ private:
   bool autoheight;
 
   uint32_t highestGUID;
+  std::function<bool(TileIndex const&)> _edit_lock;
+
+  bool _session_uids_active = false;
+  bool _session_uid_low_reported = false;
+  std::deque<std::pair<uint32_t, uint32_t>> _session_uid_blocks; // first, remaining
+  std::function<void()> _session_uid_low_cb;
 
   MPHD mphd;
 

@@ -69,6 +69,9 @@ struct blp_texture : public AsyncObject
   void upload();
   void uploadToArray(unsigned layer);
   void unload();
+  //! Drop the remembered hot-reload slot. Call once the texture array behind it is deleted,
+  //! or the next upload writes into (and samples from) a dead GL name another texture may own.
+  void forget_array_slot();
   bool is_uploaded() const;;
   GLuint texture_array() const;;
   int array_index() const;;
